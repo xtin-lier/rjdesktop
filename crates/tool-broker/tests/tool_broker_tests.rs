@@ -375,13 +375,55 @@ async fn non_run_peer_wrong_exe_and_wrong_nonce_rejected_without_consuming_slot(
     // 3. Run A's own child running a non-shim executable (python) with Run A's valid nonce -> InvalidShimExecutable!
     let py_connect_code = if cfg!(windows) {
         format!(
-            r#"import json
-with open(r"{}", "r+b", buffering=0) as f:
-    try:
-        f.write((json.dumps({{"rj_auth_nonce": "{}"}}) + "\n").encode())
-    except BrokenPipeError:
-        pass
-    print(f.readline().decode(), end="")
+            r#"import ctypes, json, time
+from ctypes import wintypes
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+OPEN_EXISTING = 3
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE
+]
+kernel32.CreateFileW.restype = wintypes.HANDLE
+kernel32.WriteFile.argtypes = [
+    wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
+]
+kernel32.WriteFile.restype = wintypes.BOOL
+kernel32.ReadFile.argtypes = [
+    wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
+]
+kernel32.ReadFile.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+pipe_path = r"{}"
+handle = INVALID_HANDLE_VALUE
+for _ in range(50):
+    handle = kernel32.CreateFileW(pipe_path, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+    if handle != INVALID_HANDLE_VALUE:
+        break
+    err = ctypes.get_last_error()
+    if err in (2, 231):
+        time.sleep(0.02)
+        continue
+    raise ctypes.WinError(err)
+if handle == INVALID_HANDLE_VALUE:
+    raise ctypes.WinError(ctypes.get_last_error())
+
+try:
+    payload = (json.dumps({{"rj_auth_nonce": "{}"}}) + "\n").encode()
+    written = wintypes.DWORD(0)
+    kernel32.WriteFile(handle, payload, len(payload), ctypes.byref(written), None)
+    buf = ctypes.create_string_buffer(512)
+    read_bytes = wintypes.DWORD(0)
+    ok = kernel32.ReadFile(handle, buf, 512, ctypes.byref(read_bytes), None)
+    if ok and read_bytes.value > 0:
+        print(buf.raw[:read_bytes.value].decode(errors="replace"), end="")
+finally:
+    kernel32.CloseHandle(handle)
 "#,
             slot_a.endpoint, valid_nonce
         )

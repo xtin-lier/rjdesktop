@@ -2177,11 +2177,9 @@ fn m14_pid_reuse_and_session_group_reuse_injection() {
             .prepare_run_layout(CliKind::Codex, &run_b, None)
             .unwrap();
         let child_pid_file = ws.path().join("short_leader.pid");
-        let leader_sleep = if cfg!(target_os = "macos") {
-            "1.5"
-        } else {
-            "3.5"
-        };
+        // Exceed TRACKER_FALLBACK_INTERVAL (3000ms) so fallback scan always observes the
+        // child session even if kqueue NOTE_FORK attaches after python forks `/bin/sleep`.
+        let leader_sleep = "3.5";
         let py_b = format!(
             concat!(
                 "import os, subprocess, time\n",
@@ -2203,7 +2201,7 @@ fn m14_pid_reuse_and_session_group_reuse_injection() {
                 &sup,
                 &run_b,
                 leader_pid as i32,
-                Duration::from_secs(4)
+                Duration::from_secs(6)
             ),
             "M-14 iter {iter}: expected leader_pid {leader_pid} recorded in pgids/sids"
         );

@@ -314,7 +314,8 @@ def download_hermes_source(dest_dir: Path, tarball_override: Path | None) -> Pat
         import urllib.request
 
         last_err: Exception | None = None
-        for attempt in range(5):
+        max_attempts = 8
+        for attempt in range(max_attempts):
             req = urllib.request.Request(HERMES_URL, headers={"User-Agent": "rjdesktop-probe/1.0"})
             try:
                 with urllib.request.urlopen(req, timeout=180) as resp, tarball.open("wb") as out:
@@ -323,16 +324,20 @@ def download_hermes_source(dest_dir: Path, tarball_override: Path | None) -> Pat
                 break
             except urllib.error.HTTPError as e:
                 last_err = e
-                if e.code not in (429, 500, 502, 503, 504) or attempt == 4:
+                if e.code not in (429, 500, 502, 503, 504) or attempt + 1 >= max_attempts:
                     raise
                 retry_after = e.headers.get("Retry-After") if e.headers else None
-                wait_s = int(retry_after) if retry_after and retry_after.isdigit() else 10 * (attempt + 1)
-                time.sleep(min(wait_s, 60))
+                wait_s = (
+                    int(retry_after)
+                    if retry_after and retry_after.isdigit()
+                    else 15 * (attempt + 1)
+                )
+                time.sleep(min(wait_s, 120))
             except urllib.error.URLError as e:
                 last_err = e
-                if attempt == 4:
+                if attempt + 1 >= max_attempts:
                     raise
-                time.sleep(10 * (attempt + 1))
+                time.sleep(15 * (attempt + 1))
         if last_err is not None:
             raise last_err
 

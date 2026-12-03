@@ -1695,6 +1695,8 @@ impl ToolBrokerService {
                                             }
                                         });
                                         let _ = write_json_line(&mut shim_write, &err_resp).await;
+                                        let _ = shim_write.flush().await;
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
                                     }
                                     self.enforce_lease_expiry(&run_id).await;
                                     break None;
