@@ -1293,6 +1293,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def _send_204(self):
+        self.send_response(204)
+        self.end_headers()
     def do_GET(self):
         if self.path == "/global/health":
             self._send_json(200, {{"healthy": True}})
@@ -1340,7 +1343,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sse_q.put({{"type": "permission.asked", "properties": {{"id": "perm-5", "permission": "external_directory", "patterns": [{out_file:?}]}}}})
             sse_q.put({{"type": "message.part.delta", "properties": {{"delta": text + "_OK"}}}})
             sse_q.put({{"type": "session.idle", "properties": {{}}}})
-            self._send_json(204, {{}}) if self.path.endswith("prompt_async") else self._send_json(200, {{"ok": True}})
+            self._send_204() if self.path.endswith("prompt_async") else self._send_json(200, {{"ok": True}})
         elif self.path.endswith("/abort"):
             self._send_json(200, {{"aborted": True}})
         else:
