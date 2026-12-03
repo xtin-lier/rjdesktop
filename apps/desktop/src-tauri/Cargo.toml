@@ -1,0 +1,32 @@
+[package]
+name = "rjdesktop-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+open = "5"
+rj-auth = { path = "../../../crates/auth" }
+rj-workspace = { path = "../../../crates/workspace" }
+rj-coordinator = { path = "../../../crates/coordinator" }
+rj-run-supervisor = { path = "../../../crates/run-supervisor" }
+rj-agent-adapter = { path = "../../../crates/agent-adapter" }
+rj-model-broker = { path = "../../../crates/model-broker" }
+rj-tool-broker = { path = "../../../crates/tool-broker" }
+rj-artifact-store = { path = "../../../crates/artifact-store" }
+rj-journal = { path = "../../../crates/journal" }
+rj-update-manager = { path = "../../../crates/update-manager" }
+rj-env-runtime = { path = "../../../crates/env-runtime" }
+rj-egress-proxy = { path = "../../../crates/egress-proxy" }
+rj-managed-git = { path = "../../../crates/managed-git" }
+
+[dev-dependencies]
+rj-auth = { path = "../../../crates/auth", features = ["test-utils"] }
+uuid.workspace = true

@@ -1,0 +1,27 @@
+[project]
+name = "rjdesktop-cloud-mock"
+version = "0.1.0"
+description = "Contract-backed mock cloud and standard OIDC stub for RJDeskTop development"
+requires-python = ">=3.9"
+dependencies = [
+    "fastapi>=0.115.0",
+    "pydantic>=2.10.0",
+    "python-multipart>=0.0.12",
+    "pyyaml>=6.0.2",
+    "uvicorn>=0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
