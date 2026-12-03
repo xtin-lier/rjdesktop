@@ -121,9 +121,12 @@ for raw in sys.stdin:
         emit({"event": "shim_exit", "slot": cmd["slot"], "rc": rc, "stderr": err})
     elif op == "kill_shim":
         p = shims[cmd["slot"]]
-        p.kill()
-        p.wait(timeout=5)
         emit({"event": "shim_killed", "slot": cmd["slot"]})
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
     elif op == "run_inline_python":
         p = subprocess.run([sys.executable, "-c", cmd["code"]], capture_output=True, text=True, timeout=10)
         emit({"event": "inline_done", "rc": p.returncode, "stdout": p.stdout, "stderr": p.stderr})

@@ -2210,8 +2210,8 @@ mod windows_p2_58_tests {
 
     #[test]
     fn p2_58_windows_job_assign_failure_returns_err_and_outcome_unknown() {
-        let mut outside_child = Command::new("cmd")
-            .args(["/C", "timeout", "/T", "30", "/NOBREAK"])
+        let mut outside_child = Command::new("ping")
+            .args(["-n", "31", "127.0.0.1"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2220,8 +2220,11 @@ mod windows_p2_58_tests {
         let child_pid = outside_child.id();
         let child_start = read_process_start_time(child_pid).unwrap();
 
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "timeout", "/T", "30", "/NOBREAK"]);
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "31", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut proc = SupervisedProcess::spawn(cmd).unwrap();
         proc.set_simulate_windows_job_assign_failure(true);
 

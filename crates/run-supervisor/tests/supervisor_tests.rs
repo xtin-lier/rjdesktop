@@ -3820,14 +3820,17 @@ fn p2_58_windows_register_descendant_pid_failure_yields_err_and_outcome_unknown(
     let sup = LocalRunSupervisor::with_journal(j).unwrap();
     let run_id = "run-p2-58-win";
 
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "timeout", "/T", "30", "/NOBREAK"]);
+    let mut cmd = Command::new("ping");
+    cmd.args(["-n", "31", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     sup.spawn_supervised(run_id, "t-p2-58", cmd, None).unwrap();
     sup.set_simulate_windows_job_assign_failure(run_id, true)
         .unwrap();
 
-    let mut outside = Command::new("cmd")
-        .args(["/C", "timeout", "/T", "30", "/NOBREAK"])
+    let mut outside = Command::new("ping")
+        .args(["-n", "31", "127.0.0.1"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
