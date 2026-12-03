@@ -50,6 +50,10 @@ fn write_test_scripts(dir: &Path) -> (PathBuf, PathBuf) {
     fs::write(
         &backend_py,
         r#"import json, os, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 pong = os.environ.get("TEST_PONG", "pong")
 send_reverse = os.environ.get("TEST_SEND_REVERSE", "0") == "1"
 for raw in sys.stdin:
@@ -82,6 +86,10 @@ for raw in sys.stdin:
     fs::write(
         &cli_driver_py,
         r#"import json, subprocess, sys
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 shims = {}
 def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -96,7 +104,7 @@ for raw in sys.stdin:
         slot = cmd["slot"]
         p = subprocess.Popen(
             [cmd["shim"], "--endpoint", cmd["endpoint"], "--nonce-file", cmd["nonce_file"]],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8"
         )
         shims[slot] = p
         emit({"event": "shim_spawned", "slot": slot, "pid": p.pid})
@@ -128,7 +136,7 @@ for raw in sys.stdin:
         except Exception:
             pass
     elif op == "run_inline_python":
-        p = subprocess.run([sys.executable, "-c", cmd["code"]], capture_output=True, text=True, timeout=10)
+        p = subprocess.run([sys.executable, "-c", cmd["code"]], capture_output=True, text=True, encoding="utf-8", timeout=10)
         emit({"event": "inline_done", "rc": p.returncode, "stdout": p.stdout, "stderr": p.stderr})
 "#,
     )
