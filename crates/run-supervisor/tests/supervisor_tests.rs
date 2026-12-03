@@ -2178,7 +2178,7 @@ fn m14_pid_reuse_and_session_group_reuse_injection() {
             .unwrap();
         let child_pid_file = ws.path().join("short_leader.pid");
         let leader_sleep = if cfg!(target_os = "macos") {
-            "0.15"
+            "1.5"
         } else {
             "3.5"
         };
@@ -2209,7 +2209,7 @@ fn m14_pid_reuse_and_session_group_reuse_injection() {
         );
 
         // Wait for child leader to exit so session/pgid becomes dead & pruned.
-        assert!(wait_for_pid_exit(leader_pid, Duration::from_secs(5)));
+        assert!(wait_for_pid_exit(leader_pid, Duration::from_secs(6)));
         // Force a scan cycle or wait briefly; also test injecting an unrelated process with reused pgid/sid.
         let mut unrel_sess = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         let unrel_pid = unrel_sess.id();

@@ -179,16 +179,19 @@ def probe_node_sidecars(work_dir: Path) -> dict[str, Any]:
         d.mkdir(parents=True, exist_ok=True)
 
     # Install Codex CLI
-    codex_res = run_cmd(
-        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(codex_dir), CODEX_PKG]
+    codex_res = run_npm_install_with_retry(
+        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(codex_dir), CODEX_PKG],
+        prefix_dir=codex_dir,
     )
     # Install OpenCode CLI
-    oc_res = run_cmd(
-        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(opencode_dir), OPENCODE_PKG]
+    oc_res = run_npm_install_with_retry(
+        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(opencode_dir), OPENCODE_PKG],
+        prefix_dir=opencode_dir,
     )
     # Pre-stage OpenCode plugin dependency (@opencode-ai/plugin)
-    plugin_res = run_cmd(
-        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(plugin_dir), OPENCODE_PLUGIN_PKG]
+    plugin_res = run_npm_install_with_retry(
+        [npm, "install", "--no-audit", "--no-fund", "--prefix", str(plugin_dir), OPENCODE_PLUGIN_PKG],
+        prefix_dir=plugin_dir,
     )
 
     ext = ".cmd" if sys.platform == "win32" else ""
@@ -492,6 +495,41 @@ def is_transient_uv_network_error(stdout: str, stderr: str) -> bool:
     if _TRANSIENT_HTTP_RE.search(combined):
         return True
     return any(phrase in combined for phrase in _TRANSIENT_NET_PHRASES)
+
+
+def run_npm_install_with_retry(
+    cmd: list[str],
+    prefix_dir: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = run_cmd,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = 3,
+) -> subprocess.CompletedProcess[str]:
+    """Runs `npm install`, retrying ONLY on transient 429/5xx or network/timeout errors."""
+    res: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(max_attempts):
+        if attempt > 0 and prefix_dir is not None and prefix_dir.exists():
+            shutil.rmtree(prefix_dir, ignore_errors=True)
+            prefix_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            res = runner(cmd, timeout=600)
+        except subprocess.TimeoutExpired as exc:
+            res = subprocess.CompletedProcess(
+                cmd,
+                124,
+                stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+                stderr=f"npm install timed out after {exc.timeout}s",
+            )
+        if res.returncode == 0:
+            return res
+        combined = f"{res.stdout}\n{res.stderr}".lower()
+        is_transient = is_transient_uv_network_error(res.stdout, res.stderr) or any(
+            k in combined for k in ("econnreset", "etimedout", "eai_again", "enotfound", "socket hang up", "fetch failed")
+        )
+        if not is_transient or attempt + 1 >= max_attempts:
+            return res
+        sleep_fn(10 * (attempt + 1))
+    assert res is not None
+    return res
 
 
 def run_uv_sync_with_retry(

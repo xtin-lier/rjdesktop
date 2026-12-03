@@ -937,9 +937,11 @@ impl ManagedGitService {
             }
             #[cfg(windows)]
             if has_test_ca {
-                // Localhost test CA has no CRL/OCSP endpoint; Windows SChannel fails with
-                // "the revocation status is unknown" unless revocation check is disabled for test CA.
-                c.arg("-c").arg("http.schannelCheckRevoke=false");
+                // Localhost test CA cannot pass Windows SChannel CRL/OCSP checks when
+                // GIT_CONFIG_NOSYSTEM=1 disables system gitconfig; use Git for Windows'
+                // bundled OpenSSL backend so GIT_SSL_CAINFO is verified cleanly.
+                c.env("GIT_SSL_BACKEND", "openssl");
+                c.arg("-c").arg("http.sslBackend=openssl");
             }
             #[cfg(not(windows))]
             let _ = has_test_ca;

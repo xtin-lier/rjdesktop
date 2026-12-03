@@ -57,18 +57,42 @@ class ProbeTest(unittest.TestCase):
                 calls.append(len(calls) + 1)
                 return subprocess.CompletedProcess(cmd, 2, stdout="", stderr=non_net_err)
 
-            with self.assertRaises(RuntimeError) as ctx:
-                probe.run_uv_sync_with_retry(
-                    ["uv", "sync"],
-                    cwd=Path("."),
-                    env={},
-                    runner=fake_runner,
-                    sleep_fn=lambda s: sleeps.append(s),
-                    max_attempts=3,
+                with self.assertRaises(RuntimeError) as ctx:
+                    probe.run_uv_sync_with_retry(
+                        ["uv", "sync"],
+                        cwd=Path("."),
+                        env={},
+                        runner=fake_runner,
+                        sleep_fn=lambda s: sleeps.append(s),
+                        max_attempts=3,
+                    )
+                self.assertIn("non-transient error on attempt 1", str(ctx.exception))
+                self.assertEqual(len(calls), 1, f"must NOT retry non-network error: {non_net_err!r}")
+                self.assertEqual(sleeps, [])
+
+    def test_npm_install_retries_transient_network_errors(self) -> None:
+        calls = []
+        sleeps = []
+
+        def fake_runner(cmd, timeout=None):
+            calls.append(len(calls) + 1)
+            if len(calls) < 3:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="npm error code ETIMEDOUT\nnpm error network request failed"
                 )
-            self.assertIn("non-transient error on attempt 1", str(ctx.exception))
-            self.assertEqual(len(calls), 1, f"must NOT retry non-network error: {non_net_err!r}")
-            self.assertEqual(sleeps, [])
+            return subprocess.CompletedProcess(cmd, 0, stdout="added 10 packages", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            res = probe.run_npm_install_with_retry(
+                ["npm", "install", "@openai/codex@0.172.0"],
+                prefix_dir=Path(td) / "codex-sidecar",
+                runner=fake_runner,
+                sleep_fn=lambda s: sleeps.append(s),
+                max_attempts=3,
+            )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [10, 20])
 
     def test_p2_26_local_codex_system_skills_manifest_if_present(self) -> None:
         codex = shutil.which("codex")
