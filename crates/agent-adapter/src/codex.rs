@@ -1651,8 +1651,12 @@ pub fn resolve_binary_path(bin: &Path) -> PathBuf {
 }
 
 const LOCKED_CODEX_SYSTEM_SKILLS_COUNT: usize = 53;
+#[cfg(not(windows))]
 const LOCKED_CODEX_SYSTEM_SKILLS_MANIFEST_SHA256: &str =
     "7b0a90f3b04a3b67f587c6fefa4a9b3e6f1b28a2329c87fbca3b89eef315b589";
+#[cfg(windows)]
+const LOCKED_CODEX_SYSTEM_SKILLS_MANIFEST_SHA256: &str =
+    "ce22b7a2c2be5b18cef9862e70b0f66afc539504b76658ec86695460551f4169";
 
 /// Validates `CODEX_HOME/tmp/` strictly from the single-read in-memory snapshot (P1-07, P1-08).
 pub fn validate_codex_tmp_snapshot(

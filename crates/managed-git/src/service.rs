@@ -912,29 +912,45 @@ impl ManagedGitService {
             g.insert(grant.grant_id.clone(), state_arc.clone());
         }
 
-        // Build hardened git Command (never includes PAT or nonce value in env).
-        let mut cmd = Command::new(&self.git_binary);
-        cmd.env_clear();
-        for (k, v) in rj_env_runtime::read_host_minimal_system_env() {
-            cmd.env(k, v);
-        }
-        for (k, v) in hardening.build_env_overrides() {
-            cmd.env(k, v);
-        }
-        if let Ok(Some(ca)) = self.extra_ssl_cainfo.read().map(|g| g.clone()) {
-            cmd.env("GIT_SSL_CAINFO", ca);
-        }
-        cmd.env("GIT_ASKPASS", &self.askpass_binary);
-        cmd.env("RJ_GIT_IPC_ENDPOINT", &ipc_endpoint);
-        cmd.env("RJ_GIT_NONCE_FILE", &nonce_file);
-        cmd.env("RJ_GIT_EXPECTED_ORIGIN", inst.canonical_origin());
+        let build_git_cmd = || {
+            let mut c = Command::new(&self.git_binary);
+            c.env_clear();
+            for (k, v) in rj_env_runtime::read_host_minimal_system_env() {
+                c.env(k, v);
+            }
+            for (k, v) in hardening.build_env_overrides() {
+                c.env(k, v);
+            }
+            let has_test_ca = if let Ok(Some(ca)) = self.extra_ssl_cainfo.read().map(|g| g.clone())
+            {
+                c.env("GIT_SSL_CAINFO", ca);
+                true
+            } else {
+                false
+            };
+            c.env("GIT_ASKPASS", &self.askpass_binary);
+            c.env("RJ_GIT_IPC_ENDPOINT", &ipc_endpoint);
+            c.env("RJ_GIT_NONCE_FILE", &nonce_file);
+            c.env("RJ_GIT_EXPECTED_ORIGIN", inst.canonical_origin());
+            for arg in hardening.build_cli_c_args() {
+                c.arg(arg);
+            }
+            #[cfg(windows)]
+            if has_test_ca {
+                // Localhost test CA has no CRL/OCSP endpoint; Windows SChannel fails with
+                // "the revocation status is unknown" unless revocation check is disabled for test CA.
+                c.arg("-c").arg("http.schannelCheckRevoke=false");
+            }
+            #[cfg(not(windows))]
+            let _ = has_test_ca;
+            for arg in git_args {
+                c.arg(arg);
+            }
+            c
+        };
 
-        for arg in hardening.build_cli_c_args() {
-            cmd.arg(arg);
-        }
-        for arg in git_args {
-            cmd.arg(arg);
-        }
+        // Build hardened git Command (never includes PAT or nonce value in env).
+        let mut cmd = build_git_cmd();
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -947,27 +963,7 @@ impl ManagedGitService {
             Err(rj_run_supervisor::SupervisorError::RunNotFound(_)) => {
                 // Rebuild command cleanly for standalone SupervisedProcess (RunSupervisor still
                 // isolates session / Windows Job Object KILL_ON_JOB_CLOSE and holds Child handle).
-                let mut cmd2 = Command::new(&self.git_binary);
-                cmd2.env_clear();
-                for (k, v) in rj_env_runtime::read_host_minimal_system_env() {
-                    cmd2.env(k, v);
-                }
-                for (k, v) in hardening.build_env_overrides() {
-                    cmd2.env(k, v);
-                }
-                if let Ok(Some(ca)) = self.extra_ssl_cainfo.read().map(|g| g.clone()) {
-                    cmd2.env("GIT_SSL_CAINFO", ca);
-                }
-                cmd2.env("GIT_ASKPASS", &self.askpass_binary);
-                cmd2.env("RJ_GIT_IPC_ENDPOINT", &ipc_endpoint);
-                cmd2.env("RJ_GIT_NONCE_FILE", &nonce_file);
-                cmd2.env("RJ_GIT_EXPECTED_ORIGIN", inst.canonical_origin());
-                for arg in hardening.build_cli_c_args() {
-                    cmd2.arg(arg);
-                }
-                for arg in git_args {
-                    cmd2.arg(arg);
-                }
+                let cmd2 = build_git_cmd();
                 let mut proc = SupervisedProcess::spawn(cmd2)?;
                 let pid = proc.pid();
                 let stdio = proc.take_stdio();
