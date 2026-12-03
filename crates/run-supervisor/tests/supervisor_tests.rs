@@ -942,6 +942,38 @@ fn host_turn_gate_rejects_turn_trigger_and_stale_turn() {
 }
 
 #[test]
+fn host_turn_gate_early_turn_completed_before_confirm_does_not_leave_turn_active() {
+    let monitor = ControlledPointMonitor::new();
+    monitor.set_host_turn_gating("run-race", true);
+    monitor.set_host_thread_id("run-race", "thr-1");
+
+    // Fast turn/completed arrives on stdout reader before start_turn calls confirm_host_turn_id.
+    monitor.begin_host_turn("run-race", 1_000);
+    monitor.complete_host_turn("run-race", Some("thr-1"), Some("turn-1"));
+    monitor.confirm_host_turn_id("run-race", "turn-1").unwrap();
+
+    // Completed turn must stay closed to subsequent inference and allow the next turn cleanly.
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert(
+        "x-codex-turn-metadata".into(),
+        serde_json::json!({
+            "thread_id": "thr-1",
+            "turn_id": "turn-1",
+            "root_turn_id": "turn-1",
+            "request_kind": "turn",
+            "turn_started_at_unix_ms": 1_010
+        })
+        .to_string(),
+    );
+    assert!(monitor
+        .is_host_turn_allowed("run-race", &headers, &serde_json::json!({}))
+        .is_err());
+
+    monitor.begin_host_turn("run-race", 2_000);
+    monitor.confirm_host_turn_id("run-race", "turn-2").unwrap();
+}
+
+#[test]
 fn host_turn_gate_allows_compaction_in_active_turn_and_rejects_other_kinds() {
     let monitor = ControlledPointMonitor::new();
     monitor.set_host_turn_gating("run-cmp", true);

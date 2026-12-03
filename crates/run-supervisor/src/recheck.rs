@@ -212,6 +212,8 @@ struct HostTurnGateState {
     expected_thread_id: Option<String>,
     active_turn_id: Option<String>,
     pending_turn_since_ms: Option<i64>,
+    awaiting_host_confirm: usize,
+    early_completed_turn_ids: Vec<String>,
 }
 
 /// 03 §2 Controlled-Point Recheck monitor.
@@ -254,6 +256,7 @@ impl ControlledPointMonitor {
     pub fn begin_host_turn(&self, run_id: &str, sent_at_unix_ms: i64) {
         if let Ok(mut guard) = self.host_turn_gates.write() {
             if let Some(slot) = guard.get_mut(run_id) {
+                slot.awaiting_host_confirm = slot.awaiting_host_confirm.saturating_add(1);
                 if slot.active_turn_id.is_none() {
                     slot.pending_turn_since_ms = Some(sent_at_unix_ms);
                 }
@@ -263,6 +266,8 @@ impl ControlledPointMonitor {
 
     /// Binds the `turn_id` returned by `turn/start` to the gate.
     /// If an in-flight request already bound a different `turn_id`, returns an error (fail-closed).
+    /// If `turn/completed` for `turn_id` already arrived before this confirmation ran, consumes the
+    /// early completion marker without reviving a finished turn.
     pub fn confirm_host_turn_id(&self, run_id: &str, turn_id: &str) -> Result<(), SupervisorError> {
         let mut guard =
             self.host_turn_gates
@@ -272,6 +277,7 @@ impl ControlledPointMonitor {
                     reason: "host_turn_gates lock poisoned".into(),
                 })?;
         if let Some(slot) = guard.get_mut(run_id) {
+            slot.awaiting_host_confirm = slot.awaiting_host_confirm.saturating_sub(1);
             if let Some(existing) = &slot.active_turn_id {
                 if existing != turn_id {
                     return Err(SupervisorError::ControlledPointViolation {
@@ -281,6 +287,12 @@ impl ControlledPointMonitor {
                         ),
                     });
                 }
+            } else if let Some(pos) = slot
+                .early_completed_turn_ids
+                .iter()
+                .position(|completed| completed == turn_id)
+            {
+                slot.early_completed_turn_ids.remove(pos);
             } else {
                 slot.active_turn_id = Some(turn_id.to_string());
             }
@@ -306,6 +318,11 @@ impl ControlledPointMonitor {
                     (Some(_), None) => slot.pending_turn_since_ms.is_some(),
                 };
                 if thread_matches && turn_matches {
+                    if let Some(id) = turn_id {
+                        if slot.awaiting_host_confirm > 0 {
+                            slot.early_completed_turn_ids.push(id.to_string());
+                        }
+                    }
                     slot.active_turn_id = None;
                     slot.pending_turn_since_ms = None;
                 }
@@ -318,6 +335,7 @@ impl ControlledPointMonitor {
     pub fn abort_pending_host_turn(&self, run_id: &str) {
         if let Ok(mut guard) = self.host_turn_gates.write() {
             if let Some(slot) = guard.get_mut(run_id) {
+                slot.awaiting_host_confirm = slot.awaiting_host_confirm.saturating_sub(1);
                 if slot.active_turn_id.is_none() {
                     slot.pending_turn_since_ms = None;
                 }
