@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+!crates/managed-git/tests/fixtures/test_server.key
+node_modules/
+target/
+dist/
+.DS_Store
+Thumbs.db
+.local/
+.venv/
+**/.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

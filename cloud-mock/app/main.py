@@ -1,0 +1,645 @@
+"""FastAPI mock server implementing contracts/desktop-api.yaml and OIDC."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+
+from app.knowledge import KnowledgeMockStore
+from app.oidc import MockAccount, resolve_bearer_account
+from app.oidc import router as oidc_router
+
+app = FastAPI(title="RJDeskTop Cloud Mock", version="0.1.0")
+app.include_router(oidc_router)
+_KNOWLEDGE = KnowledgeMockStore()
+
+_ACCOUNT_PROJECTS: dict[str, list[dict[str, Any]]] = {
+    "acc-demo-1": [
+        {
+            "project_id": "proj-demo-1",
+            "name": "Demo Project",
+            "capabilities": [
+                "knowledge.read",
+                "knowledge.search",
+                "knowledge.source_snippet.read",
+                "repository.checkout",
+            ],
+            "approval_mode_ceiling": "auto",
+            "external_network_enabled": True,
+            "gitlab_instance_id": "gitlab-corp",
+            "canonical_repo_https_url": "https://gitlab.example.internal/rj/demo.git",
+        },
+        {
+            "project_id": "proj-design-2",
+            "name": "Design Research",
+            "capabilities": ["knowledge.read", "knowledge.search"],
+            "approval_mode_ceiling": "manual",
+            "external_network_enabled": False,
+            "gitlab_instance_id": None,
+            "canonical_repo_https_url": None,
+        },
+    ],
+    "acc-demo-2": [
+        {
+            "project_id": "proj-other-9",
+            "name": "Other Account Project",
+            "capabilities": ["knowledge.read", "knowledge.search"],
+            "approval_mode_ceiling": "manual",
+            "external_network_enabled": False,
+            "gitlab_instance_id": None,
+            "canonical_repo_https_url": None,
+        }
+    ],
+    "acc-readonly-3": [
+        {
+            "project_id": "proj-demo-1",
+            "name": "Demo Project",
+            "capabilities": ["knowledge.read", "knowledge.search"],
+            "approval_mode_ceiling": "manual",
+            "external_network_enabled": False,
+            "gitlab_instance_id": None,
+            "canonical_repo_https_url": None,
+        }
+    ],
+}
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.get("/desktop/v1/bootstrap")
+def bootstrap(account: Annotated[MockAccount, Depends(resolve_bearer_account)]) -> dict:
+    return {
+        "user_id": account.user_id,
+        "account_id": account.account_id,
+        "display_name": account.display_name,
+        "capabilities": list(account.capabilities),
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "min_client_version": "0.1.0",
+        "gitlab_instances": [
+            {
+                "gitlab_instance_id": "gitlab-corp",
+                "canonical_https_host": "gitlab.example.internal",
+                "port": 443,
+            }
+        ],
+    }
+
+
+@app.get("/desktop/v1/projects")
+def list_projects(account: Annotated[MockAccount, Depends(resolve_bearer_account)]) -> dict:
+    return {"projects": _ACCOUNT_PROJECTS.get(account.account_id, [])}
+
+
+@app.get("/desktop/v1/models")
+def list_models(
+    project_id: str | None = Query(None),
+    agent_id: str | None = Query(None),
+    mode: str | None = Query(None),
+) -> dict:
+    return {
+        "catalog_revision": "cat-rev-1",
+        "models": [
+            {
+                "model_id": "ark-code-latest",
+                "provider_id": "volcengine",
+                "available": True,
+                "project_id": project_id,
+                "agent_id": agent_id,
+                "mode": mode,
+            }
+        ],
+    }
+
+
+_MODEL_CATALOG: dict[str, dict[str, Any]] = {
+    "ark-code-latest": {
+        "model_id": "ark-code-latest",
+        "provider_id": "volcengine",
+        "supports_tool_calling": True,
+        "context_window": 131072,
+        "supports_vision": False,
+        "supports_reasoning": True,
+        "supports_responses_api": True,
+        "available": True,
+        "emergency_disabled": False,
+    },
+    "ark-reasoning-pro": {
+        "model_id": "ark-reasoning-pro",
+        "provider_id": "volcengine",
+        "supports_tool_calling": True,
+        "context_window": 131072,
+        "supports_vision": False,
+        "supports_reasoning": True,
+        "supports_responses_api": True,
+        "available": True,
+        "emergency_disabled": False,
+    },
+}
+
+_APPROVAL_RANK = {"manual": 0, "auto": 1, "full_access": 2}
+_RESEARCH_CLASS_ROLES = {"r-researcher", "r-biz", "r-bid", "r-market"}
+
+
+def _default_mode_config(project_id: str) -> dict[str, Any]:
+    return {
+        "project_id": project_id,
+        "mode_config_revision": "mc-rev-1",
+        "modes": {
+            "research": [
+                {
+                    "role_id": "r-researcher",
+                    "role_version_id": "rv-researcher-1.3.0",
+                    "role_name": "研究员",
+                    "cli": "hermes",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "author",
+                    "optional": False,
+                }
+            ],
+            "design": [
+                {
+                    "role_id": "r-biz",
+                    "role_version_id": "rv-biz-1.1.0",
+                    "role_name": "业务分析师",
+                    "cli": "hermes",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "author",
+                    "optional": False,
+                },
+                {
+                    "role_id": "r-arch",
+                    "role_version_id": "rv-arch-1.2.0",
+                    "role_name": "架构分析师",
+                    "cli": "opencode",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "author",
+                    "optional": False,
+                },
+            ],
+            "dev": [
+                {
+                    "role_id": "r-dev",
+                    "role_version_id": "rv-dev-1.4.0",
+                    "role_name": "开发者",
+                    "cli": "opencode",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "author",
+                    "optional": False,
+                },
+                {
+                    "role_id": "r-reviewer",
+                    "role_version_id": "rv-reviewer-1.2.0",
+                    "role_name": "代码审查员",
+                    "cli": "codex",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "reviewer",
+                    "optional": False,
+                },
+            ],
+            "test": [
+                {
+                    "role_id": "r-tester",
+                    "role_version_id": "rv-tester-1.1.0",
+                    "role_name": "测试工程师",
+                    "cli": "codex",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "tester",
+                    "optional": False,
+                }
+            ],
+            "ops": [
+                {
+                    "role_id": "r-ops",
+                    "role_version_id": "rv-ops-1.0.3",
+                    "role_name": "运维工程师",
+                    "cli": "codex",
+                    "model_id": "ark-code-latest",
+                    "available": True,
+                    "unavailable_reason": None,
+                    "position": "author",
+                    "optional": False,
+                }
+            ],
+        },
+        "custom_cli_defaults": {
+            "hermes": "ark-code-latest",
+            "opencode": "ark-code-latest",
+            "codex": "ark-code-latest",
+        },
+        "diversity_warnings": [],
+    }
+
+
+_MODE_CONFIGS: dict[str, dict[str, Any]] = {}
+
+
+def _find_project(project_id: str) -> dict[str, Any] | None:
+    for projs in _ACCOUNT_PROJECTS.values():
+        for p in projs:
+            if p["project_id"] == project_id:
+                return p
+    return None
+
+
+def _find_project_for_account(account_id: str, project_id: str) -> dict[str, Any] | None:
+    for p in _ACCOUNT_PROJECTS.get(account_id, []):
+        if p["project_id"] == project_id:
+            return p
+    return None
+
+
+@app.get("/desktop/v1/mode-config")
+def get_mode_config(project_id: str = Query(...)) -> dict:
+    cfg = _MODE_CONFIGS.setdefault(project_id, _default_mode_config(project_id))
+    return cfg
+
+
+@app.put("/admin/v1/mode-config")
+def put_mode_config(payload: dict[str, Any]) -> dict:
+    project_id = payload.get("project_id", "proj-demo-1")
+    current = _MODE_CONFIGS.setdefault(project_id, _default_mode_config(project_id))
+    base_rev = payload.get("base_revision")
+    if base_rev and base_rev != current["mode_config_revision"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"revision_conflict: expected {current['mode_config_revision']}, got {base_rev}",
+        )
+
+    modes = payload.get("modes", {})
+    diversity_warnings: list[str] = []
+    for mode_name, entries in modes.items():
+        author_models: set[str] = set()
+        reviewer_models: set[str] = set()
+        for entry in entries:
+            cli = entry.get("cli")
+            role_id = entry.get("role_id", "")
+            model_id = entry.get("model_id", "")
+            # 06 §8 CLI layer: Hermes forbidden in ops mode.
+            if mode_name == "ops" and cli == "hermes":
+                raise HTTPException(
+                    status_code=400,
+                    detail="dual_layer_rule_violation: Hermes is forbidden in ops mode (06 §8)",
+                )
+            # 06 §6.3: roles requiring OS sandbox cannot use opencode/hermes.
+            if role_id in {"r-reviewer", "r-tester", "r-ops"} and cli in {"opencode", "hermes"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"incompatible_cli: role {role_id} requires verified OS sandbox",
+                )
+            model_meta = _MODEL_CATALOG.get(model_id)
+            if not model_meta or model_meta.get("emergency_disabled") or not model_meta.get("available"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"invalid_model: {model_id} is not available in catalog",
+                )
+            pos = entry.get("position", "author")
+            if pos == "author":
+                author_models.add(model_id)
+            elif pos == "reviewer":
+                reviewer_models.add(model_id)
+        overlap = sorted(author_models & reviewer_models)
+        if overlap:
+            diversity_warnings.append(
+                f"模式 '{mode_name}' 内作者与审查者配置了相同模型：{', '.join(overlap)}"
+            )
+
+    cur_num = int(current["mode_config_revision"].split("-")[-1])
+    next_rev = f"mc-rev-{cur_num + 1}"
+    updated = {
+        "project_id": project_id,
+        "mode_config_revision": next_rev,
+        "modes": modes,
+        "custom_cli_defaults": payload.get(
+            "custom_cli_defaults", current.get("custom_cli_defaults", {})
+        ),
+        "diversity_warnings": diversity_warnings,
+    }
+    _MODE_CONFIGS[project_id] = updated
+    return updated
+
+
+@app.post("/desktop/v1/runs/authorize")
+def authorize_run(payload: dict[str, Any]) -> dict:
+    project_id = payload.get("project_id", "proj-demo-1")
+    mode = str(payload.get("mode", "")).lower()
+    cli = str(payload.get("cli", "")).lower()
+    model_id = str(payload.get("model_id", ""))
+    mode_config_revision = str(payload.get("mode_config_revision", ""))
+    approval_mode = str(payload.get("approval_mode", "manual")).lower()
+    role_version_id = payload.get("role_version_id")
+    local_role_hash = payload.get("local_role_hash")
+    is_research_class = bool(payload.get("is_research_class", False))
+    requested_caps = list(payload.get("requested_capabilities", []))
+
+    if not mode_config_revision:
+        raise HTTPException(status_code=400, detail="missing_mode_config_revision")
+
+    # 06 §8 CLI layer: Hermes forbidden in ops mode or with deploy/repo_write.
+    if cli == "hermes" and mode == "ops":
+        raise HTTPException(
+            status_code=403,
+            detail="dual_layer_rule_violation: Hermes is forbidden in ops mode (06 §8)",
+        )
+    if cli == "hermes" and any(c in {"environment.deploy", "repository.write"} for c in requested_caps):
+        raise HTTPException(
+            status_code=403,
+            detail="dual_layer_rule_violation: Hermes cannot obtain deploy or repository.write (06 §8)",
+        )
+
+    # 06 §8 Role layer: research_class cannot obtain deploy or repository.write.
+    role_is_research = is_research_class or (
+        isinstance(role_version_id, str)
+        and any(role_version_id.startswith(f"rv-{r.removeprefix('r-')}") for r in _RESEARCH_CLASS_ROLES)
+    )
+    if role_is_research and any(c in {"environment.deploy", "repository.write"} for c in requested_caps):
+        raise HTTPException(
+            status_code=403,
+            detail="dual_layer_rule_violation: research-class role cannot obtain deploy or repository.write (06 §8)",
+        )
+
+    # 06 §5.3: validate model & approval ceiling.
+    model_meta = _MODEL_CATALOG.get(model_id)
+    if not model_meta or model_meta.get("emergency_disabled") or not model_meta.get("available"):
+        raise HTTPException(status_code=403, detail=f"model_unavailable: {model_id}")
+
+    proj = _find_project(project_id)
+    if proj is not None:
+        ceiling = str(proj.get("approval_mode_ceiling", "manual")).lower()
+        if _APPROVAL_RANK.get(approval_mode, 99) > _APPROVAL_RANK.get(ceiling, 0):
+            raise HTTPException(
+                status_code=403,
+                detail=f"approval_ceiling_exceeded: {approval_mode} > {ceiling}",
+            )
+
+    if not role_version_id and not local_role_hash and mode == "custom":
+        raise HTTPException(status_code=400, detail="missing_role_version_id_or_local_role_hash")
+
+    granted = list(proj["capabilities"]) if proj else ["knowledge.search"]
+    if "model.invoke" not in granted:
+        granted.append("model.invoke")
+
+    return {
+        "run_id": f"run-{payload.get('task_id', '1')}",
+        "run_inference_token": "mock-run-inference-token",
+        "expires_at": datetime.now(timezone.utc).isoformat(),
+        "catalog_revision": "cat-rev-1",
+        "policy_revision": "pol-rev-1",
+        "granted_capabilities": granted,
+    }
+
+
+@app.post("/desktop/v1/knowledge/search")
+def knowledge_search(
+    payload: dict[str, Any],
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+) -> dict:
+    project_id = str(payload.get("project_id", ""))
+    project = _find_project_for_account(account.account_id, project_id)
+    return _KNOWLEDGE.search(account, project, payload)
+
+
+@app.post("/desktop/v1/knowledge/snippets")
+def knowledge_snippets(
+    payload: dict[str, Any],
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+) -> dict:
+    project_id = str(payload.get("project_id", ""))
+    project = _find_project_for_account(account.account_id, project_id)
+    return _KNOWLEDGE.fetch_snippet(account, project, payload)
+
+
+@app.post("/desktop/v1/graph/query")
+def graph_query(
+    payload: dict[str, Any],
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+) -> dict:
+    project_id = str(payload.get("project_id", ""))
+    project = _find_project_for_account(account.account_id, project_id)
+    return _KNOWLEDGE.graph_query(account, project, payload)
+
+
+@app.post("/admin/v1/knowledge/mock/revoke-acl")
+def admin_mock_revoke_acl(payload: dict[str, Any]) -> dict:
+    return _KNOWLEDGE.set_revoked_acl(
+        str(payload.get("account_id", "")),
+        str(payload.get("project_id", "")),
+        list(payload.get("revoked", [])),
+    )
+
+
+@app.post("/admin/v1/knowledge/mock/simulate")
+def admin_mock_simulate_knowledge(payload: dict[str, Any]) -> dict:
+    return _KNOWLEDGE.simulate_index_event(payload)
+
+
+@app.post("/admin/v1/knowledge/mock/reset")
+def admin_mock_reset_knowledge() -> dict:
+    _KNOWLEDGE.reset()
+    return {"status": "reset"}
+
+
+@app.post("/desktop/v1/repositories/checkout-grants")
+def checkout_grants(payload: dict[str, Any]) -> dict:
+    return {
+        "grant_id": "grant-1",
+        "action": payload.get("action", "checkout"),
+        "expires_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+_SHARED_ARTIFACTS: dict[str, dict[str, Any]] = {}
+_ACCEPTANCES: list[dict[str, Any]] = []
+
+
+@app.post("/desktop/v1/artifacts")
+def upload_artifact(payload: dict[str, Any]) -> dict:
+    project_id = payload.get("project_id")
+    artifact_id = payload.get("artifact_id")
+    version = payload.get("version")
+    content_sha256 = payload.get("content_sha256")
+    idempotency_key = payload.get("idempotency_key")
+    if not all([project_id, artifact_id, version is not None, content_sha256, idempotency_key]):
+        raise HTTPException(status_code=400, detail="missing_required_artifact_fields")
+
+    existing = _SHARED_ARTIFACTS.get(str(idempotency_key))
+    if existing is not None:
+        if existing["verified_sha256"] != content_sha256 or existing["artifact_id"] != artifact_id:
+            raise HTTPException(status_code=409, detail="idempotency_key_payload_mismatch")
+        return existing
+
+    rec = {
+        "artifact_id": str(artifact_id),
+        "version": int(version),
+        "verified_sha256": str(content_sha256),
+    }
+    _SHARED_ARTIFACTS[str(idempotency_key)] = rec
+    return rec
+
+
+@app.post("/desktop/v1/acceptances")
+def record_acceptance(payload: dict[str, Any] | None = None) -> dict:
+    body = payload or {}
+    if body.get("actor_type") == "agent":
+        raise HTTPException(
+            status_code=403,
+            detail="agent_acceptance_forbidden: acceptance must bind to a human user (01 §4)",
+        )
+    decision = body.get("decision", "accepted")
+    if decision not in {"accepted", "rejected"}:
+        raise HTTPException(status_code=400, detail=f"invalid_decision: {decision}")
+    rec = {
+        "acceptance_id": f"acc-rec-{len(_ACCEPTANCES) + 1}",
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _ACCEPTANCES.append({**rec, **body})
+    return rec
+
+
+@app.get("/desktop/v1/releases")
+def list_releases() -> dict:
+    return {
+        "releases": [
+            {
+                "version": "0.1.0",
+                "min_compatible_version": "0.1.0",
+                "platforms": ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"],
+            }
+        ]
+    }
+
+
+@app.get("/desktop/v1/market/extensions")
+def market_extensions(
+    category: str | None = Query(None),
+    q: str | None = Query(None),
+) -> dict:
+    items = [
+        {
+            "extension_id": "ext-role-researcher",
+            "category": "role",
+            "name": "Market Researcher",
+            "description": "Read-only research role",
+            "latest_version": "1.0.0",
+            "origin": "preset",
+            "tags": ["research"],
+        }
+    ]
+    if category:
+        items = [i for i in items if i["category"] == category]
+    if q:
+        items = [i for i in items if q.lower() in i["name"].lower()]
+    return {"extensions": items}
+
+
+@app.post("/desktop/v1/market/submissions", status_code=201)
+def create_submission() -> dict:
+    return {"submission_id": "sub-1", "status": "draft"}
+
+
+@app.post("/desktop/v1/market/submissions/{id}/finalize")
+def finalize_submission(id: str) -> dict:
+    return {"submission_id": id, "status": "pending_review"}
+
+
+@app.post("/desktop/v1/market/submissions/{id}/withdraw")
+def withdraw_submission(id: str) -> dict:
+    return {"submission_id": id, "status": "submission_withdrawn"}
+
+
+@app.get("/desktop/v1/market/submissions/mine")
+def my_submissions() -> dict:
+    return {"submissions": []}
+
+
+@app.get("/desktop/v1/market/submissions/{id}/check-reports")
+def author_check_reports(id: str) -> dict:
+    return {"submission_id": id, "passed": True, "findings": []}
+
+
+@app.post("/desktop/v1/market/extensions/{id}/versions", status_code=201)
+def submit_new_version(id: str) -> dict:
+    return {"extension_id": id, "submission_id": "sub-2", "status": "draft"}
+
+
+@app.get("/desktop/v1/market/extensions/{id}/versions/{version}/download")
+def download_extension_version(id: str, version: str) -> dict:
+    return {"extension_id": id, "version": version, "sha256": "mock-sha256"}
+
+
+@app.post("/desktop/v1/market/versions/{id}/withdrawal-requests")
+def request_version_withdrawal(id: str) -> dict:
+    return {"version_id": id, "status": "withdrawal_requested"}
+
+
+@app.get("/desktop/v1/market/revocations")
+def list_revocations(cursor: str | None = Query(None)) -> dict:
+    return {"cursor": cursor or "0", "next_cursor": "1", "events": []}
+
+
+@app.post("/desktop/v1/tool-leases/sync")
+def sync_tool_leases(payload: dict[str, Any]) -> dict:
+    return {"run_id": payload.get("run_id", "run-1"), "ttl_seconds": 300, "revoked": []}
+
+
+@app.get("/admin/v1/market/submissions")
+def admin_list_submissions(status: str | None = Query(None)) -> dict:
+    return {"status_filter": status, "submissions": []}
+
+
+@app.get("/admin/v1/market/submissions/{id}/check-reports")
+def admin_check_reports(id: str) -> dict:
+    return {"submission_id": id, "passed": True, "findings": []}
+
+
+@app.post("/admin/v1/market/submissions/{id}/decision")
+def admin_submission_decision(id: str) -> dict:
+    return {"submission_id": id, "status": "published"}
+
+
+@app.post("/admin/v1/market/submissions/{id}/publish-retry")
+def admin_publish_retry(id: str) -> dict:
+    return {"submission_id": id, "status": "published"}
+
+
+@app.post("/admin/v1/market/versions/{id}/withdraw")
+def admin_withdraw_version(id: str) -> dict:
+    return {"version_id": id, "status": "withdrawn"}
+
+
+@app.post("/admin/v1/market/versions/{id}/revoke")
+def admin_revoke_version(id: str) -> dict:
+    return {"version_id": id, "status": "revoked"}
+
+
+@app.post("/admin/v1/market/versions/{id}/visibility-changes")
+def admin_create_visibility_change(id: str, payload: dict[str, Any]) -> dict:
+    if payload.get("mixed"):
+        raise HTTPException(status_code=400, detail="mixed_shrink_and_expand_forbidden")
+    return {"version_id": id, "status": "pending_review"}
+
+
+@app.get("/admin/v1/market/visibility-changes")
+def admin_list_visibility_changes(status: str | None = Query(None)) -> dict:
+    return {"status_filter": status, "visibility_changes": []}
+
+
+@app.post("/admin/v1/market/visibility-changes/{id}/decision")
+def admin_visibility_decision(id: str) -> dict:
+    return {"visibility_change_id": id, "status": "approved"}

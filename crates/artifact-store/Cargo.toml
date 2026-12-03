@@ -1,0 +1,19 @@
+[package]
+name = "rj-artifact-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+crc32fast = "1"
+flate2 = "1"
+rj-journal = { path = "../journal" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
