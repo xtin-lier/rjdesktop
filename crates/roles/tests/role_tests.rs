@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 
+#[cfg(unix)]
 use futures_util::{SinkExt, StreamExt};
-use rj_agent_adapter::{AgentAdapter, CliEngine, CodexAdapter, HermesAdapter, OpenCodeAdapter};
+#[cfg(unix)]
+use rj_agent_adapter::CodexAdapter;
+use rj_agent_adapter::{AgentAdapter, CliEngine, HermesAdapter, OpenCodeAdapter};
 use rj_approval::{
     ApprovalAction, ApprovalCliEngine, ApprovalDecisionKind, ApprovalMode, ApprovalService,
     ProjectApprovalPolicy,
 };
 use rj_env_runtime::{AccountRuntimePaths, LocalEnvRuntime};
+#[cfg(unix)]
 use rj_model_broker::{
     ModelBroker, ModelBrokerService, RunRegistration, UpstreamAuth, WireProtocol,
 };
@@ -27,7 +33,9 @@ use rj_run_supervisor::{ControlledPointKind, ControlledPointMonitor, LocalRunSup
 use rj_tool_broker::ToolBrokerService;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::net::TcpListener;
+#[cfg(unix)]
 use tokio_tungstenite::tungstenite::Message;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1020,35 +1028,36 @@ async fn a09_hermes_role_conversion_hijack_and_skill_dir_write_constraint() {
 
     // Also test real Hermes Gateway protocol wiring via mock WS gateway verifying `session.create`
     // sends `ignore_rules=true` and `HERMES_EPHEMERAL_SYSTEM_PROMPT` without repo markers.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gw_port = listener.local_addr().unwrap().port();
-    let seen_create = Arc::new(Mutex::new(None::<Value>));
-    let seen_create_c = seen_create.clone();
-    let gw_handle = tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
-            if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
-                let (mut write, mut read) = ws.split();
-                while let Some(Ok(Message::Text(txt))) = read.next().await {
-                    let msg: Value = serde_json::from_str(&txt).unwrap();
-                    if msg.get("method").and_then(|v| v.as_str()) == Some("session.create") {
-                        *seen_create_c.lock().unwrap() = Some(msg.clone());
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": msg["id"],
-                            "result": { "stored_session_id": "sess-a09", "execution_generation": 1 }
-                        });
-                        let _ = write.send(Message::Text(resp.to_string())).await;
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let fake_hermes = tmp.path().join("fake-hermes.sh");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = listener.local_addr().unwrap().port();
+        let seen_create = Arc::new(Mutex::new(None::<Value>));
+        let seen_create_c = seen_create.clone();
+        let gw_handle = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+                    let (mut write, mut read) = ws.split();
+                    while let Some(Ok(Message::Text(txt))) = read.next().await {
+                        let msg: Value = serde_json::from_str(&txt).unwrap();
+                        if msg.get("method").and_then(|v| v.as_str()) == Some("session.create") {
+                            *seen_create_c.lock().unwrap() = Some(msg.clone());
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": { "stored_session_id": "sess-a09", "execution_generation": 1 }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let fake_hermes = tmp.path().join("fake-hermes.sh");
         fs::write(
             &fake_hermes,
             format!(
@@ -1059,10 +1068,7 @@ async fn a09_hermes_role_conversion_hijack_and_skill_dir_write_constraint() {
         let mut perms = fs::metadata(&fake_hermes).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake_hermes, perms).unwrap();
-    }
 
-    #[cfg(unix)]
-    {
         let short_tmp2 = TempDir::new().unwrap();
         let paths2 = AccountRuntimePaths::new(&ws_root, "acc-hermes-2").unwrap();
         let env_rt2 = Arc::new(LocalEnvRuntime::new(paths2, short_tmp2.path()).unwrap());
@@ -1106,8 +1112,8 @@ async fn a09_hermes_role_conversion_hijack_and_skill_dir_write_constraint() {
         let toolsets = create_msg["params"]["toolsets"].as_array().unwrap();
         assert!(!toolsets.iter().any(|v| v.as_str() == Some("skills")));
         let _ = adapter2.cancel("run-hermes-gw-a09").await;
+        let _ = gw_handle.await;
     }
-    let _ = gw_handle.await;
 
     // Preview helper marks incompatible CLIs gracefully.
     let ctx_preview = rj_roles::RoleConvertContext {
