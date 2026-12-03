@@ -31,7 +31,9 @@ use rj_roles::{
 };
 use rj_run_supervisor::{ControlledPointKind, ControlledPointMonitor, LocalRunSupervisor};
 use rj_tool_broker::ToolBrokerService;
-use serde_json::{json, Value};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 use tempfile::TempDir;
 #[cfg(unix)]
 use tokio::net::TcpListener;
