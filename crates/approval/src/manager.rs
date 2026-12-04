@@ -275,6 +275,37 @@ impl ApprovalService {
         }
     }
 
+    /// Returns a copy of `RunRoleGuards` for `run_id`, if registered.
+    pub fn run_role_guards(&self, run_id: &str) -> Option<RunRoleGuards> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.run_guards.get(run_id).cloned())
+    }
+
+    /// Appends additional forbidden write roots (such as `$HERMES_HOME` protected paths)
+    /// to an attached Run's `RunRoleGuards` without overwriting `is_research_class`.
+    pub fn extend_run_forbidden_write_roots(
+        &self,
+        run_id: &str,
+        extra_roots: Vec<std::path::PathBuf>,
+    ) -> Result<(), ApprovalError> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| ApprovalError::StatePoisoned)?;
+        if !g.runs.contains_key(run_id) {
+            return Err(ApprovalError::RunNotFound(run_id.to_string()));
+        }
+        let guards = g.run_guards.entry(run_id.to_string()).or_default();
+        for root in extra_roots {
+            if !guards.forbidden_write_roots.contains(&root) {
+                guards.forbidden_write_roots.push(root);
+            }
+        }
+        Ok(())
+    }
+
     pub fn detach_run(&self, run_id: &str) {
         if let Ok(mut g) = self.inner.write() {
             g.run_guards.remove(run_id);

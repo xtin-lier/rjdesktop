@@ -147,6 +147,18 @@ impl PersistentCoordinator {
         pid: Option<u32>,
         has_external_side_effects: bool,
     ) -> Result<(TaskRecord, RunRecord), CoordinatorError> {
+        self.start_run_with_id(task_id, None, resource_key, pid, has_external_side_effects)
+    }
+
+    /// Start a new Run with an optional caller-supplied `run_id` (e.g. from `/desktop/v1/runs/authorize`).
+    pub fn start_run_with_id(
+        &self,
+        task_id: &str,
+        run_id_override: Option<&str>,
+        resource_key: &str,
+        pid: Option<u32>,
+        has_external_side_effects: bool,
+    ) -> Result<(TaskRecord, RunRecord), CoordinatorError> {
         let mut task = self
             .store
             .get_task(task_id)?
@@ -162,7 +174,10 @@ impl PersistentCoordinator {
         }
 
         let now = Utc::now().to_rfc3339();
-        let run_id = format!("run-{}", Uuid::new_v4());
+        let run_id = run_id_override
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("run-{}", Uuid::new_v4()));
 
         self.store
             .acquire_or_transfer_write_lock(&WriteLockRecord {
@@ -346,6 +361,48 @@ impl PersistentCoordinator {
             payload: json!({
                 "resolution": resolution.as_str(),
                 "reason": reason,
+            }),
+        })?;
+
+        Ok(task)
+    }
+
+    /// Manually releases a task's write lock after an unconfirmed stop while explicitly
+    /// preserving `outcome_unknown` state and auditing "停止未确认（已手动释放）" (01 §8).
+    pub fn manual_release_write_lock(
+        &self,
+        task_id: &str,
+        released_by: &str,
+        reason: &str,
+    ) -> Result<TaskRecord, CoordinatorError> {
+        let mut task = self
+            .store
+            .get_task(task_id)?
+            .ok_or_else(|| CoordinatorError::TaskNotFound(task_id.to_string()))?;
+        let from = TaskState::from_str(&task.state)
+            .map_err(|reason| CoordinatorError::CorruptedState { reason })?;
+        if from != TaskState::OutcomeUnknown {
+            return Err(CoordinatorError::InvalidTransition {
+                from,
+                to: TaskState::OutcomeUnknown,
+            });
+        }
+
+        let now = Utc::now().to_rfc3339();
+        task.write_lock_owner = None;
+        task.updated_at = now;
+        self.store.upsert_task(&task)?;
+        self.store.release_write_locks_for_task(task_id)?;
+
+        self.store.append(NewJournalEntry {
+            task_id: task.task_id.clone(),
+            run_id: task.active_run_id.clone(),
+            kind: "write_lock_manually_released".into(),
+            payload: json!({
+                "released_by": released_by,
+                "reason": reason,
+                "stop_status": "停止未确认（已手动释放）",
+                "state_preserved": "outcome_unknown",
             }),
         })?;
 
@@ -718,5 +775,49 @@ mod tests {
         assert_eq!(sw.payload["from_mode"].as_str(), Some("auto"));
         assert_eq!(sw.payload["to_mode"].as_str(), Some("manual"));
         assert_eq!(sw.payload["switched_by"].as_str(), Some("alice"));
+    }
+
+    #[test]
+    fn manual_release_write_lock_releases_lock_but_preserves_outcome_unknown() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(SqliteFileJournalStore::open(dir.path()).unwrap());
+        let coord = PersistentCoordinator::new(store.clone());
+
+        coord
+            .create_task("t-manual-rel", "proj-1", "acc-1", "Ops Stop", "ops")
+            .unwrap();
+        coord
+            .transition_task("t-manual-rel", TaskState::Ready, None)
+            .unwrap();
+        coord
+            .start_run("t-manual-rel", "deploy:prod", Some(333), true)
+            .unwrap();
+        let stopped = coord
+            .stop_task("t-manual-rel", false, "deploy timeout")
+            .unwrap();
+        assert_eq!(stopped.state, "outcome_unknown");
+        assert!(!store
+            .list_write_locks_for_task("t-manual-rel")
+            .unwrap()
+            .is_empty());
+
+        let released = coord
+            .manual_release_write_lock("t-manual-rel", "acc-ops", "operator reviewed logs")
+            .unwrap();
+        assert_eq!(released.state, "outcome_unknown");
+        assert!(released.write_lock_owner.is_none());
+        assert!(store
+            .list_write_locks_for_task("t-manual-rel")
+            .unwrap()
+            .is_empty());
+        let entries = store.read_task_journal("t-manual-rel").unwrap();
+        let ev = entries
+            .iter()
+            .find(|e| e.kind == "write_lock_manually_released")
+            .expect("audit entry must exist");
+        assert_eq!(
+            ev.payload["stop_status"].as_str(),
+            Some("停止未确认（已手动释放）")
+        );
     }
 }

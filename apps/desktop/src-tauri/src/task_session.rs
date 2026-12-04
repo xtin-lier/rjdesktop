@@ -20,11 +20,12 @@ use rj_egress_proxy::{ControlledFetchRequest, EgressPolicy, RunModeKind};
 use rj_journal::{atomic_write_verified, sha256_hex, NewJournalEntry, SqliteFileJournalStore};
 use rj_knowledge::{
     CachedControlledLink, EvidenceType, KnowledgeAuthContext, KnowledgeSearchHit,
-    LocalKnowledgeStore, SnippetAccessChannel,
+    LocalKnowledgeStore,
 };
 use rj_roles::{
     compute_effective_capabilities, default_mode_config, default_model_catalog,
-    fetch_mode_config_from_cloud, CliPlatformCapabilities, CollaborationPosition, DraftSendCheck,
+    fetch_mode_config_from_cloud, resolve_custom_cli_default_model, CliPlatformCapabilities,
+    CollaborationPosition, CustomOrchestrationPlan, CustomPlanValidationResult, DraftSendCheck,
     EffectiveRoleCapabilities, ModeConfig, ModeConfigChangeNotice, ModeRoleAssignment,
     ModelCatalogEntry, ProjectCapabilityContext, RoleBundle, TaskMode, TaskModeConfigSession,
     CAP_ENVIRONMENT_DEPLOY, CAP_REPOSITORY_CHECKOUT,
@@ -150,6 +151,457 @@ pub struct SlashCommandOptionView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowRunTrace {
+    pub run_id: String,
+    pub role_id: String,
+    pub role_name: String,
+    pub cli: CliEngine,
+    pub model_id: String,
+    #[serde(default)]
+    pub upstream_resolved_model: Option<String>,
+    pub catalog_revision: String,
+    pub policy_revision: String,
+    pub execution_mode: String,
+    #[serde(default)]
+    pub hermes_home: Option<String>,
+    #[serde(default)]
+    pub opencode_cwd: Option<String>,
+    #[serde(default)]
+    pub codex_home: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub protected_roots_enforced: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResearchWorkflowState {
+    pub stage: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub latest_version: u32,
+    #[serde(default)]
+    pub citations_count: usize,
+    #[serde(default)]
+    pub evidence_gaps_count: usize,
+    #[serde(default)]
+    pub controlled_egress_enabled: bool,
+    #[serde(default)]
+    pub controlled_browser_enabled: bool,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignNoSourceContract {
+    pub has_local_code: bool,
+    pub opencode_cwd: String,
+    pub shell_disabled: bool,
+    pub repos_read_only: bool,
+    #[serde(default)]
+    pub pinned_knowledge_snapshot_id: Option<String>,
+    pub read_only_summary_only: bool,
+    #[serde(default)]
+    pub needs_source_markers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignDivergenceItem {
+    pub divergence_id: String,
+    pub topic: String,
+    pub section: String,
+    pub business_role_name: String,
+    pub business_position: String,
+    pub business_evidence: String,
+    pub architect_role_name: String,
+    pub architect_position: String,
+    pub architect_evidence: String,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub resolution_note: Option<String>,
+    #[serde(default)]
+    pub resolved_by_account_id: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesignWorkflowState {
+    pub stage: String,
+    pub rework_round: u32,
+    pub max_auto_rework: u32,
+    #[serde(default)]
+    pub business_artifact_id: Option<String>,
+    #[serde(default)]
+    pub business_latest_version: u32,
+    #[serde(default)]
+    pub architect_artifact_id: Option<String>,
+    #[serde(default)]
+    pub architect_latest_version: u32,
+    pub no_source_contract: DesignNoSourceContract,
+    #[serde(default)]
+    pub same_model_notice: Option<String>,
+    #[serde(default)]
+    pub divergences: Vec<DesignDivergenceItem>,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevCheckpointRecord {
+    pub checkpoint_id: String,
+    pub version: u32,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub base_commit_sha: String,
+    pub base_tree_hash: String,
+    pub head_commit_sha: String,
+    pub tree_hash: String,
+    pub diff_sha256: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub dev_run_id: String,
+    pub created_at: String,
+    pub pre_integrate_recheck_passed: bool,
+    #[serde(default)]
+    pub pre_integrate_recheck_error: Option<String>,
+    #[serde(default)]
+    pub integrated_branch_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevTestResult {
+    pub test_run_id: String,
+    pub checkpoint_id: String,
+    pub checkpoint_commit_sha: String,
+    pub checkpoint_tree_hash: String,
+    pub test_worktree_path: String,
+    pub verified_worktree_commit_sha: String,
+    pub verified_worktree_tree_hash: String,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub output_excerpt: String,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevBlindReviewRecord {
+    pub reviewer_role_id: String,
+    pub reviewer_role_name: String,
+    pub cli: CliEngine,
+    pub model_id: String,
+    #[serde(default)]
+    pub upstream_resolved_model: Option<String>,
+    pub run_id: String,
+    pub checkpoint_id: String,
+    pub checkpoint_commit_sha: String,
+    pub checkpoint_tree_hash: String,
+    pub blind_round: u32,
+    pub peer_reviews_excluded: bool,
+    pub status: String,
+    pub summary: String,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub review_id: String,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevDivergenceItem {
+    pub divergence_id: String,
+    pub topic: String,
+    pub section: String,
+    pub side_a_label: String,
+    pub side_a_position: String,
+    pub side_a_evidence: String,
+    pub side_b_label: String,
+    pub side_b_position: String,
+    pub side_b_evidence: String,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub resolution_note: Option<String>,
+    #[serde(default)]
+    pub resolved_by_account_id: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevPushConfirmationState {
+    pub confirmation_id: String,
+    pub action_fingerprint: String,
+    pub run_id: String,
+    pub grant_id: String,
+    pub remote_https_url: String,
+    pub target_ref: String,
+    pub commit_sha: String,
+    pub requested_at: String,
+    pub status: String,
+    #[serde(default)]
+    pub pushed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevWorkflowState {
+    pub stage: String,
+    pub repo_id: String,
+    pub repo_dir: String,
+    pub canonical_repo_https_url: String,
+    pub base_ref: String,
+    pub base_commit_sha: String,
+    pub dev_worktree_dir: String,
+    #[serde(default)]
+    pub integration_branch: String,
+    pub pre_integrate_recheck_passed: bool,
+    #[serde(default)]
+    pub pre_integrate_recheck_error: Option<String>,
+    #[serde(default)]
+    pub same_model_notice: Option<String>,
+    #[serde(default)]
+    pub checkpoints: Vec<DevCheckpointRecord>,
+    #[serde(default)]
+    pub test_results: Vec<DevTestResult>,
+    #[serde(default)]
+    pub blind_reviews: Vec<DevBlindReviewRecord>,
+    #[serde(default)]
+    pub divergences: Vec<DevDivergenceItem>,
+    #[serde(default)]
+    pub push_state: Option<DevPushConfirmationState>,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TestExecutionRecord {
+    pub execution_id: String,
+    pub run_id: String,
+    pub test_kind: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub verified_commit_sha: Option<String>,
+    #[serde(default)]
+    pub verified_tree_hash: Option<String>,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub output_excerpt: String,
+    pub executed_scope: String,
+    #[serde(default)]
+    pub uncovered_items: Vec<String>,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TestWorkflowState {
+    pub stage: String,
+    pub test_kind: String,
+    pub selected_role_id: String,
+    pub selected_cli: CliEngine,
+    pub selected_model_id: String,
+    #[serde(default)]
+    pub target_env_or_url: Option<String>,
+    pub has_local_code: bool,
+    pub d05_switched_to_dev: bool,
+    #[serde(default)]
+    pub d05_dev_run_id: Option<String>,
+    #[serde(default)]
+    pub d05_checkout_grant_id: Option<String>,
+    pub d05_returned_to_test: bool,
+    #[serde(default)]
+    pub d05_switch_history: Vec<String>,
+    #[serde(default)]
+    pub uncovered_items: Vec<String>,
+    #[serde(default)]
+    pub test_results: Vec<TestExecutionRecord>,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpsApprovalTicket {
+    pub ticket_id: String,
+    pub run_id: String,
+    pub environment: String,
+    pub release_version: String,
+    pub idempotency_key: String,
+    pub rollback_plan: String,
+    pub verification_criteria: String,
+    pub confirmation_id: String,
+    pub action_fingerprint: String,
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpsDeployExecutionRecord {
+    pub deployment_id: String,
+    pub ticket_id: String,
+    pub run_id: String,
+    pub environment: String,
+    pub release_version: String,
+    pub idempotency_key: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub artifact_version: Option<u32>,
+    pub executed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpsDeployStatusCheck {
+    pub check_id: String,
+    pub environment: String,
+    pub release_version: String,
+    pub idempotency_key: String,
+    pub remote_state: String,
+    pub detail: String,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpsWorkflowState {
+    pub stage: String,
+    pub connector_name: String,
+    pub d10_boundary_notice: String,
+    pub write_lock_held: bool,
+    #[serde(default)]
+    pub stop_outcome_note: Option<String>,
+    #[serde(default)]
+    pub diagnostic_logs: Vec<String>,
+    #[serde(default)]
+    pub diagnostic_artifact_id: Option<String>,
+    #[serde(default)]
+    pub diagnostic_artifact_version: Option<u32>,
+    #[serde(default)]
+    pub approval_tickets: Vec<OpsApprovalTicket>,
+    #[serde(default)]
+    pub executions: Vec<OpsDeployExecutionRecord>,
+    #[serde(default)]
+    pub last_status_check: Option<OpsDeployStatusCheck>,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomParallelBranchResult {
+    pub branch_id: String,
+    pub participant_id: String,
+    pub role_name: String,
+    pub cli: CliEngine,
+    pub model_id: String,
+    pub run_id: String,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomReviewRecord {
+    pub node_id: String,
+    pub author_node_id: String,
+    pub reviewer_participant_id: String,
+    pub reviewer_role_name: String,
+    pub cli: CliEngine,
+    pub model_id: String,
+    #[serde(default)]
+    pub upstream_resolved_model: Option<String>,
+    pub blind_review: bool,
+    pub peer_reviews_excluded: bool,
+    pub rework_round: u32,
+    pub status: String,
+    pub summary: String,
+    pub artifact_id: String,
+    pub artifact_version: u32,
+    pub review_id: String,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomWorkflowNodeTrace {
+    pub node_id: String,
+    pub node_kind: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub run_ids: Vec<String>,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub parallel_results: Vec<CustomParallelBranchResult>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomUserConfirmDecision {
+    pub node_id: String,
+    pub decision: String,
+    pub note: String,
+    pub decided_by_account_id: String,
+    pub decided_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomWorkflowState {
+    pub stage: String,
+    pub plan: CustomOrchestrationPlan,
+    pub validation: CustomPlanValidationResult,
+    #[serde(default)]
+    pub current_node_index: usize,
+    #[serde(default)]
+    pub current_rework_round: u32,
+    #[serde(default)]
+    pub pending_user_confirm_node_id: Option<String>,
+    #[serde(default)]
+    pub pending_user_confirm_prompt: Option<String>,
+    #[serde(default)]
+    pub no_source_enforced: bool,
+    #[serde(default)]
+    pub pinned_knowledge_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub same_model_notices: Vec<String>,
+    #[serde(default)]
+    pub node_traces: Vec<CustomWorkflowNodeTrace>,
+    #[serde(default)]
+    pub reviews: Vec<CustomReviewRecord>,
+    #[serde(default)]
+    pub decisions: Vec<CustomUserConfirmDecision>,
+    #[serde(default)]
+    pub runs: Vec<WorkflowRunTrace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TaskWorkflowState {
+    #[serde(default)]
+    pub research: Option<ResearchWorkflowState>,
+    #[serde(default)]
+    pub design: Option<DesignWorkflowState>,
+    #[serde(default)]
+    pub dev: Option<DevWorkflowState>,
+    #[serde(default)]
+    pub test: Option<TestWorkflowState>,
+    #[serde(default)]
+    pub ops: Option<OpsWorkflowState>,
+    #[serde(default)]
+    pub custom: Option<CustomWorkflowState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredTaskSession {
     pub task_id: String,
     pub project_id: String,
@@ -173,6 +625,8 @@ pub struct StoredTaskSession {
     pub has_local_code: bool,
     #[serde(default)]
     pub pinned_knowledge_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub workflow: Option<TaskWorkflowState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -209,6 +663,12 @@ pub struct TaskSessionView {
     pub slash_commands: Vec<SlashCommandOptionView>,
     pub process_spawned: bool,
     pub model_quota_consumed: bool,
+    #[serde(default)]
+    pub has_local_code: bool,
+    #[serde(default)]
+    pub write_lock_held: bool,
+    #[serde(default)]
+    pub workflow: Option<TaskWorkflowState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -746,10 +1206,34 @@ pub fn compute_permission_prompts(
         prompts.push(PermissionPromptItem {
             code: "empty_custom_crew".into(),
             severity: "blocking".into(),
-            message: "自定义模式尚未配置参与角色或工作流模板（完整编排将于第 25 步接入）。".into(),
+            message:
+                "自定义模式尚未配置参与角色或流程节点，请在上方编排表单添加角色或选择工作流模板。"
+                    .into(),
             action_hint: None,
             read_only_allowed: false,
         });
+    }
+    if session.mode == TaskMode::Custom {
+        if let Some(custom) = session.workflow.as_ref().and_then(|w| w.custom.as_ref()) {
+            for err in &custom.validation.blocking_errors {
+                prompts.push(PermissionPromptItem {
+                    code: "custom_orchestration_invalid".into(),
+                    severity: "blocking".into(),
+                    message: err.clone(),
+                    action_hint: Some("请在自定义编排表单中修正后保存。".into()),
+                    read_only_allowed: false,
+                });
+            }
+            if !session.has_local_code {
+                prompts.push(PermissionPromptItem {
+                    code: "custom_no_source_contract".into(),
+                    severity: "info".into(),
+                    message: "当前项目无本地源码：自定义编排严格执行 01 §3 无源码只读契约（关闭 Shell、固定知识快照、不可写仓库）。".into(),
+                    action_hint: None,
+                    read_only_allowed: true,
+                });
+            }
+        }
     }
 
     for p in participants {
@@ -1092,6 +1576,14 @@ pub fn build_session_view(
         can_read_knowledge,
     );
 
+    let write_lock_held = session.state == TaskState::OutcomeUnknown.as_str()
+        && session
+            .workflow
+            .as_ref()
+            .and_then(|w| w.ops.as_ref())
+            .map(|o| o.write_lock_held)
+            .unwrap_or(true);
+
     TaskSessionView {
         task_id: session.task_id.clone(),
         project_id: session.project_id.clone(),
@@ -1122,6 +1614,9 @@ pub fn build_session_view(
         slash_commands: builtin_slash_commands(),
         process_spawned: session.process_spawned,
         model_quota_consumed: session.model_quota_consumed,
+        has_local_code: session.has_local_code,
+        write_lock_held,
+        workflow: session.workflow.clone(),
     }
 }
 
@@ -1178,8 +1673,13 @@ pub fn new_draft_task_session(
         model_quota_consumed: false,
         has_local_code,
         pinned_knowledge_snapshot_id: None,
+        workflow: None,
     })
 }
+
+/// Result of pre-flight `@` reference validation: human-readable delivery notes plus
+/// knowledge hits requiring cloud `/desktop/v1/knowledge/snippets` fetch under the new Run ID.
+pub type ValidatedReferences = (Vec<String>, Vec<KnowledgeSearchHit>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn validate_references_for_project(
@@ -1191,7 +1691,7 @@ pub fn validate_references_for_project(
     target_participant: Option<&TaskParticipantView>,
     knowledge_auth: &KnowledgeAuthContext,
     project_tasks: &[StoredTaskSession],
-) -> Result<Vec<String>, String> {
+) -> Result<ValidatedReferences, String> {
     let role_ids: BTreeSet<&str> = participants.iter().map(|p| p.role_id.as_str()).collect();
     let material_set: BTreeSet<&str> = materials.iter().map(String::as_str).collect();
     let artifact_store = LocalArtifactStore::new();
@@ -1199,6 +1699,7 @@ pub fn validate_references_for_project(
         LocalKnowledgeStore::open(&project_dir.knowledge_cache_dir).map_err(|e| e.to_string())?;
     let cached_hits = knowledge_store.cached_hits().map_err(|e| e.to_string())?;
     let mut delivery_notes = Vec::new();
+    let mut pending_knowledge_snippets = Vec::new();
 
     let user_allows_snippets = knowledge_auth.can_read_snippets();
     let target_allows_snippets = target_participant
@@ -1306,48 +1807,10 @@ pub fn validate_references_for_project(
                             "引用知识「{}」受（当前账号权限 ∩ 目标角色实际能力）约束，已仅传递治理摘要",
                             hit.title
                         ));
-                    } else if let (Some(ls), Some(le)) = (hit.line_start, hit.line_end) {
-                        let run_key = current_task
-                            .active_run_id
-                            .as_deref()
-                            .unwrap_or(&current_task.task_id);
-                        let path = hit
-                            .canonical_file_path
-                            .as_deref()
-                            .or(hit.file_path.as_deref())
-                            .unwrap_or(&hit.evidence_id);
-                        let fp = hit
-                            .content_fingerprint
-                            .as_deref()
-                            .unwrap_or(&hit.evidence_id);
-                        let repo = hit.repo.as_deref().unwrap_or("default");
-                        let est_bytes = (le.saturating_sub(ls) + 1) as u64 * 48;
-                        knowledge_store
-                            .check_and_record_snippet(
-                                &knowledge_auth.account_id,
-                                &project_dir.project_id,
-                                run_key,
-                                repo,
-                                path,
-                                fp,
-                                &hit.evidence_id,
-                                ls,
-                                le,
-                                est_bytes,
-                                hit.total_lines.unwrap_or(0),
-                                SnippetAccessChannel::MentionReference,
-                                Utc::now(),
-                            )
-                            .map_err(|e| {
-                                format!(
-                                    "@知识「{}」片段引用触发配额或 30 天账本限制：{e}",
-                                    hit.title
-                                )
-                            })?;
-                        delivery_notes.push(format!(
-                            "引用知识「{}」片段已计入 Run/日配额与 30 天覆盖账本",
-                            hit.title
-                        ));
+                    } else {
+                        // P2-71: Defer snippet fetch to cloud `/desktop/v1/knowledge/snippets`
+                        // (`accessed_via=mention_reference`) once the new Run ID is authorized.
+                        pending_knowledge_snippets.push(hit.clone());
                     }
                 }
             }
@@ -1428,7 +1891,7 @@ pub fn validate_references_for_project(
             }
         }
     }
-    Ok(delivery_notes)
+    Ok((delivery_notes, pending_knowledge_snippets))
 }
 
 pub fn build_controlled_link_policy(
@@ -1484,6 +1947,26 @@ pub fn register_task_run_in_approval(
     participant: &TaskParticipantView,
     run_id: &str,
 ) -> Result<(), String> {
+    register_task_run_in_approval_with_cloud_grants(
+        approval,
+        session,
+        project_ctx,
+        participant,
+        run_id,
+        None,
+        &[],
+    )
+}
+
+pub fn register_task_run_in_approval_with_cloud_grants(
+    approval: &ApprovalService,
+    session: &StoredTaskSession,
+    project_ctx: &ProjectCapabilityContext,
+    participant: &TaskParticipantView,
+    run_id: &str,
+    cloud_granted_capabilities: Option<&BTreeSet<String>>,
+    extra_forbidden_write_roots: &[PathBuf],
+) -> Result<(), String> {
     if project_ctx.project_id != session.project_id {
         return Err(format!(
             "项目能力上下文 '{}' 与任务所属项目 '{}' 不一致",
@@ -1504,13 +1987,30 @@ pub fn register_task_run_in_approval(
     }
     ensure_task_registered_in_approval(approval, session, project_ctx)
         .map_err(|e| e.to_string())?;
+    let mut profile = participant.effective_capabilities.to_approval_profile();
+    if let Some(cloud_caps) = cloud_granted_capabilities {
+        // Never exceed cloud `/desktop/v1/runs/authorize` granted capabilities (preserving
+        // local write-scope markers computed from Role + Project).
+        profile.granted_capabilities.retain(|cap| {
+            cap == "filesystem.read"
+                || cap == "filesystem.write"
+                || cloud_caps.contains(cap)
+                || (cap == "knowledge.read" && cloud_caps.contains("knowledge.search"))
+        });
+    }
+    let mut guards = participant.effective_capabilities.to_run_role_guards();
+    for root in extra_forbidden_write_roots {
+        if !guards.forbidden_write_roots.contains(root) {
+            guards.forbidden_write_roots.push(root.clone());
+        }
+    }
     approval
         .attach_run_with_guards(
             &session.task_id,
             run_id,
             EffectiveRoleCapabilities::to_approval_cli(participant.cli),
-            participant.effective_capabilities.to_approval_profile(),
-            participant.effective_capabilities.to_run_role_guards(),
+            profile,
+            guards,
             true,
             "on-request",
         )
@@ -1518,19 +2018,59 @@ pub fn register_task_run_in_approval(
     Ok(())
 }
 
+pub fn custom_participants_to_mode_assignments(
+    participants: &[rj_roles::CustomParticipantSpec],
+) -> Vec<ModeRoleAssignment> {
+    participants
+        .iter()
+        .map(|p| ModeRoleAssignment {
+            role_id: p.role_id.clone(),
+            role_version_id: p.role_version_id.clone(),
+            role_name: p.role_name.clone(),
+            cli: p.cli,
+            model_id: p.model_id.clone(),
+            available: true,
+            unavailable_reason: None,
+            position: p.position,
+            optional: false,
+        })
+        .collect()
+}
+
 pub fn check_draft_send_mode_config(
     session: &mut StoredTaskSession,
     latest_config: &ModeConfig,
 ) -> DraftSendCheck {
-    session
+    let check = session
         .mode_config_session
-        .check_before_first_send(latest_config)
+        .check_before_first_send(latest_config);
+    if session.mode == TaskMode::Custom {
+        if let Some(custom) = session.workflow.as_mut().and_then(|w| w.custom.as_mut()) {
+            for p in &mut custom.plan.participants {
+                p.model_id = resolve_custom_cli_default_model(latest_config, p.cli);
+            }
+            if session.mode_config_session.frozen_assignments.is_none() {
+                session.mode_config_session.current_assignments =
+                    custom_participants_to_mode_assignments(&custom.plan.participants);
+            }
+        }
+    }
+    check
 }
 
 pub fn freeze_and_launch_coordinator_run(
     coord: &PersistentCoordinator,
     session: &mut StoredTaskSession,
     catalog: &[ModelCatalogEntry],
+) -> Result<String, String> {
+    freeze_and_launch_coordinator_run_with_id(coord, session, catalog, None)
+}
+
+pub fn freeze_and_launch_coordinator_run_with_id(
+    coord: &PersistentCoordinator,
+    session: &mut StoredTaskSession,
+    catalog: &[ModelCatalogEntry],
+    run_id_override: Option<&str>,
 ) -> Result<String, String> {
     let (frozen_rev, _assignments) = session
         .mode_config_session
@@ -1545,7 +2085,10 @@ pub fn freeze_and_launch_coordinator_run(
                 Some("first_message_sent"),
             )
             .map_err(|e| e.to_string())?;
-    } else if session.state == TaskState::Running.as_str() {
+    } else if matches!(
+        session.state.as_str(),
+        "running" | "reviewing" | "waiting_dependency"
+    ) {
         coord
             .transition_task(
                 &session.task_id,
@@ -1558,8 +2101,9 @@ pub fn freeze_and_launch_coordinator_run(
     let resource_key = format!("task:{}:{}", session.project_id, session.task_id);
     let has_external_side_effects = matches!(session.mode, TaskMode::Ops);
     let (_task_rec, run_rec) = coord
-        .start_run(
+        .start_run_with_id(
             &session.task_id,
+            run_id_override,
             &resource_key,
             None,
             has_external_side_effects,

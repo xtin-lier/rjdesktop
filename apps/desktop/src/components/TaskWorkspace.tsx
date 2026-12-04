@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArtifactPanel, type ArtifactBundleView, type ArtifactTab } from "./ArtifactPanel";
+import { CustomOrchestrationPanel, type CustomWorkflowState } from "./CustomOrchestrationPanel";
 import type { AuthorizedProjectSummary, LocalProjectSummary } from "./RoleWorkspace";
 
 export type TaskMode = "research" | "design" | "dev" | "test" | "ops" | "custom";
@@ -112,6 +113,296 @@ export interface TaskModeConfigSession {
   frozen_revision: string | null;
 }
 
+export interface WorkflowRunTrace {
+  run_id: string;
+  role_id: string;
+  role_name: string;
+  cli: CliEngine;
+  model_id: string;
+  upstream_resolved_model: string | null;
+  catalog_revision: string;
+  policy_revision: string;
+  execution_mode: string;
+  hermes_home: string | null;
+  opencode_cwd: string | null;
+  codex_home: string | null;
+  worktree_path: string | null;
+  protected_roots_enforced: number;
+}
+
+export interface ResearchWorkflowState {
+  stage: string;
+  artifact_id: string | null;
+  latest_version: number;
+  citations_count: number;
+  evidence_gaps_count: number;
+  controlled_egress_enabled: boolean;
+  controlled_browser_enabled: boolean;
+  runs: WorkflowRunTrace[];
+}
+
+export interface DesignNoSourceContract {
+  has_local_code: boolean;
+  opencode_cwd: string;
+  shell_disabled: boolean;
+  repos_read_only: boolean;
+  pinned_knowledge_snapshot_id: string | null;
+  read_only_summary_only: boolean;
+  needs_source_markers: string[];
+}
+
+export interface DesignDivergenceItem {
+  divergence_id: string;
+  topic: string;
+  section: string;
+  business_role_name: string;
+  business_position: string;
+  business_evidence: string;
+  architect_role_name: string;
+  architect_position: string;
+  architect_evidence: string;
+  resolution: string | null;
+  resolution_note: string | null;
+  resolved_by_account_id: string | null;
+  resolved_at: string | null;
+}
+
+export interface DesignWorkflowState {
+  stage: string;
+  rework_round: number;
+  max_auto_rework: number;
+  business_artifact_id: string | null;
+  business_latest_version: number;
+  architect_artifact_id: string | null;
+  architect_latest_version: number;
+  no_source_contract: DesignNoSourceContract;
+  same_model_notice: string | null;
+  divergences: DesignDivergenceItem[];
+  runs: WorkflowRunTrace[];
+}
+
+export interface DevCheckpointRecord {
+  checkpoint_id: string;
+  version: number;
+  artifact_id: string;
+  artifact_version: number;
+  base_commit_sha: string;
+  base_tree_hash: string;
+  head_commit_sha: string;
+  tree_hash: string;
+  diff_sha256: string;
+  changed_files: string[];
+  dev_run_id: string;
+  created_at: string;
+  pre_integrate_recheck_passed: boolean;
+  pre_integrate_recheck_error: string | null;
+  integrated_branch_ref: string | null;
+}
+
+export interface DevTestResult {
+  test_run_id: string;
+  checkpoint_id: string;
+  checkpoint_commit_sha: string;
+  checkpoint_tree_hash: string;
+  test_worktree_path: string;
+  verified_worktree_commit_sha: string;
+  verified_worktree_tree_hash: string;
+  command: string;
+  exit_code: number | null;
+  passed: boolean;
+  output_excerpt: string;
+  artifact_id: string;
+  artifact_version: number;
+  recorded_at: string;
+}
+
+export interface DevBlindReviewRecord {
+  reviewer_role_id: string;
+  reviewer_role_name: string;
+  cli: CliEngine;
+  model_id: string;
+  upstream_resolved_model: string | null;
+  run_id: string;
+  checkpoint_id: string;
+  checkpoint_commit_sha: string;
+  checkpoint_tree_hash: string;
+  blind_round: number;
+  peer_reviews_excluded: boolean;
+  status: string;
+  summary: string;
+  artifact_id: string;
+  artifact_version: number;
+  review_id: string;
+  stale: boolean;
+}
+
+export interface DevDivergenceItem {
+  divergence_id: string;
+  topic: string;
+  section: string;
+  side_a_label: string;
+  side_a_position: string;
+  side_a_evidence: string;
+  side_b_label: string;
+  side_b_position: string;
+  side_b_evidence: string;
+  resolution: string | null;
+  resolution_note: string | null;
+  resolved_by_account_id: string | null;
+  resolved_at: string | null;
+}
+
+export interface DevPushConfirmationState {
+  confirmation_id: string;
+  action_fingerprint: string;
+  run_id: string;
+  grant_id: string;
+  remote_https_url: string;
+  target_ref: string;
+  commit_sha: string;
+  requested_at: string;
+  status: string;
+  pushed_at: string | null;
+}
+
+export interface DevWorkflowState {
+  stage: string;
+  repo_id: string;
+  repo_dir: string;
+  canonical_repo_https_url: string;
+  base_ref: string;
+  base_commit_sha: string;
+  dev_worktree_dir: string;
+  integration_branch: string;
+  pre_integrate_recheck_passed: boolean;
+  pre_integrate_recheck_error: string | null;
+  same_model_notice: string | null;
+  checkpoints: DevCheckpointRecord[];
+  test_results: DevTestResult[];
+  blind_reviews: DevBlindReviewRecord[];
+  divergences: DevDivergenceItem[];
+  push_state: DevPushConfirmationState | null;
+  runs: WorkflowRunTrace[];
+}
+
+export interface TestExecutionRecord {
+  execution_id: string;
+  run_id: string;
+  test_kind: string;
+  target: string | null;
+  worktree_path: string | null;
+  verified_commit_sha: string | null;
+  verified_tree_hash: string | null;
+  command: string;
+  exit_code: number | null;
+  passed: boolean;
+  output_excerpt: string;
+  executed_scope: string;
+  uncovered_items: string[];
+  artifact_id: string;
+  artifact_version: number;
+  recorded_at: string;
+}
+
+export interface TestWorkflowState {
+  stage: string;
+  test_kind: string;
+  selected_role_id: string;
+  selected_cli: string;
+  selected_model_id: string;
+  target_env_or_url: string | null;
+  has_local_code: boolean;
+  d05_switched_to_dev: boolean;
+  d05_dev_run_id: string | null;
+  d05_checkout_grant_id: string | null;
+  d05_returned_to_test: boolean;
+  d05_switch_history: string[];
+  uncovered_items: string[];
+  test_results: TestExecutionRecord[];
+  runs: WorkflowRunTrace[];
+}
+
+export interface OpsApprovalTicket {
+  ticket_id: string;
+  run_id: string;
+  environment: string;
+  release_version: string;
+  idempotency_key: string;
+  rollback_plan: string;
+  verification_criteria: string;
+  confirmation_id: string;
+  action_fingerprint: string;
+  status: string;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface OpsDeployExecutionRecord {
+  deployment_id: string;
+  ticket_id: string;
+  run_id: string;
+  environment: string;
+  release_version: string;
+  idempotency_key: string;
+  status: string;
+  detail: string;
+  artifact_id: string | null;
+  artifact_version: number | null;
+  executed_at: string;
+}
+
+export interface OpsDeployStatusCheck {
+  check_id: string;
+  environment: string;
+  release_version: string;
+  idempotency_key: string;
+  remote_state: string;
+  detail: string;
+  checked_at: string;
+}
+
+export interface OpsWorkflowState {
+  stage: string;
+  connector_name: string;
+  d10_boundary_notice: string;
+  write_lock_held: boolean;
+  stop_outcome_note: string | null;
+  diagnostic_logs: string[];
+  diagnostic_artifact_id: string | null;
+  diagnostic_artifact_version: number | null;
+  approval_tickets: OpsApprovalTicket[];
+  executions: OpsDeployExecutionRecord[];
+  last_status_check: OpsDeployStatusCheck | null;
+  runs: WorkflowRunTrace[];
+}
+
+export interface TaskWorkflowState {
+  research: ResearchWorkflowState | null;
+  design: DesignWorkflowState | null;
+  dev: DevWorkflowState | null;
+  test: TestWorkflowState | null;
+  ops: OpsWorkflowState | null;
+  custom: CustomWorkflowState | null;
+}
+
+interface DevWorkflowOutcome {
+  session: TaskSessionView;
+  artifacts: ArtifactBundleView[];
+  dev: DevWorkflowState;
+}
+
+interface ResearchWorkflowOutcome {
+  session: TaskSessionView;
+  artifact: ArtifactBundleView;
+  trace: WorkflowRunTrace;
+}
+
+interface DesignWorkflowOutcome {
+  session: TaskSessionView;
+  artifacts: ArtifactBundleView[];
+  design: DesignWorkflowState;
+}
+
 export interface TaskSessionView {
   task_id: string;
   project_id: string;
@@ -140,6 +431,9 @@ export interface TaskSessionView {
   slash_commands: SlashCommandOptionView[];
   process_spawned: boolean;
   model_quota_consumed: boolean;
+  has_local_code: boolean;
+  write_lock_held: boolean;
+  workflow?: TaskWorkflowState | null;
 }
 
 interface ModeConfigChangeNotice {
@@ -186,7 +480,7 @@ const MODE_DESCRIPTIONS: Record<TaskMode, string> = {
   dev: "按需取码与独立工作树，代码实现、测试与审查（需 repository.checkout 与 GitLab PAT）",
   test: "由测试工程师对黑盒接口或已有源码执行测试",
   ops: "故障定位与受管部署审批（严禁 Hermes，需 environment.deploy）",
-  custom: "自定义工作流与角色组合（完整编排将于第 25 步接入）",
+  custom: "从已安装角色或工作流模板组建参与者与表单节点，支持并行、盲审、返工上限与人类裁决",
 };
 
 const APPROVAL_LABELS: Record<ApprovalMode, { title: string; desc: string }> = {
@@ -298,6 +592,32 @@ export function TaskWorkspace({
   const [artifactPanelOpen, setArtifactPanelOpen] = useState(false);
   const [artifactTab, setArtifactTab] = useState<ArtifactTab>("content");
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [adjudicationNotes, setAdjudicationNotes] = useState<Record<string, string>>({});
+  const [adjudicationResolutions, setAdjudicationResolutions] = useState<
+    Record<string, "adopt_business" | "adopt_architect" | "custom_decision" | "accepted_exception">
+  >({});
+  const [devDivNotes, setDevDivNotes] = useState<Record<string, string>>({});
+  const [devDivResolutions, setDevDivResolutions] = useState<
+    Record<
+      string,
+      "adopt_reviewer_1" | "adopt_reviewer_2" | "adopt_developer" | "custom_decision" | "accepted_exception"
+    >
+  >({});
+  const [devPushBranch, setDevPushBranch] = useState("");
+  const [testKind, setTestKind] = useState<"blackbox" | "whitebox">("blackbox");
+  const [testTargetUrl, setTestTargetUrl] = useState("");
+  const [testWhitelist, setTestWhitelist] = useState("");
+  const [testCommandText, setTestCommandText] = useState("");
+  const [opsEnvironment, setOpsEnvironment] = useState("staging");
+  const [opsService, setOpsService] = useState("api-service");
+  const [opsReleaseVersion, setOpsReleaseVersion] = useState("v1.0.1");
+  const [opsRollbackPlan, setOpsRollbackPlan] = useState(
+    "回滚至上一稳定镜像版本并执行健康检查",
+  );
+  const [opsVerificationCriteria, setOpsVerificationCriteria] = useState(
+    "HTTP /health 返回 200 且 5 分钟错误率 < 0.1%",
+  );
+  const [opsResolutionReason, setOpsResolutionReason] = useState("");
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
@@ -582,6 +902,426 @@ export function TaskWorkspace({
         confirmedStopped
           ? "任务已停止并释放写锁"
           : "停止未确认退出：任务处于 outcome_unknown（停止待核实），写锁保持中",
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunResearchWorkflow() {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await invoke<ResearchWorkflowOutcome>("run_research_workflow", {
+        request: {
+          task_id: activeSession.task_id,
+          prompt: draftText.trim() || null,
+          search_query: null,
+          cli_binary_override: null,
+        },
+      });
+      upsertSessionInList(res.session);
+      setDraftText("");
+      setSelectedArtifactId(res.artifact.artifact_id);
+      setArtifactTab("content");
+      setArtifactPanelOpen(true);
+      const latest = res.artifact.versions[res.artifact.versions.length - 1];
+      setSessionNotice(
+        `调研闭环已生成「${res.artifact.title} v${res.artifact.latest_version}」（Run ${res.trace.run_id}，${latest?.citations.length ?? 0} 条引用 / ${latest?.evidence_gaps.length ?? 0} 个证据缺口）`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunDesignWorkflow() {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await invoke<DesignWorkflowOutcome>("run_design_workflow", {
+        request: {
+          task_id: activeSession.task_id,
+          prompt: draftText.trim() || null,
+          simulate_divergence: null,
+          rework_rounds: null,
+          hermes_binary_override: null,
+          opencode_binary_override: null,
+        },
+      });
+      upsertSessionInList(res.session);
+      setDraftText("");
+      if (res.artifacts.length > 0) {
+        setSelectedArtifactId(res.artifacts[0].artifact_id);
+        setArtifactTab("review");
+        setArtifactPanelOpen(true);
+      }
+      const pendingDiv = res.design.divergences.filter((d) => !d.resolution).length;
+      setSessionNotice(
+        pendingDiv > 0
+          ? `设计互审已完成 ${res.design.rework_round}/${res.design.max_auto_rework} 轮自动返工，发现 ${pendingDiv} 项分歧待真人裁决`
+          : `设计互审已完成 ${res.design.rework_round}/${res.design.max_auto_rework} 轮自动返工，可进入成果验收`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAdjudicateDivergence(divergenceId: string) {
+    if (!activeSession) return;
+    const note = (adjudicationNotes[divergenceId] ?? "").trim();
+    if (!note) {
+      setErrorMsg("请先填写分歧裁决说明");
+      return;
+    }
+    const resolution = adjudicationResolutions[divergenceId] ?? "adopt_architect";
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const updated = await invoke<TaskSessionView>("adjudicate_design_divergence_cmd", {
+        request: {
+          task_id: activeSession.task_id,
+          divergence_id: divergenceId,
+          resolution,
+          note,
+        },
+      });
+      upsertSessionInList(updated);
+      setSessionNotice(`已完成分歧裁决（${resolution}），已写入时间线与本地审计日志`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunDevWorkflow() {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await invoke<DevWorkflowOutcome>("run_dev_workflow", {
+        request: {
+          task_id: activeSession.task_id,
+          prompt: draftText.trim() || null,
+        },
+      });
+      upsertSessionInList(res.session);
+      setDraftText("");
+      if (res.artifacts.length > 0) {
+        setSelectedArtifactId(res.artifacts[0].artifact_id);
+        setArtifactTab("review");
+        setArtifactPanelOpen(true);
+      }
+      const latest = res.dev.checkpoints[res.dev.checkpoints.length - 1];
+      setSessionNotice(
+        `开发闭环已完成检查点 ${latest?.checkpoint_id ?? ""}（整合前受控点复检通过，盲审 ${res.dev.blind_reviews.filter((r) => !r.stale).length} 份），当前阶段：${res.dev.stage}`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+      void loadSessions();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAdjudicateDevDivergence(divergenceId: string) {
+    if (!activeSession) return;
+    const note = (devDivNotes[divergenceId] ?? "").trim();
+    if (!note) {
+      setErrorMsg("请先填写开发审查分歧裁决说明");
+      return;
+    }
+    const resolution = devDivResolutions[divergenceId] ?? "adopt_reviewer_1";
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const updated = await invoke<TaskSessionView>("adjudicate_dev_divergence_cmd", {
+        request: {
+          task_id: activeSession.task_id,
+          divergence_id: divergenceId,
+          resolution,
+          note,
+        },
+      });
+      upsertSessionInList(updated);
+      setSessionNotice(`已完成开发分歧真人裁决（${resolution}），现可发起代码推送确认`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRequestDevPushConfirmation() {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const updated = await invoke<TaskSessionView>("request_dev_push_confirmation_cmd", {
+        request: {
+          task_id: activeSession.task_id,
+          target_branch: devPushBranch.trim() || null,
+        },
+      });
+      upsertSessionInList(updated);
+      setSessionNotice("已生成受管代码推送真人确认单，请核对目标分支与 Commit SHA 后确认");
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConfirmDevPush(confirmationId: string, approved: boolean) {
+    if (!activeSession) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const updated = await invoke<TaskSessionView>("confirm_and_push_dev_checkpoint_cmd", {
+        request: {
+          task_id: activeSession.task_id,
+          confirmation_id: confirmationId,
+          approved,
+        },
+      });
+      upsertSessionInList(updated);
+      setSessionNotice(
+        approved ? "已完成受管代码推送（单次真人确认已消费）" : "已取消推送，检查点仅保留在本地",
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunTestWorkflow(confirmD05Switch = false) {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setSessionNotice(null);
+    try {
+      const whitelist = testWhitelist
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      const commandParts = testCommandText.trim()
+        ? testCommandText.trim().split(/\s+/)
+        : null;
+      const result = await invoke<{
+        session: TaskSessionView;
+        artifacts: ArtifactBundleView[];
+        test: TestWorkflowState;
+      }>("run_test_workflow", {
+        request: {
+          task_id: activeSession.task_id,
+          test_kind: testKind,
+          prompt: draftText.trim() || null,
+          target_env_or_url: testTargetUrl.trim() || null,
+          authorized_internal_targets: whitelist.length > 0 ? whitelist : null,
+          confirm_d05_checkout_switch: confirmD05Switch,
+          test_program_and_args: commandParts,
+        },
+      });
+      upsertSessionInList(result.session);
+      if (result.artifacts.length > 0) {
+        setSelectedArtifactId(result.artifacts[0].artifact_id);
+        setArtifactTab("content");
+        setArtifactPanelOpen(true);
+      }
+      if (result.test.stage === "awaiting_d05_checkout_switch") {
+        setSessionNotice(
+          "当前未获取本地源码；可执行“确认 D05 临时切至开发模式取码并切回测试”后再跑白盒测试。",
+        );
+      } else {
+        setSessionNotice(
+          `测试执行完成（stage=${result.test.stage}，未覆盖项 ${result.test.uncovered_items.length} 项）`,
+        );
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunOpsDiagnostics(checkoutSource = false) {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setSessionNotice(null);
+    try {
+      const result = await invoke<{
+        session: TaskSessionView;
+        artifacts: ArtifactBundleView[];
+        ops: OpsWorkflowState;
+      }>("run_ops_workflow", {
+        request: {
+          task_id: activeSession.task_id,
+          prompt: draftText.trim() || null,
+          environment: opsEnvironment.trim() || "staging",
+          service: opsService.trim() || "api-service",
+          checkout_source: checkoutSource,
+        },
+      });
+      upsertSessionInList(result.session);
+      if (result.artifacts.length > 0) {
+        setSelectedArtifactId(result.artifacts[0].artifact_id);
+        setArtifactTab("content");
+        setArtifactPanelOpen(true);
+      }
+      setSessionNotice(
+        `运维只读诊断完成（连接器 ${result.ops.connector_name}，日志 ${result.ops.diagnostic_logs.length} 条）`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRequestOpsDeployApproval() {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setSessionNotice(null);
+    try {
+      const updated = await invoke<TaskSessionView>(
+        "request_ops_deploy_approval_cmd",
+        {
+          request: {
+            task_id: activeSession.task_id,
+            environment: opsEnvironment.trim(),
+            release_version: opsReleaseVersion.trim(),
+            rollback_plan: opsRollbackPlan.trim(),
+            verification_criteria: opsVerificationCriteria.trim(),
+          },
+        },
+      );
+      upsertSessionInList(updated);
+      setSessionNotice(
+        "已生成结构化部署审批单与一次性人类确认门（请人工核对后批准或拒绝）。",
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConfirmOpsDeploy(
+    ticket: OpsApprovalTicket,
+    approved: boolean,
+  ) {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setSessionNotice(null);
+    try {
+      const updated = await invoke<TaskSessionView>(
+        "confirm_and_execute_ops_deploy_cmd",
+        {
+          request: {
+            task_id: activeSession.task_id,
+            ticket_id: ticket.ticket_id,
+            confirmation_id: ticket.confirmation_id,
+            approved,
+          },
+        },
+      );
+      upsertSessionInList(updated);
+      if (updated.state === "outcome_unknown") {
+        setSessionNotice(
+          "部署执行结果未知（outcome_unknown），已锁定写入；请先查询部署状态确认后才能解除阻塞或继续。",
+        );
+      } else {
+        setSessionNotice(
+          approved ? "已通过一次性部署审批并完成发布。" : "已拒绝本次部署审批单。",
+        );
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCheckOpsDeployStatus(ticketId?: string) {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await invoke<TaskSessionView>("check_ops_deploy_status_cmd", {
+        request: {
+          task_id: activeSession.task_id,
+          ticket_id: ticketId ?? null,
+        },
+      });
+      upsertSessionInList(updated);
+      setSessionNotice(
+        `远端状态查询：${updated.workflow?.ops?.last_status_check?.remote_state ?? "checked"}`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResolveOpsOutcomeUnknown(
+    resolution: "confirm_deployed" | "confirm_not_deployed_or_rolled_back",
+  ) {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await invoke<TaskSessionView>(
+        "resolve_ops_outcome_unknown_cmd",
+        {
+          request: {
+            task_id: activeSession.task_id,
+            resolution,
+            reason:
+              opsResolutionReason.trim() ||
+              `用户基于查询状态确认：${resolution}`,
+          },
+        },
+      );
+      upsertSessionInList(updated);
+      setSessionNotice(`outcome_unknown 已收敛为 ${updated.state}`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleManualReleaseOpsWriteLock() {
+    if (!activeSession) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const updated = await invoke<TaskSessionView>(
+        "manual_release_ops_write_lock_cmd",
+        {
+          request: {
+            task_id: activeSession.task_id,
+            reason:
+              opsResolutionReason.trim() || "人工手动释放写锁（保留停止未确认审计）",
+          },
+        },
+      );
+      upsertSessionInList(updated);
+      setSessionNotice(
+        updated.workflow?.ops?.stop_outcome_note ?? "已手动释放写锁（停止未确认）",
       );
     } catch (err) {
       setErrorMsg(String(err));
@@ -977,6 +1717,690 @@ export function TaskWorkspace({
                     </label>
                   )}
                 </div>
+              )}
+
+              {activeSession.mode === "research" && (
+                <div className="workflow-contract-bar">
+                  <div className="workflow-contract-head">
+                    <div>
+                      <strong>调研模式闭环（Hermes 受控隔离）</strong> · Shell 关闭 · 受保护目录（<code>skills/</code> / <code>config.yaml</code> / <code>plugins/</code> / <code>hooks/</code> / <code>memories/</code> / <code>SOUL.md</code>）写入禁用
+                    </div>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleRunResearchWorkflow()}
+                      disabled={busy}
+                    >
+                      {activeSession.workflow?.research ? "继续迭代调研" : "执行调研闭环"}
+                    </button>
+                  </div>
+                  {activeSession.workflow?.research && (
+                    <div className="chip-wrap">
+                      <span className="pill-ok">阶段：{activeSession.workflow.research.stage}</span>
+                      <span className="pill-tag">版本：v{activeSession.workflow.research.latest_version}</span>
+                      <span className="pill-tag">引用：{activeSession.workflow.research.citations_count}</span>
+                      <span className="pill-tag">证据缺口：{activeSession.workflow.research.evidence_gaps_count}</span>
+                      {activeSession.workflow.research.runs[0] && (
+                        <span className="pill-tag">
+                          Run：<code>{activeSession.workflow.research.runs[0].run_id}</code>（{activeSession.workflow.research.runs[0].execution_mode}）
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeSession.mode === "design" && (
+                <div className="workflow-contract-bar">
+                  <div className="workflow-contract-head">
+                    <div>
+                      <strong>设计模式互审 · 无源码只读契约</strong> · OpenCode CWD：
+                      <code>
+                        {activeSession.workflow?.design?.no_source_contract.opencode_cwd ??
+                          `tasks/${activeSession.task_id}/design/opencode/`}
+                      </code>{" "}
+                      · Shell 关闭 · <code>repos/</code> 只读 · 自动返工上限 2 轮
+                    </div>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleRunDesignWorkflow()}
+                      disabled={busy}
+                    >
+                      {activeSession.workflow?.design ? "重跑设计互审" : "执行设计互审闭环"}
+                    </button>
+                  </div>
+                  {activeSession.workflow?.design && (
+                    <>
+                      <div className="chip-wrap">
+                        <span className="pill-ok">阶段：{activeSession.workflow.design.stage}</span>
+                        <span className="pill-tag">
+                          互审返工：{activeSession.workflow.design.rework_round}/{activeSession.workflow.design.max_auto_rework} 轮
+                        </span>
+                        <span className="pill-tag">
+                          功能设计：v{activeSession.workflow.design.business_latest_version}
+                        </span>
+                        <span className="pill-tag">
+                          开发文档：v{activeSession.workflow.design.architect_latest_version}
+                        </span>
+                        {activeSession.workflow.design.no_source_contract.needs_source_markers.length > 0 && (
+                          <span className="pill-warn">
+                            需源码核实：{activeSession.workflow.design.no_source_contract.needs_source_markers.length} 处
+                          </span>
+                        )}
+                      </div>
+                      {activeSession.workflow.design.same_model_notice && (
+                        <div className="warn-banner">
+                          {activeSession.workflow.design.same_model_notice}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeSession.workflow?.design && activeSession.workflow.design.divergences.length > 0 && (
+                <div className="divergence-panel">
+                  <strong>设计互审分歧 · 真人裁决面板</strong>
+                  {activeSession.workflow.design.divergences.map((div) => (
+                    <div key={div.divergence_id} className="divergence-card">
+                      <div className="workflow-contract-head">
+                        <div>
+                          <strong>{div.topic}</strong>{" "}
+                          <span className="pill-tag">章节：{div.section}</span>
+                        </div>
+                        {div.resolution ? (
+                          <span className="pill-ok">已裁决：{div.resolution}</span>
+                        ) : (
+                          <span className="pill-warn">待真人裁决</span>
+                        )}
+                      </div>
+                      <div className="divergence-sides">
+                        <div className="divergence-side">
+                          <div><strong>{div.business_role_name} 立场：</strong>{div.business_position}</div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>依据：{div.business_evidence}</div>
+                        </div>
+                        <div className="divergence-side">
+                          <div><strong>{div.architect_role_name} 立场：</strong>{div.architect_position}</div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>依据：{div.architect_evidence}</div>
+                        </div>
+                      </div>
+                      {div.resolution ? (
+                        <div className="info-box">
+                          裁决结论：{div.resolution} · 说明：{div.resolution_note}（{div.resolved_by_account_id}）
+                        </div>
+                      ) : (
+                        <div className="inline-row" style={{ flexWrap: "wrap" }}>
+                          <select
+                            value={adjudicationResolutions[div.divergence_id] ?? "adopt_architect"}
+                            onChange={(e) =>
+                              setAdjudicationResolutions((prev) => ({
+                                ...prev,
+                                [div.divergence_id]: e.target.value as
+                                  | "adopt_business"
+                                  | "adopt_architect"
+                                  | "custom_decision"
+                                  | "accepted_exception",
+                              }))
+                            }
+                            disabled={busy}
+                          >
+                            <option value="adopt_architect">采纳架构分析师方案</option>
+                            <option value="adopt_business">采纳业务分析师方案</option>
+                            <option value="custom_decision">自定义折中裁决</option>
+                            <option value="accepted_exception">记录为已接受例外</option>
+                          </select>
+                          <input
+                            type="text"
+                            style={{ flex: 1, minWidth: 220 }}
+                            placeholder="填写裁决理由/最终结论（必填）"
+                            value={adjudicationNotes[div.divergence_id] ?? ""}
+                            onChange={(e) =>
+                              setAdjudicationNotes((prev) => ({
+                                ...prev,
+                                [div.divergence_id]: e.target.value,
+                              }))
+                            }
+                            disabled={busy}
+                          />
+                          <button
+                            type="button"
+                            className="primary-btn"
+                            onClick={() => void handleAdjudicateDivergence(div.divergence_id)}
+                            disabled={busy}
+                          >
+                            提交真人裁决
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {activeSession.mode === "dev" && (
+                <div className="workflow-contract-bar">
+                  <div className="workflow-contract-head">
+                    <div>
+                      <strong>开发模式闭环 · 按需取码 / 独立工作树 / 整合前复检 / 盲审 / 推送确认</strong>
+                      {" · "}
+                      {activeSession.workflow?.dev
+                        ? `工作树：${activeSession.workflow.dev.dev_worktree_dir}`
+                        : "未开始取码（仅进入开发且有 PAT 时拉取）"}
+                    </div>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleRunDevWorkflow()}
+                      disabled={busy}
+                    >
+                      {activeSession.workflow?.dev ? "生成新检查点并复检" : "执行开发闭环"}
+                    </button>
+                  </div>
+                  {activeSession.workflow?.dev && (
+                    <>
+                      <div className="chip-wrap">
+                        <span
+                          className={
+                            activeSession.workflow.dev.pre_integrate_recheck_passed
+                              ? "pill-ok"
+                              : "pill-warn"
+                          }
+                        >
+                          阶段：{activeSession.workflow.dev.stage}
+                        </span>
+                        <span
+                          className={
+                            activeSession.workflow.dev.pre_integrate_recheck_passed
+                              ? "pill-ok"
+                              : "pill-warn"
+                          }
+                        >
+                          整合前受控点复检：
+                          {activeSession.workflow.dev.pre_integrate_recheck_passed
+                            ? "通过"
+                            : "失败（已拒绝合入）"}
+                        </span>
+                        <span className="pill-tag">
+                          检查点：{activeSession.workflow.dev.checkpoints.length}
+                        </span>
+                        <span className="pill-tag">
+                          独立测试：{activeSession.workflow.dev.test_results.length}
+                        </span>
+                        <span className="pill-tag">
+                          盲审：{activeSession.workflow.dev.blind_reviews.filter((r) => !r.stale).length} 有效
+                        </span>
+                      </div>
+                      {activeSession.workflow.dev.pre_integrate_recheck_error && (
+                        <div className="error-box">
+                          整合前复检拦截：{activeSession.workflow.dev.pre_integrate_recheck_error}
+                        </div>
+                      )}
+                      {activeSession.workflow.dev.same_model_notice && (
+                        <div className="warn-banner">
+                          {activeSession.workflow.dev.same_model_notice}
+                        </div>
+                      )}
+                      {activeSession.workflow.dev.checkpoints.length > 0 && (() => {
+                        const latestCkpt =
+                          activeSession.workflow!.dev!.checkpoints[
+                            activeSession.workflow!.dev!.checkpoints.length - 1
+                          ];
+                        return (
+                          <div className="info-box">
+                            最新检查点：<code>{latestCkpt.checkpoint_id}</code> · Commit{" "}
+                            <code>{latestCkpt.head_commit_sha.slice(0, 10)}</code> · Tree{" "}
+                            <code>{latestCkpt.tree_hash.slice(0, 10)}</code> · 整合分支{" "}
+                            <code>{latestCkpt.integrated_branch_ref ?? "未整合"}</code>
+                          </div>
+                        );
+                      })()}
+                      {activeSession.workflow.dev.test_results.length > 0 && (() => {
+                        const latestTest =
+                          activeSession.workflow!.dev!.test_results[
+                            activeSession.workflow!.dev!.test_results.length - 1
+                          ];
+                        return (
+                          <div className="info-box">
+                            Codex 独立测试工作树：<code>{latestTest.test_worktree_path}</code> ·{" "}
+                            命令 <code>{latestTest.command}</code> · 退出码{" "}
+                            <code>{String(latestTest.exit_code)}</code>（
+                            {latestTest.passed ? "通过" : "失败"}）
+                          </div>
+                        );
+                      })()}
+                      {activeSession.workflow.dev.blind_reviews.length > 0 && (
+                        <div className="chip-wrap">
+                          {activeSession.workflow.dev.blind_reviews.map((rev) => (
+                            <span
+                              key={rev.review_id}
+                              className={rev.stale ? "pill-warn" : "pill-tag"}
+                            >
+                              {rev.reviewer_role_name}（{cliLabel(rev.cli)} / {rev.model_id}）：
+                              {rev.status}
+                              {rev.peer_reviews_excluded ? " · 盲审隔离" : ""}
+                              {rev.stale ? " · 已过期" : ""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {activeSession.workflow?.dev && activeSession.workflow.dev.divergences.length > 0 && (
+                <div className="divergence-panel">
+                  <strong>开发审查分歧 · 真人裁决面板</strong>
+                  {activeSession.workflow.dev.divergences.map((div) => (
+                    <div key={div.divergence_id} className="divergence-card">
+                      <div className="workflow-contract-head">
+                        <div>
+                          <strong>{div.topic}</strong>{" "}
+                          <span className="pill-tag">章节：{div.section}</span>
+                        </div>
+                        {div.resolution ? (
+                          <span className="pill-ok">已裁决：{div.resolution}</span>
+                        ) : (
+                          <span className="pill-warn">待真人裁决</span>
+                        )}
+                      </div>
+                      <div className="divergence-sides">
+                        <div className="divergence-side">
+                          <div><strong>{div.side_a_label}：</strong>{div.side_a_position}</div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>依据：{div.side_a_evidence}</div>
+                        </div>
+                        <div className="divergence-side">
+                          <div><strong>{div.side_b_label}：</strong>{div.side_b_position}</div>
+                          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>依据：{div.side_b_evidence}</div>
+                        </div>
+                      </div>
+                      {div.resolution ? (
+                        <div className="info-box">
+                          裁决结论：{div.resolution} · 说明：{div.resolution_note}（{div.resolved_by_account_id}）
+                        </div>
+                      ) : (
+                        <div className="inline-row" style={{ flexWrap: "wrap" }}>
+                          <select
+                            value={devDivResolutions[div.divergence_id] ?? "adopt_reviewer_1"}
+                            onChange={(e) =>
+                              setDevDivResolutions((prev) => ({
+                                ...prev,
+                                [div.divergence_id]: e.target.value as
+                                  | "adopt_reviewer_1"
+                                  | "adopt_reviewer_2"
+                                  | "adopt_developer"
+                                  | "custom_decision"
+                                  | "accepted_exception",
+                              }))
+                            }
+                            disabled={busy}
+                          >
+                            <option value="adopt_reviewer_1">采纳第一审查员意见</option>
+                            <option value="adopt_reviewer_2">采纳第二审查员/开发者意见</option>
+                            <option value="adopt_developer">保留开发者方案</option>
+                            <option value="custom_decision">自定义折中裁决</option>
+                            <option value="accepted_exception">记录为已接受例外</option>
+                          </select>
+                          <input
+                            type="text"
+                            style={{ flex: 1, minWidth: 220 }}
+                            placeholder="填写开发分歧裁决理由（必填）"
+                            value={devDivNotes[div.divergence_id] ?? ""}
+                            onChange={(e) =>
+                              setDevDivNotes((prev) => ({
+                                ...prev,
+                                [div.divergence_id]: e.target.value,
+                              }))
+                            }
+                            disabled={busy}
+                          />
+                          <button
+                            type="button"
+                            className="primary-btn"
+                            onClick={() => void handleAdjudicateDevDivergence(div.divergence_id)}
+                            disabled={busy}
+                          >
+                            提交真人裁决
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {activeSession.workflow?.dev &&
+                activeSession.workflow.dev.pre_integrate_recheck_passed &&
+                activeSession.workflow.dev.divergences.every((d) => d.resolution) && (
+                  <div className="workflow-contract-bar">
+                    <div className="workflow-contract-head">
+                      <div>
+                        <strong>受管代码推送 · 逐次真人确认（始终确认清单，任何模式不可免除）</strong>
+                      </div>
+                      {activeSession.workflow.dev.push_state?.status !== "pending" &&
+                        activeSession.workflow.dev.push_state?.status !== "pushed" && (
+                          <div className="inline-row">
+                            <input
+                              type="text"
+                              placeholder={activeSession.workflow.dev.integration_branch}
+                              value={devPushBranch}
+                              onChange={(e) => setDevPushBranch(e.target.value)}
+                              disabled={busy}
+                            />
+                            <button
+                              type="button"
+                              className="primary-btn"
+                              onClick={() => void handleRequestDevPushConfirmation()}
+                              disabled={busy}
+                            >
+                              发起推送确认
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                    {activeSession.workflow.dev.push_state?.status === "pending" && (
+                      <div className="divergence-card">
+                        <div>
+                          <strong>待确认推送：</strong>
+                          <code>{activeSession.workflow.dev.push_state.remote_https_url}</code> →{" "}
+                          <code>{activeSession.workflow.dev.push_state.target_ref}</code> @{" "}
+                          <code>{activeSession.workflow.dev.push_state.commit_sha}</code>
+                        </div>
+                        <div className="inline-row" style={{ marginTop: 6 }}>
+                          <button
+                            type="button"
+                            className="primary-btn"
+                            onClick={() =>
+                              void handleConfirmDevPush(
+                                activeSession.workflow!.dev!.push_state!.confirmation_id,
+                                true,
+                              )
+                            }
+                            disabled={busy}
+                          >
+                            确认推送至远端
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            onClick={() =>
+                              void handleConfirmDevPush(
+                                activeSession.workflow!.dev!.push_state!.confirmation_id,
+                                false,
+                              )
+                            }
+                            disabled={busy}
+                          >
+                            取消推送
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {activeSession.workflow.dev.push_state?.status === "pushed" && (
+                      <div className="info-box">
+                        已推送至 <code>{activeSession.workflow.dev.push_state.target_ref}</code> @{" "}
+                        <code>{activeSession.workflow.dev.push_state.commit_sha}</code>（
+                        {activeSession.workflow.dev.push_state.pushed_at}）
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {activeSession.mode === "test" && (
+                <div className="session-config-grid">
+                  <div>
+                    <div className="muted small">测试工作流（A07 / D05）</div>
+                    <div className="small">
+                      本地源码：
+                      {activeSession.has_local_code ? "已就绪（按需隔离只读/worktree）" : "未获取（默认不拉代码，可直接黑盒测试）"}
+                    </div>
+                  </div>
+                  <label>
+                    <span>测试类型</span>
+                    <select
+                      value={testKind}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setTestKind(e.target.value as "blackbox" | "whitebox")
+                      }
+                    >
+                      <option value="blackbox">黑盒 / API / UI（免取码）</option>
+                      <option value="whitebox">白盒 / 单测 / 集成</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>目标环境 / URL</span>
+                    <input
+                      value={testTargetUrl}
+                      disabled={busy}
+                      placeholder="http://127.0.0.1:8080/health"
+                      onChange={(e) => setTestTargetUrl(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>允许测试目标白名单（逗号分隔）</span>
+                    <input
+                      value={testWhitelist}
+                      disabled={busy}
+                      placeholder="127.0.0.1:8080, localhost:3000"
+                      onChange={(e) => setTestWhitelist(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>测试命令（可选）</span>
+                    <input
+                      value={testCommandText}
+                      disabled={busy}
+                      placeholder="例如：cargo test -p my-crate"
+                      onChange={(e) => setTestCommandText(e.target.value)}
+                    />
+                  </label>
+                  <div className="row gap-sm">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleRunTestWorkflow(false)}
+                    >
+                      运行测试
+                    </button>
+                    {(testKind === "whitebox" ||
+                      activeSession.workflow?.test?.stage === "awaiting_d05_checkout_switch") &&
+                      !activeSession.has_local_code && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRunTestWorkflow(true)}
+                        >
+                          确认 D05 临时切至开发取码并切回测试
+                        </button>
+                      )}
+                  </div>
+                  {activeSession.workflow?.test && (
+                    <div className="small muted">
+                      阶段：{activeSession.workflow.test.stage}
+                      {activeSession.workflow.test.d05_switched_to_dev &&
+                        " ｜ D05 已临时取码并回归测试模式（未扩权）"}
+                      {activeSession.workflow.test.uncovered_items.length > 0 &&
+                        ` ｜ 未覆盖项：${activeSession.workflow.test.uncovered_items.join("；")}`}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeSession.mode === "ops" && (
+                <div className="session-config-grid">
+                  <div>
+                    <div className="muted small">运维工作流（A08 / D10）</div>
+                    <div className="small">
+                      {activeSession.workflow?.ops?.d10_boundary_notice ??
+                        "D10 边界：首版运维仅限受管部署/CI MCP 连接器（rj-ci-deploy），不开放本机 Shell 排障例外。"}
+                    </div>
+                  </div>
+                  <label>
+                    <span>目标环境</span>
+                    <input
+                      value={opsEnvironment}
+                      disabled={busy}
+                      onChange={(e) => setOpsEnvironment(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>服务名</span>
+                    <input
+                      value={opsService}
+                      disabled={busy}
+                      onChange={(e) => setOpsService(e.target.value)}
+                    />
+                  </label>
+                  <div className="row gap-sm">
+                    <button
+                      type="button"
+                      disabled={busy || activeSession.write_lock_held}
+                      onClick={() => handleRunOpsDiagnostics(false)}
+                    >
+                      只读日志诊断（rj-ci-deploy）
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || activeSession.write_lock_held}
+                      onClick={() => handleRunOpsDiagnostics(true)}
+                    >
+                      按需取码并诊断
+                    </button>
+                  </div>
+                  <label>
+                    <span>发布版本</span>
+                    <input
+                      value={opsReleaseVersion}
+                      disabled={busy}
+                      onChange={(e) => setOpsReleaseVersion(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>回滚方案</span>
+                    <input
+                      value={opsRollbackPlan}
+                      disabled={busy}
+                      onChange={(e) => setOpsRollbackPlan(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>验收标准</span>
+                    <input
+                      value={opsVerificationCriteria}
+                      disabled={busy}
+                      onChange={(e) => setOpsVerificationCriteria(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy || activeSession.write_lock_held}
+                    onClick={handleRequestOpsDeployApproval}
+                  >
+                    创建部署审批单
+                  </button>
+                  {activeSession.workflow?.ops?.approval_tickets.map((ticket) => (
+                    <div key={ticket.ticket_id} className="info-box">
+                      <div className="small">
+                        审批单 <code>{ticket.ticket_id}</code> · {ticket.environment} @{" "}
+                        {ticket.release_version} · 状态：{ticket.status}
+                      </div>
+                      <div className="muted small">
+                        幂等键：<code>{ticket.idempotency_key}</code> ｜ 回滚：{ticket.rollback_plan}
+                      </div>
+                      {ticket.status === "pending" && (
+                        <div className="row gap-sm">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleConfirmOpsDeploy(ticket, true)}
+                          >
+                            人工确认并执行部署
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleConfirmOpsDeploy(ticket, false)}
+                          >
+                            拒绝部署
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {(activeSession.state === "outcome_unknown" || activeSession.write_lock_held) && (
+                    <div className="info-box">
+                      <div className="small">
+                        结果未知（outcome_unknown）/ 写锁持有中：禁止盲目重试，需先查询远端部署状态。
+                      </div>
+                      <label>
+                        <span>处置备注</span>
+                        <input
+                          value={opsResolutionReason}
+                          disabled={busy}
+                          placeholder="记录核对依据或释放原因"
+                          onChange={(e) => setOpsResolutionReason(e.target.value)}
+                        />
+                      </label>
+                      <div className="row gap-sm">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleCheckOpsDeployStatus()}
+                        >
+                          查询部署状态（query_deploy_status）
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !activeSession.workflow?.ops?.last_status_check}
+                          onClick={() =>
+                            handleResolveOpsOutcomeUnknown("confirm_deployed")
+                          }
+                        >
+                          确认已成功发布
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !activeSession.workflow?.ops?.last_status_check}
+                          onClick={() =>
+                            handleResolveOpsOutcomeUnknown(
+                              "confirm_not_deployed_or_rolled_back",
+                            )
+                          }
+                        >
+                          确认未发布 / 已回滚
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || !activeSession.write_lock_held}
+                          onClick={handleManualReleaseOpsWriteLock}
+                        >
+                          人工确认停止未确认并释放写锁
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {activeSession.mode === "custom" && (
+                <CustomOrchestrationPanel
+                  session={activeSession}
+                  draftText={draftText}
+                  busy={busy}
+                  setBusy={setBusy}
+                  setErrorMsg={setErrorMsg}
+                  setSessionNotice={setSessionNotice}
+                  onSessionUpdated={upsertSessionInList}
+                  onArtifactsProduced={(arts) => {
+                    if (arts.length > 0) {
+                      setSelectedArtifactId(arts[arts.length - 1].artifact_id);
+                      setArtifactTab("content");
+                      setArtifactPanelOpen(true);
+                    }
+                  }}
+                />
               )}
 
               {sessionNotice && <div className="info-box">{sessionNotice}</div>}

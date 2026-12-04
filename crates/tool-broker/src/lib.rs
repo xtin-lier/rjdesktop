@@ -4,6 +4,7 @@
 
 pub mod artifact_proxy;
 pub mod broker;
+pub mod deploy;
 pub mod error;
 pub mod hash;
 pub mod ipc;
@@ -16,6 +17,11 @@ pub use artifact_proxy::{
 };
 pub use broker::{
     resolve_default_shim_binary, RunSlotPolicyOverride, ToolBroker, ToolBrokerService,
+};
+pub use deploy::{
+    DeployExecutionResponse, DeployExecutionStatus, DeployLogResult, DeployMcpConfig,
+    DeployReleaseRequest, DeployStatusResponse, InMemoryDeployConnector, ManagedDeployConnector,
+    RemoteDeployState,
 };
 pub use error::{RejectionReason, ToolBrokerError};
 pub use hash::{canonicalize_json, hash_canonical_json, hash_tools_list_result};

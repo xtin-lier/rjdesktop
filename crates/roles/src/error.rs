@@ -51,6 +51,17 @@ pub enum RoleError {
     #[error("invalid AI-generated local role: {0}")]
     AiGeneratedSanitizationError(String),
 
+    #[error("skill '{skill_id}@{version}' is not in locked skill sources (P2-75)")]
+    UnverifiedSkillSource { skill_id: String, version: String },
+
+    #[error("skill '{skill_id}@{version}' SHA-256 mismatch: expected {expected}, actual {actual}")]
+    SkillHashMismatch {
+        skill_id: String,
+        version: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

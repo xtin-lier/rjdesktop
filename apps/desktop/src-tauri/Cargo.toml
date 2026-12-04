@@ -23,6 +23,7 @@ rj-run-supervisor = { path = "../../../crates/run-supervisor" }
 rj-agent-adapter = { path = "../../../crates/agent-adapter" }
 rj-model-broker = { path = "../../../crates/model-broker" }
 rj-tool-broker = { path = "../../../crates/tool-broker" }
+rj-browser-bridge = { path = "../../../crates/browser-bridge" }
 rj-artifact-store = { path = "../../../crates/artifact-store" }
 rj-journal = { path = "../../../crates/journal" }
 rj-update-manager = { path = "../../../crates/update-manager" }
@@ -35,3 +36,15 @@ rj-approval = { path = "../../../crates/approval" }
 
 [dev-dependencies]
 rj-auth = { path = "../../../crates/auth", features = ["test-utils"] }
+rj-managed-git = { path = "../../../crates/managed-git", features = ["test-utils"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+base64 = "0.22"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -1,8 +1,30 @@
 //! Tauri 2 desktop host with narrow typed IPC commands and strict auth gate (01 §2, §6, §8).
 
+pub mod custom_workflow;
+pub mod dev_workflow;
+pub mod ops_workflow;
 pub mod task_session;
+pub mod test_workflow;
+pub mod workflows;
 
 use chrono::Utc;
+use custom_workflow::{
+    adjudicate_custom_workflow_node, apply_workflow_template_to_session, execute_custom_workflow,
+    list_available_workflow_templates, save_custom_orchestration_to_session,
+    AdjudicateCustomNodeRequest, ApplyWorkflowTemplateRequest, RunCustomWorkflowRequest,
+    SaveCustomOrchestrationRequest,
+};
+use dev_workflow::{
+    adjudicate_dev_divergence, confirm_and_push_dev_checkpoint, execute_dev_workflow,
+    request_dev_push_confirmation, AdjudicateDevDivergenceRequest, BlindReviewPromptCapture,
+    ConfirmDevPushRequest, RequestDevPushConfirmationRequest, RunDevWorkflowRequest,
+};
+use ops_workflow::{
+    check_ops_deploy_status, confirm_and_execute_ops_deploy, execute_ops_workflow,
+    manual_release_ops_write_lock, request_ops_deploy_approval, resolve_ops_outcome_unknown,
+    CheckOpsDeployStatusRequest, ConfirmOpsDeployRequest, ManualReleaseOpsWriteLockRequest,
+    RequestOpsDeployApprovalRequest, ResolveOpsOutcomeUnknownRequest, RunOpsWorkflowRequest,
+};
 use rj_agent_adapter::CliEngine;
 use rj_approval::{ApprovalMode, ApprovalService};
 use rj_artifact_store::{
@@ -15,6 +37,7 @@ use rj_auth::{
     AuthClient, AuthError, AuthManager, AuthorizedProject, InMemoryTokenStore, OidcConfig,
     PendingLogin, SessionIdentity,
 };
+use rj_browser_bridge::BrowserBridgeService;
 use rj_coordinator::{recover_on_startup, ConservativeProbe, PersistentCoordinator};
 use rj_egress_proxy::EgressProxyService;
 use rj_journal::SqliteFileJournalStore;
@@ -29,15 +52,18 @@ use rj_managed_git::{
     ArtifactRegistryStatus, CredentialStore, GitLabCredentialManager, GitLabInstanceRegistration,
     GitLabTokenStatus, LocalDeleteOutcome, ManagedGitService, OsCredentialStore, SecretString,
 };
+use rj_model_broker::{BrokerServerHandle, ModelBrokerService};
 use rj_roles::{
     compute_effective_capabilities, default_mode_config, default_model_catalog,
     fetch_mode_config_from_cloud, preview_role_for_cli, validate_mode_config, CliConversionPreview,
     CliPlatformCapabilities, DraftSendCheck, EffectiveRoleCapabilities, LocalRoleStore, ModeConfig,
     ModelCatalogEntry, ProjectCapabilityContext, RoleBundle, RoleConvertContext,
-    RoleVersionContent, TaskMode, WritableRootsContext,
+    RoleVersionContent, TaskMode, WorkflowTemplateVersion, WritableRootsContext,
 };
-use rj_run_supervisor::LocalRunSupervisor;
-use rj_tool_broker::ToolBrokerService;
+use rj_run_supervisor::{
+    ControlledPointMonitor, ControlledPointPreInferenceHook, LocalRunSupervisor,
+};
+use rj_tool_broker::{InMemoryDeployConnector, ToolBrokerService};
 use rj_workspace::{LocalProjectDir, LocalWorkspaceManager, WorkspaceBinding, WorkspaceManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,15 +75,22 @@ use task_session::{
     build_controlled_link_policy, build_participants, build_session_view,
     check_draft_send_mode_config, compute_permission_prompts, compute_vision_deliveries,
     default_catalog_or_cached, ensure_task_registered_in_approval,
-    freeze_and_launch_coordinator_run, generate_auto_title, link_fetch_request,
+    freeze_and_launch_coordinator_run_with_id, generate_auto_title, link_fetch_request,
     list_project_materials, load_project_task_sessions, new_draft_task_session,
-    record_session_journal_event, register_task_run_in_approval, resolve_latest_mode_config,
-    save_task_session_file, sha256_link_url, stage_attachment_bytes,
-    validate_references_for_project, AttachmentKind, DraftModeCheckView, SendTaskMessageOutcome,
-    SendTaskMessageRequest, StagedAttachment, StoredTaskSession, TaskSessionView, TimelineEvent,
+    record_session_journal_event, resolve_latest_mode_config, save_task_session_file,
+    sha256_link_url, stage_attachment_bytes, validate_references_for_project, AttachmentKind,
+    DesignWorkflowState, DevWorkflowState, DraftModeCheckView, SendTaskMessageOutcome,
+    SendTaskMessageRequest, StagedAttachment, StoredTaskSession, TaskSessionView,
+    TestWorkflowState, TimelineEvent, WorkflowRunTrace,
 };
 use tauri::State;
+use test_workflow::{execute_test_workflow, RunTestWorkflowRequest};
 use uuid::Uuid;
+use workflows::{
+    adjudicate_design_divergence, authorize_run_with_cloud, execute_design_workflow,
+    execute_research_workflow, prepare_managed_cli_runtime, AdjudicateDesignDivergenceRequest,
+    RunAuthorizationGrant, RunDesignWorkflowRequest, RunResearchWorkflowRequest,
+};
 
 pub struct AppState {
     pub auth: Arc<AuthManager>,
@@ -69,10 +102,18 @@ pub struct AppState {
     pub artifact_credentials: Arc<ArtifactCredentialManager>,
     pub approval: Arc<ApprovalService>,
     pub egress_proxy: Arc<EgressProxyService>,
+    pub browser_bridge: Arc<BrowserBridgeService>,
     pub tool_broker: Arc<ToolBrokerService>,
     pub supervisor: Arc<LocalRunSupervisor>,
+    pub recheck_monitor: Arc<ControlledPointMonitor>,
+    pub model_broker: Arc<ModelBrokerService>,
+    pub broker_server: tokio::sync::Mutex<Option<BrokerServerHandle>>,
+    pub run_grants: RwLock<BTreeMap<String, RunAuthorizationGrant>>,
+    pub upstream_model_url_override: RwLock<Option<String>>,
     pub managed_git: Arc<ManagedGitService>,
+    pub pending_dev_push_grants: RwLock<BTreeMap<String, rj_managed_git::RepositoryCheckoutGrant>>,
     pub knowledge: Arc<KnowledgeClient>,
+    pub deploy_connector: Arc<InMemoryDeployConnector>,
     pub artifacts: LocalArtifactStore,
     pub roles: RwLock<LocalRoleStore>,
     pub mode_config: RwLock<Option<ModeConfig>>,
@@ -94,13 +135,24 @@ impl AppState {
         let artifact_credentials = Arc::new(ArtifactCredentialManager::new(cred_store));
         let approval = Arc::new(ApprovalService::new());
         let egress_proxy = Arc::new(EgressProxyService::new());
+        let browser_bridge = Arc::new(BrowserBridgeService::new(egress_proxy.clone()));
         let knowledge = Arc::new(KnowledgeClient::new());
+        let deploy_connector = Arc::new(InMemoryDeployConnector::new());
         let tool_broker = Arc::new(
             ToolBrokerService::new(approval.clone())
                 .with_egress_proxy(egress_proxy.clone())
-                .with_knowledge_client(knowledge.clone()),
+                .with_browser_bridge(browser_bridge.clone())
+                .with_knowledge_client(knowledge.clone())
+                .with_deploy_connector(deploy_connector.clone()),
         );
         let supervisor = Arc::new(LocalRunSupervisor::new());
+        let recheck_monitor = Arc::new(ControlledPointMonitor::new());
+        let model_broker = Arc::new(ModelBrokerService::new());
+        model_broker.set_pre_inference_hook(Arc::new(ControlledPointPreInferenceHook::new(
+            recheck_monitor.clone(),
+            supervisor.clone(),
+            Some(model_broker.clone()),
+        )));
         let ipc_base = std::env::temp_dir().join("rj-git-ipc");
         let managed_git = Arc::new(ManagedGitService::new(
             git_credentials.clone(),
@@ -120,10 +172,18 @@ impl AppState {
             artifact_credentials,
             approval,
             egress_proxy,
+            browser_bridge,
             tool_broker,
             supervisor,
+            recheck_monitor,
+            model_broker,
+            broker_server: tokio::sync::Mutex::new(None),
+            run_grants: RwLock::new(BTreeMap::new()),
+            upstream_model_url_override: RwLock::new(None),
             managed_git,
+            pending_dev_push_grants: RwLock::new(BTreeMap::new()),
             knowledge,
+            deploy_connector,
             artifacts: LocalArtifactStore::new(),
             roles: RwLock::new(LocalRoleStore::in_memory()),
             mode_config: RwLock::new(None),
@@ -277,22 +337,41 @@ impl AppState {
             sessions.retain(|_, s| {
                 s.account_id == identity.account_id && s.project_id == dir.project_id
             });
-            for s in loaded {
+            for mut s in loaded {
                 let _ = ensure_task_registered_in_approval(&self.approval, &s, &project_ctx);
                 if let Some(j) = &journal_opt {
-                    if j.get_task(&s.task_id).ok().flatten().is_none() {
-                        let _ = j.upsert_task(&rj_journal::TaskRecord {
-                            task_id: s.task_id.clone(),
-                            project_id: s.project_id.clone(),
-                            account_id: s.account_id.clone(),
-                            title: s.title.clone(),
-                            mode: s.mode.as_str().to_string(),
-                            state: s.state.clone(),
-                            active_run_id: s.active_run_id.clone(),
-                            write_lock_owner: None,
-                            created_at: s.created_at.clone(),
-                            updated_at: s.updated_at.clone(),
-                        });
+                    match j.get_task(&s.task_id).ok().flatten() {
+                        None => {
+                            let _ = j.upsert_task(&rj_journal::TaskRecord {
+                                task_id: s.task_id.clone(),
+                                project_id: s.project_id.clone(),
+                                account_id: s.account_id.clone(),
+                                title: s.title.clone(),
+                                mode: s.mode.as_str().to_string(),
+                                state: s.state.clone(),
+                                active_run_id: s.active_run_id.clone(),
+                                write_lock_owner: None,
+                                created_at: s.created_at.clone(),
+                                updated_at: s.updated_at.clone(),
+                            });
+                        }
+                        Some(db_task) => {
+                            if db_task.state == "outcome_unknown" {
+                                s.state = db_task.state;
+                                let has_lock = j
+                                    .list_write_locks_for_task(&s.task_id)
+                                    .map(|l| !l.is_empty())
+                                    .unwrap_or(true);
+                                if let Some(ref mut wf) = s.workflow {
+                                    if let Some(ref mut ops) = wf.ops {
+                                        ops.write_lock_held = has_lock;
+                                        if has_lock {
+                                            ops.stage = "outcome_unknown_locked".into();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 sessions.insert(s.task_id.clone(), s);
@@ -330,6 +409,9 @@ impl AppState {
             *guard = None;
         }
         if let Ok(mut guard) = self.task_sessions.write() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.pending_dev_push_grants.write() {
             guard.clear();
         }
         Ok(())
@@ -408,11 +490,21 @@ impl AppState {
             return Err("授权项目标识与当前打开项目不一致".to_string());
         }
 
+        let mut protected_skill_roots = vec![
+            active_dir.project_dir.join(".hermes/skills"),
+            active_dir.project_dir.join(".agents/skills"),
+            active_dir.tasks_dir.join(".hermes/skills"),
+            active_dir.tasks_dir.join(".agents/skills"),
+        ];
+        if let Ok(wb) = self.workspace.current_binding() {
+            protected_skill_roots.push(wb.root_path.join(".hermes/skills"));
+            protected_skill_roots.push(wb.root_path.join(".agents/skills"));
+        }
         let writable_roots = WritableRootsContext {
             artifacts_dir: Some(active_dir.artifacts_dir),
             tests_dir: Some(active_dir.tasks_dir.join("tests")),
             worktree_dir: Some(active_dir.project_dir.join("repos")),
-            protected_skill_roots: vec![],
+            protected_skill_roots,
         };
 
         Ok(ProjectCapabilityContext {
@@ -546,6 +638,12 @@ impl AppState {
 
         if let Ok(mut guard) = self.active_project.write() {
             *guard = None;
+        }
+        let _ = self
+            .managed_git
+            .revoke_project_or_run(Some(&revoked_dir.project_id), None);
+        if let Ok(mut guard) = self.pending_dev_push_grants.write() {
+            guard.retain(|_, g| g.project_id != revoked_dir.project_id);
         }
 
         let journal_opt = self.journal_store.read().ok().and_then(|g| g.clone());
@@ -834,12 +932,13 @@ impl AppState {
                 .unwrap_or_else(|| default_mode_config(&dir.project_id)),
         };
 
+        let has_local_code = dir.project_dir.join("repos/main/.git").exists();
         let session = new_draft_task_session(
             &dir.project_id,
             &identity.account_id,
             mode,
             &config,
-            project_ctx.has_local_source_repo,
+            has_local_code,
             project_ctx.approval_ceiling,
         )?;
 
@@ -1102,7 +1201,36 @@ impl AppState {
         })
     }
 
-    pub fn send_task_message_inner(
+    async fn ensure_model_broker_started(&self) -> Result<String, String> {
+        let mut guard = self.broker_server.lock().await;
+        if let Some(handle) = guard.as_ref() {
+            return Ok(handle.base_url());
+        }
+        let handle = self
+            .model_broker
+            .start_loopback_server()
+            .await
+            .map_err(|e| e.to_string())?;
+        let url = handle.base_url();
+        *guard = Some(handle);
+        Ok(url)
+    }
+
+    fn effective_upstream_model_url(&self) -> String {
+        if let Ok(guard) = self.upstream_model_url_override.read() {
+            if let Some(url) = guard.as_ref() {
+                if !url.trim().is_empty() {
+                    return url.clone();
+                }
+            }
+        }
+        format!(
+            "{}/desktop/v1/inference",
+            self.auth.config().cloud_base_url.trim_end_matches('/')
+        )
+    }
+
+    pub async fn send_task_message_inner(
         &self,
         req: SendTaskMessageRequest,
         latest_config_override: Option<ModeConfig>,
@@ -1192,12 +1320,12 @@ impl AppState {
                 .ok_or_else(|| "当前任务没有可用的参与角色".to_string())?
         };
 
-        // 2. Validate `@` references against current account + active project ACL ∩ target role capabilities (A18).
+        // 2. Pre-flight `@` reference validation (A18).
         let materials = list_project_materials(&dir);
         let (knowledge_auth, knowledge_store) =
             self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
         let project_tasks = self.current_project_tasks(&identity, &dir);
-        let ref_delivery_notes = validate_references_for_project(
+        let (mut ref_delivery_notes, pending_knowledge_snippets) = validate_references_for_project(
             &session,
             &req.references,
             &participants,
@@ -1284,7 +1412,75 @@ impl AppState {
             });
         }
 
-        // 5. Auto-name locally on first send if user hasn't edited title (06 §14 item 4).
+        let role_bundle = roles_by_id
+            .get(&target_participant.role_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到角色定义 {}", target_participant.role_id))?;
+
+        // 5. P2-74: Authorize Run via cloud `POST /desktop/v1/runs/authorize` (fail-closed)
+        // BEFORE freezing session, launching Run, or consuming `@知识` snippet quota.
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let grant = match authorize_run_with_cloud(
+            &cloud_base_url,
+            &bearer,
+            &session,
+            &target_participant,
+            &role_bundle,
+            session.approval_mode,
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = record_session_journal_event(
+                    coord.store(),
+                    &session.task_id,
+                    None,
+                    "run_authorize_rejected",
+                    json!({
+                        "role_id": target_participant.role_id,
+                        "cli": target_participant.cli,
+                        "reason": err,
+                    }),
+                );
+                return Err(err);
+            }
+        };
+
+        // 6. P2-71: Fetch `@知识` snippets through cloud `/desktop/v1/knowledge/snippets`
+        // (`accessed_via=mention_reference`) using the newly authorized `run_id`.
+        for hit in &pending_knowledge_snippets {
+            let snip = self
+                .knowledge
+                .fetch_snippet(
+                    &knowledge_auth,
+                    Some(&knowledge_store),
+                    KnowledgeSnippetRequest {
+                        project_id: dir.project_id.clone(),
+                        knowledge_snapshot_id: hit.knowledge_snapshot_id.clone(),
+                        evidence_id: hit.evidence_id.clone(),
+                        purpose: format!("task_mention:{}", session.task_id),
+                        run_id: Some(grant.run_id.clone()),
+                        accessed_via: None,
+                    },
+                    SnippetAccessChannel::MentionReference,
+                    Some(&session.task_id),
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "@知识「{}」片段引用触发云端配额或 30 天账本限制：{e}",
+                        hit.title
+                    )
+                })?;
+            ref_delivery_notes.push(format!(
+                "引用知识「{}」片段（{} 行 / {} bytes）已通过云端账本核验并计入 Run `{}` 配额",
+                hit.title, snip.line_count, snip.byte_count, grant.run_id
+            ));
+        }
+
+        // 7. Auto-name locally on first send if user hasn't edited title (06 §14 item 4).
         let was_draft = session.state == "draft";
         if was_draft && !session.title_edited {
             session.title = generate_auto_title(clean_text, &session.staged_attachments);
@@ -1314,20 +1510,45 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
         }
 
-        // 6. Freeze mode_config_revision, start coordinator Run, and register Run in ApprovalService
-        // BEFORE any ToolBroker activation/authorization (review-16-r3 & step-17 wiring contract).
-        let run_id = freeze_and_launch_coordinator_run(&coord, &mut session, &catalog)?;
-        register_task_run_in_approval(
-            &self.approval,
-            &session,
-            &project_ctx,
-            &target_participant,
-            &run_id,
+        // 8. Freeze mode_config_revision, start coordinator Run with cloud-issued `run_id`,
+        // register in ApprovalService & ToolBroker, and prepare CLI runtime (P2-69, P2-75).
+        let run_id = freeze_and_launch_coordinator_run_with_id(
+            &coord,
+            &mut session,
+            &catalog,
+            Some(&grant.run_id),
         )?;
-        self.tool_broker.set_run_egress_policy(
-            &run_id,
-            build_controlled_link_policy(&project_ctx, session.mode),
-        );
+        if let Ok(mut grants) = self.run_grants.write() {
+            grants.insert(run_id.clone(), grant.clone());
+        }
+
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let wb = self.workspace.current_binding().ok();
+        let _runtime = prepare_managed_cli_runtime(
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &knowledge_auth,
+            &session,
+            &target_participant,
+            &role_bundle,
+            &grant,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            Some(&self.managed_git),
+            None,
+            None,
+        )
+        .await?;
 
         let sent_attachments = std::mem::take(&mut session.staged_attachments);
         let now = Utc::now().to_rfc3339();
@@ -1381,7 +1602,7 @@ impl AppState {
             actor_role_name: Some(target_participant.role_name.clone()),
             actor_cli: Some(target_participant.cli),
             text: format!(
-                "{target_note}Run `{run_id}` 已在 ApprovalService 与 ToolBroker 门控就绪（配置冻结 {frozen_rev}，模型 {}）{ro_note}{ref_note}。完整模式执行闭环将在第 22–24 步接入。",
+                "{target_note}Run `{run_id}` 已获云端 runs/authorize 授权并在 ApprovalService 与 ToolBroker 门控就绪（配置冻结 {frozen_rev}，模型 {}）{ro_note}{ref_note}。",
                 target_participant.model_id
             ),
             attachments: Vec::new(),
@@ -1399,6 +1620,8 @@ impl AppState {
                 "target_role_id": target_participant.role_id,
                 "frozen_revision": frozen_rev,
                 "read_only_diagnosis": req.read_only_diagnosis,
+                "catalog_revision": grant.catalog_revision,
+                "policy_revision": grant.policy_revision,
             }),
         );
 
@@ -1458,6 +1681,11 @@ impl AppState {
             if let Some(old_run) = session.active_run_id.take() {
                 self.approval.detach_run(&old_run);
                 self.tool_broker.stop_run(&old_run);
+            }
+        } else if let Some(ref mut wf) = session.workflow {
+            if let Some(ref mut ops) = wf.ops {
+                ops.write_lock_held = true;
+                ops.stage = "outcome_unknown_locked".into();
             }
         }
         session.state = rec.state;
@@ -1990,7 +2218,12 @@ impl AppState {
                 let remote_sha = val
                     .get("verified_sha256")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(&ver.content_sha256)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "云端 2xx 响应缺少 verified_sha256，拒绝写入本地共享记录（P2-79）"
+                            .to_string()
+                    })?
                     .to_string();
                 if remote_sha != ver.content_sha256 {
                     return Err(format!(
@@ -2749,6 +2982,816 @@ async fn check_draft_mode_config(
     state.check_draft_mode_config_inner(&task_id, latest)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ResearchWorkflowOutcome {
+    pub session: TaskSessionView,
+    pub artifact: ArtifactBundleView,
+    pub trace: WorkflowRunTrace,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DesignWorkflowOutcome {
+    pub session: TaskSessionView,
+    pub artifacts: Vec<ArtifactBundleView>,
+    pub design: DesignWorkflowState,
+}
+
+impl AppState {
+    pub async fn run_research_workflow_inner(
+        &self,
+        req: RunResearchWorkflowRequest,
+    ) -> Result<ResearchWorkflowOutcome, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let roles_by_id = self.roles_map()?;
+        let catalog = self.current_catalog();
+        let assignments = session
+            .mode_config_session
+            .frozen_assignments
+            .as_deref()
+            .unwrap_or(&session.mode_config_session.current_assignments);
+        let participants = build_participants(
+            assignments,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            session.mode,
+            session.has_local_code,
+        );
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let (artifact, trace) = execute_research_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &self.knowledge,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            &mut session,
+            &participants,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(ResearchWorkflowOutcome {
+            session: view,
+            artifact,
+            trace,
+        })
+    }
+
+    pub async fn run_design_workflow_inner(
+        &self,
+        req: RunDesignWorkflowRequest,
+    ) -> Result<DesignWorkflowOutcome, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let roles_by_id = self.roles_map()?;
+        let catalog = self.current_catalog();
+        let assignments = session
+            .mode_config_session
+            .frozen_assignments
+            .as_deref()
+            .unwrap_or(&session.mode_config_session.current_assignments);
+        let participants = build_participants(
+            assignments,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            session.mode,
+            session.has_local_code,
+        );
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let (artifacts, design) = execute_design_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &self.knowledge,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            &mut session,
+            &participants,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(DesignWorkflowOutcome {
+            session: view,
+            artifacts,
+            design,
+        })
+    }
+
+    pub fn adjudicate_design_divergence_inner(
+        &self,
+        req: AdjudicateDesignDivergenceRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let _updated = adjudicate_design_divergence(
+            &identity.account_id,
+            &dir,
+            &self.artifacts,
+            &coord,
+            &mut session,
+            req,
+        )?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn run_dev_workflow_inner(
+        &self,
+        req: RunDevWorkflowRequest,
+    ) -> Result<DevWorkflowOutcome, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let res = execute_dev_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &auth_proj,
+            &project_ctx,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            &self.managed_git,
+            &mut session,
+            req,
+        )
+        .await;
+
+        match res {
+            Ok((artifacts, dev, blind_prompts)) => {
+                self.persist_session(&dir, &session)?;
+                let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+                Ok(DevWorkflowOutcome {
+                    session: view,
+                    artifacts,
+                    dev,
+                    blind_prompts,
+                })
+            }
+            Err(err) => {
+                // Persist blocked/failed state & timeline if session was mutated (e.g. PreIntegrate violation).
+                if session
+                    .workflow
+                    .as_ref()
+                    .and_then(|w| w.dev.as_ref())
+                    .is_some()
+                {
+                    let _ = self.persist_session(&dir, &session);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn adjudicate_dev_divergence_inner(
+        &self,
+        req: AdjudicateDevDivergenceRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let _updated = adjudicate_dev_divergence(&identity.account_id, &coord, &mut session, req)?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn request_dev_push_confirmation_inner(
+        &self,
+        req: RequestDevPushConfirmationRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let (push_state, write_grant) = request_dev_push_confirmation(
+            &cloud_base_url,
+            &bearer,
+            &identity.account_id,
+            &dir,
+            &auth_proj,
+            &project_ctx,
+            &coord,
+            &roles_store,
+            &self.approval,
+            &self.managed_git,
+            &mut session,
+            req,
+        )
+        .await?;
+        if let Ok(mut grants) = self.pending_dev_push_grants.write() {
+            grants.insert(push_state.confirmation_id.clone(), write_grant);
+        }
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn confirm_and_push_dev_checkpoint_inner(
+        &self,
+        req: ConfirmDevPushRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let write_grant = self
+            .pending_dev_push_grants
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(&req.confirmation_id));
+        let _updated = confirm_and_push_dev_checkpoint(
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &coord,
+            &self.approval,
+            &self.managed_git,
+            &mut session,
+            write_grant,
+            req,
+        )
+        .await?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn run_test_workflow_inner(
+        &self,
+        req: RunTestWorkflowRequest,
+    ) -> Result<TestWorkflowOutcome, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let (artifacts, test) = execute_test_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &auth_proj,
+            &project_ctx,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            &self.managed_git,
+            &mut session,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(TestWorkflowOutcome {
+            session: view,
+            artifacts,
+            test,
+        })
+    }
+
+    pub async fn run_ops_workflow_inner(
+        &self,
+        req: RunOpsWorkflowRequest,
+    ) -> Result<OpsWorkflowOutcome, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let (artifacts, ops) = execute_ops_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &auth_proj,
+            &project_ctx,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            &self.managed_git,
+            &mut session,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(OpsWorkflowOutcome {
+            session: view,
+            artifacts,
+            ops,
+        })
+    }
+
+    pub async fn request_ops_deploy_approval_inner(
+        &self,
+        req: RequestOpsDeployApprovalRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let _updated = request_ops_deploy_approval(
+            &cloud_base_url,
+            &bearer,
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &mut session,
+            req,
+        )
+        .await?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn confirm_and_execute_ops_deploy_inner(
+        &self,
+        req: ConfirmOpsDeployRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let deploy_res = confirm_and_execute_ops_deploy(
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &self.artifacts,
+            &coord,
+            &catalog,
+            &self.approval,
+            &self.tool_broker,
+            &mut session,
+            req,
+        );
+        match deploy_res {
+            Ok(_updated) => {
+                self.persist_session(&dir, &session)?;
+                self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+            }
+            Err(err) => {
+                let _ = self.persist_session(&dir, &session);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn check_ops_deploy_status_inner(
+        &self,
+        req: CheckOpsDeployStatusRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let _updated = check_ops_deploy_status(
+            &dir,
+            &project_ctx,
+            &coord,
+            &roles_store,
+            &catalog,
+            &self.approval,
+            &self.tool_broker,
+            &mut session,
+            req,
+        )?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn resolve_ops_outcome_unknown_inner(
+        &self,
+        req: ResolveOpsOutcomeUnknownRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let _updated = resolve_ops_outcome_unknown(
+            &identity.account_id,
+            &dir,
+            &self.artifacts,
+            &coord,
+            &mut session,
+            req,
+        )?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn manual_release_ops_write_lock_inner(
+        &self,
+        req: ManualReleaseOpsWriteLockRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let _updated =
+            manual_release_ops_write_lock(&identity.account_id, &coord, &mut session, req)?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn list_workflow_templates_inner(&self) -> Vec<WorkflowTemplateVersion> {
+        list_available_workflow_templates()
+    }
+
+    pub fn save_custom_orchestration_inner(
+        &self,
+        req: SaveCustomOrchestrationRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let roles_by_id = dev_workflow::roles_map_from_store(&roles_store);
+        let mode_cfg = self
+            .mode_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.project_id == dir.project_id)
+            .unwrap_or_else(|| default_mode_config(&dir.project_id));
+        let _saved = save_custom_orchestration_to_session(
+            &mut session,
+            req.plan,
+            &mode_cfg,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            &CliPlatformCapabilities::default(),
+            &coord,
+        )?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn apply_workflow_template_inner(
+        &self,
+        req: ApplyWorkflowTemplateRequest,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let roles_by_id = dev_workflow::roles_map_from_store(&roles_store);
+        let mode_cfg = self
+            .mode_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.project_id == dir.project_id)
+            .unwrap_or_else(|| default_mode_config(&dir.project_id));
+        let _applied = apply_workflow_template_to_session(
+            &mut session,
+            &req.template_id,
+            &mode_cfg,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            &CliPlatformCapabilities::default(),
+            &coord,
+        )?;
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn run_custom_workflow_inner(
+        &self,
+        req: RunCustomWorkflowRequest,
+    ) -> Result<CustomWorkflowOutcomeWithSession, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let mode_cfg = self
+            .mode_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.project_id == dir.project_id)
+            .unwrap_or_else(|| default_mode_config(&dir.project_id));
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let out = execute_custom_workflow(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &self.knowledge,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &roles_store,
+            &mode_cfg,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            Some(&self.managed_git),
+            &coord,
+            &mut session,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(CustomWorkflowOutcomeWithSession {
+            session: view,
+            artifacts: out.artifacts,
+            custom: out.custom,
+        })
+    }
+
+    pub async fn adjudicate_custom_node_inner(
+        &self,
+        req: AdjudicateCustomNodeRequest,
+    ) -> Result<CustomWorkflowOutcomeWithSession, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
+        let catalog = self.current_catalog();
+        let (knowledge_auth, knowledge_store) =
+            self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let roles_store = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .clone();
+        let mode_cfg = self
+            .mode_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| c.project_id == dir.project_id)
+            .unwrap_or_else(|| default_mode_config(&dir.project_id));
+        let broker_url = self.ensure_model_broker_started().await?;
+        let upstream_url = self.effective_upstream_model_url();
+        let cloud_base_url = self.auth.config().cloud_base_url;
+        let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
+        let wb = self.workspace.current_binding().ok();
+
+        let out = adjudicate_custom_workflow_node(
+            &cloud_base_url,
+            &bearer,
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &self.knowledge,
+            &knowledge_auth,
+            &knowledge_store,
+            &self.artifacts,
+            &roles_store,
+            &mode_cfg,
+            &catalog,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            Some(&self.managed_git),
+            &coord,
+            &mut session,
+            req,
+        )
+        .await?;
+
+        self.persist_session(&dir, &session)?;
+        let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+        Ok(CustomWorkflowOutcomeWithSession {
+            session: view,
+            artifacts: out.artifacts,
+            custom: out.custom,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestWorkflowOutcome {
+    pub session: TaskSessionView,
+    pub artifacts: Vec<ArtifactBundleView>,
+    pub test: TestWorkflowState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomWorkflowOutcomeWithSession {
+    pub session: TaskSessionView,
+    pub artifacts: Vec<ArtifactBundleView>,
+    pub custom: task_session::CustomWorkflowState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpsWorkflowOutcome {
+    pub session: TaskSessionView,
+    pub artifacts: Vec<ArtifactBundleView>,
+    pub ops: task_session::OpsWorkflowState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DevWorkflowOutcome {
+    pub session: TaskSessionView,
+    pub artifacts: Vec<ArtifactBundleView>,
+    pub dev: DevWorkflowState,
+    #[serde(skip_serializing)]
+    pub blind_prompts: Vec<BlindReviewPromptCapture>,
+}
+
 #[tauri::command]
 async fn send_task_message(
     state: State<'_, AppState>,
@@ -2768,7 +3811,156 @@ async fn send_task_message(
     if let Ok(mut guard) = state.mode_config.write() {
         *guard = Some(latest.clone());
     }
-    state.send_task_message_inner(request, Some(latest))
+    state.send_task_message_inner(request, Some(latest)).await
+}
+
+#[tauri::command]
+async fn run_research_workflow(
+    state: State<'_, AppState>,
+    request: RunResearchWorkflowRequest,
+) -> Result<ResearchWorkflowOutcome, String> {
+    state.run_research_workflow_inner(request).await
+}
+
+#[tauri::command]
+async fn run_design_workflow(
+    state: State<'_, AppState>,
+    request: RunDesignWorkflowRequest,
+) -> Result<DesignWorkflowOutcome, String> {
+    state.run_design_workflow_inner(request).await
+}
+
+#[tauri::command]
+fn adjudicate_design_divergence_cmd(
+    state: State<'_, AppState>,
+    request: AdjudicateDesignDivergenceRequest,
+) -> Result<TaskSessionView, String> {
+    state.adjudicate_design_divergence_inner(request)
+}
+
+#[tauri::command]
+async fn run_dev_workflow(
+    state: State<'_, AppState>,
+    request: RunDevWorkflowRequest,
+) -> Result<DevWorkflowOutcome, String> {
+    state.run_dev_workflow_inner(request).await
+}
+
+#[tauri::command]
+fn adjudicate_dev_divergence_cmd(
+    state: State<'_, AppState>,
+    request: AdjudicateDevDivergenceRequest,
+) -> Result<TaskSessionView, String> {
+    state.adjudicate_dev_divergence_inner(request)
+}
+
+#[tauri::command]
+async fn request_dev_push_confirmation_cmd(
+    state: State<'_, AppState>,
+    request: RequestDevPushConfirmationRequest,
+) -> Result<TaskSessionView, String> {
+    state.request_dev_push_confirmation_inner(request).await
+}
+
+#[tauri::command]
+async fn confirm_and_push_dev_checkpoint_cmd(
+    state: State<'_, AppState>,
+    request: ConfirmDevPushRequest,
+) -> Result<TaskSessionView, String> {
+    state.confirm_and_push_dev_checkpoint_inner(request).await
+}
+
+#[tauri::command]
+async fn run_test_workflow(
+    state: State<'_, AppState>,
+    request: RunTestWorkflowRequest,
+) -> Result<TestWorkflowOutcome, String> {
+    state.run_test_workflow_inner(request).await
+}
+
+#[tauri::command]
+async fn run_ops_workflow(
+    state: State<'_, AppState>,
+    request: RunOpsWorkflowRequest,
+) -> Result<OpsWorkflowOutcome, String> {
+    state.run_ops_workflow_inner(request).await
+}
+
+#[tauri::command]
+fn list_workflow_templates(state: State<'_, AppState>) -> Vec<WorkflowTemplateVersion> {
+    state.list_workflow_templates_inner()
+}
+
+#[tauri::command]
+fn save_custom_orchestration_cmd(
+    state: State<'_, AppState>,
+    request: SaveCustomOrchestrationRequest,
+) -> Result<TaskSessionView, String> {
+    state.save_custom_orchestration_inner(request)
+}
+
+#[tauri::command]
+fn apply_workflow_template_cmd(
+    state: State<'_, AppState>,
+    request: ApplyWorkflowTemplateRequest,
+) -> Result<TaskSessionView, String> {
+    state.apply_workflow_template_inner(request)
+}
+
+#[tauri::command]
+async fn run_custom_workflow(
+    state: State<'_, AppState>,
+    request: RunCustomWorkflowRequest,
+) -> Result<CustomWorkflowOutcomeWithSession, String> {
+    state.run_custom_workflow_inner(request).await
+}
+
+#[tauri::command]
+async fn adjudicate_custom_node_cmd(
+    state: State<'_, AppState>,
+    request: AdjudicateCustomNodeRequest,
+) -> Result<CustomWorkflowOutcomeWithSession, String> {
+    state.adjudicate_custom_node_inner(request).await
+}
+
+#[tauri::command]
+async fn request_ops_deploy_approval_cmd(
+    state: State<'_, AppState>,
+    request: RequestOpsDeployApprovalRequest,
+) -> Result<TaskSessionView, String> {
+    state.request_ops_deploy_approval_inner(request).await
+}
+
+#[tauri::command]
+fn confirm_and_execute_ops_deploy_cmd(
+    state: State<'_, AppState>,
+    request: ConfirmOpsDeployRequest,
+) -> Result<TaskSessionView, String> {
+    state.confirm_and_execute_ops_deploy_inner(request)
+}
+
+#[tauri::command]
+fn check_ops_deploy_status_cmd(
+    state: State<'_, AppState>,
+    request: CheckOpsDeployStatusRequest,
+) -> Result<TaskSessionView, String> {
+    state.check_ops_deploy_status_inner(request)
+}
+
+#[tauri::command]
+fn resolve_ops_outcome_unknown_cmd(
+    state: State<'_, AppState>,
+    request: ResolveOpsOutcomeUnknownRequest,
+) -> Result<TaskSessionView, String> {
+    state.resolve_ops_outcome_unknown_inner(request)
+}
+
+#[tauri::command]
+fn manual_release_ops_write_lock_cmd(
+    state: State<'_, AppState>,
+    request: ManualReleaseOpsWriteLockRequest,
+) -> Result<TaskSessionView, String> {
+    state.manual_release_ops_write_lock_inner(request)
 }
 
 #[tauri::command]
@@ -2980,6 +4172,25 @@ pub fn run() {
             remove_task_attachment,
             check_draft_mode_config,
             send_task_message,
+            run_research_workflow,
+            run_design_workflow,
+            adjudicate_design_divergence_cmd,
+            run_dev_workflow,
+            adjudicate_dev_divergence_cmd,
+            request_dev_push_confirmation_cmd,
+            confirm_and_push_dev_checkpoint_cmd,
+            run_test_workflow,
+            run_ops_workflow,
+            list_workflow_templates,
+            save_custom_orchestration_cmd,
+            apply_workflow_template_cmd,
+            run_custom_workflow,
+            adjudicate_custom_node_cmd,
+            request_ops_deploy_approval_cmd,
+            confirm_and_execute_ops_deploy_cmd,
+            check_ops_deploy_status_cmd,
+            resolve_ops_outcome_unknown_cmd,
+            manual_release_ops_write_lock_cmd,
             pause_task_session,
             stop_task_session,
             list_project_artifacts,
@@ -3022,6 +4233,81 @@ mod tests {
             refresh_token: None,
             id_token: None,
         }
+    }
+
+    async fn spawn_test_cloud_auth_server() -> std::net::SocketAddr {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seq = Arc::new(AtomicU64::new(1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seq_c = Arc::clone(&seq);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-cloud-{id_num}"),
+                                "run_inference_token": "mock-run-inference-token",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-rev-1",
+                                "policy_revision": "pol-rev-1",
+                                "granted_capabilities": [
+                                    "knowledge.read",
+                                    "knowledge.search",
+                                    "knowledge.source_snippet.read",
+                                    "web.search",
+                                    "browser",
+                                    "repository.checkout",
+                                    "model.invoke"
+                                ]
+                            }),
+                        )
+                    } else if req.contains("POST /desktop/v1/acceptances ") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "acceptance_id": format!("acc-cloud-{id_num}")
+                            }),
+                        )
+                    } else if req.contains("POST /desktop/v1/artifacts ") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(req_body).unwrap_or_else(|_| json!({}));
+                        let sha = parsed
+                            .get("content_sha256")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "artifact_id": parsed.get("artifact_id").and_then(|v| v.as_str()).unwrap_or("art-cloud"),
+                                "verified_sha256": sha
+                            }),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
     }
 
     #[test]
@@ -3232,8 +4518,13 @@ mod tests {
 
     #[tokio::test]
     async fn task_session_a18_empty_draft_auto_naming_attachments_and_run_registration() {
+        let addr = spawn_test_cloud_auth_server().await;
         let store = Arc::new(rj_managed_git::MemoryCredentialStore::new());
         let state = AppState::with_credential_store(store).unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
         let ws_dir = std::env::temp_dir().join(format!("rj-task-app-{}", Uuid::new_v4()));
 
         // Shared Arc<ApprovalService> wiring across ToolBrokerService and ManagedGitService (review-16-r3).
@@ -3342,6 +4633,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap_err();
         assert!(bad_ref.contains("非法资料引用路径"));
 
@@ -3385,6 +4677,7 @@ mod tests {
                 },
                 Some(updated_mc.clone()),
             )
+            .await
             .unwrap();
         assert_eq!(prompt_cfg.status, "requires_mode_config_confirmation");
         assert_eq!(
@@ -3406,6 +4699,7 @@ mod tests {
                 },
                 Some(updated_mc),
             )
+            .await
             .unwrap();
         assert_eq!(sent.status, "sent");
         assert_eq!(sent.session.title, "整理访谈纪要输出调研报告");
@@ -3512,6 +4806,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(no_vision_prompt.status, "requires_no_vision_confirmation");
 
@@ -3529,6 +4824,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(acked.status, "sent");
         assert_eq!(acked.session.title, "我命名的设计会话");
@@ -3566,6 +4862,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(blocked_dev.status, "blocked");
         assert!(blocked_dev
@@ -3587,6 +4884,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(ro_dev.status, "sent");
 
@@ -3705,9 +5003,14 @@ mod tests {
     #[tokio::test]
     async fn artifact_review_diff_acceptance_export_explicit_share_and_mention_acl() {
         use crate::task_session::TaskReferenceChip;
+        let addr = spawn_test_cloud_auth_server().await;
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
 
         // Unauthenticated artifact access must fail.
         assert!(state.list_project_artifacts_inner().is_err());
@@ -3781,6 +5084,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(sent.status, "sent");
 
@@ -3973,6 +5277,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(ref_sent.status, "sent");
         let last_agent = ref_sent
@@ -4008,6 +5313,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap_err();
         assert!(cross_ref_err.contains("拒绝跨项目或缺失引用"));
 
@@ -4028,7 +5334,19 @@ mod tests {
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let (status_line, body) = if req.contains("/desktop/v1/knowledge/search") {
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": "run-kn-mock-1",
+                                "run_inference_token": "mock-run-inference-token",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-rev-1",
+                                "policy_revision": "pol-rev-1",
+                                "granted_capabilities": ["knowledge.read", "knowledge.search", "knowledge.source_snippet.read"]
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/search") {
                         (
                             "HTTP/1.1 200 OK",
                             json!({
@@ -4339,6 +5657,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(sent_arch.status, "sent");
         let agent_msg = sent_arch
@@ -4383,6 +5702,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .is_err());
         assert!(state
             .send_task_message_inner(
@@ -4402,6 +5722,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .is_err());
 
         // 6. Immediate ACL revocation blocks `@任务` carrying revoked knowledge reference (06 §14.1, A12, A18)!
@@ -4434,6 +5755,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap_err();
         assert!(revoked_task_ref_err.contains("已撤权 knowledge.read"));
 
@@ -4442,8 +5764,13 @@ mod tests {
 
     #[tokio::test]
     async fn revoked_project_never_borrows_other_project_capabilities_p1_20() {
+        let addr = spawn_test_cloud_auth_server().await;
         let store = Arc::new(rj_managed_git::MemoryCredentialStore::new());
         let state = AppState::with_credential_store(store).unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
         let ws_dir = std::env::temp_dir().join(format!("rj-p1-20-{}", Uuid::new_v4().simple()));
 
         let proj_b = AuthorizedProject {
@@ -4499,6 +5826,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(sent_a.status, "sent");
 
@@ -4546,6 +5874,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .is_err());
         assert!(state
             .create_task_session_inner(TaskMode::Research, None)
@@ -4615,6 +5944,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .is_err());
         assert!(state
             .create_task_session_inner(TaskMode::Research, None)
@@ -4657,21 +5987,36 @@ mod tests {
                 let code = status_clone.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    let (status_line, body) = match code {
-                        403 => (
-                            "HTTP/1.1 403 Forbidden",
-                            json!({"detail": "human acceptance gate denied"}),
-                        ),
-                        409 => (
-                            "HTTP/1.1 409 Conflict",
-                            json!({"detail": "idempotency key conflict"}),
-                        ),
-                        503 => (
-                            "HTTP/1.1 503 Service Unavailable",
-                            json!({"detail": "temporary outage"}),
-                        ),
-                        _ => ("HTTP/1.1 400 Bad Request", json!({"detail": "bad request"})),
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": "run-p121-1",
+                                "run_inference_token": "mock-run-inference-token",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-rev-1",
+                                "policy_revision": "pol-rev-1",
+                                "granted_capabilities": ["knowledge.read"]
+                            }),
+                        )
+                    } else {
+                        match code {
+                            403 => (
+                                "HTTP/1.1 403 Forbidden",
+                                json!({"detail": "human acceptance gate denied"}),
+                            ),
+                            409 => (
+                                "HTTP/1.1 409 Conflict",
+                                json!({"detail": "idempotency key conflict"}),
+                            ),
+                            503 => (
+                                "HTTP/1.1 503 Service Unavailable",
+                                json!({"detail": "temporary outage"}),
+                            ),
+                            _ => ("HTTP/1.1 400 Bad Request", json!({"detail": "bad request"})),
+                        }
                     };
                     let body_s = body.to_string();
                     let resp = format!(
@@ -4730,6 +6075,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         let bundle = state
             .create_task_artifact_version_inner(CreateTaskArtifactRequest {
@@ -4843,8 +6189,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
-    #[test]
-    fn p2_70_incompatible_and_missing_model_block_and_p2_76_filename_sanitization() {
+    #[tokio::test]
+    async fn p2_70_incompatible_and_missing_model_block_and_p2_76_filename_sanitization() {
         use crate::task_session::sanitize_attachment_filename;
 
         // P2-76: Windows ADS colon, trailing dots/spaces, and reserved device names rejected.
@@ -4915,6 +6261,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(res_bad_model.status, "blocked");
         assert_eq!(state.approval.total_run_count(), 0);
@@ -4944,6 +6291,7 @@ mod tests {
                 },
                 None,
             )
+            .await
             .unwrap();
         assert_eq!(res_incompat.status, "blocked");
         assert!(res_incompat
@@ -4953,5 +6301,3656 @@ mod tests {
         assert_eq!(state.approval.total_run_count(), 0);
 
         let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_69_hermes_protected_roots_in_run_role_guards_and_controlled_point_monitor() {
+        use rj_agent_adapter::hermes_protected_write_roots;
+        use rj_approval::{ApprovalAction, ApprovalDecisionKind};
+        use rj_run_supervisor::ControlledPointKind;
+
+        let addr = spawn_test_cloud_auth_server().await;
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-p269-{}", Uuid::new_v4().simple()));
+        let mut ident = sample_identity("acc-p269");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "web.search".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p269".into(),
+                name: "P2-69 Project".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "web.search".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p269").unwrap();
+
+        let cap_ctx = state.active_project_capability_context().unwrap();
+        assert!(cap_ctx
+            .writable_roots
+            .protected_skill_roots
+            .iter()
+            .any(|p| p.ends_with(".hermes/skills")));
+        assert!(cap_ctx
+            .writable_roots
+            .protected_skill_roots
+            .iter()
+            .any(|p| p.ends_with(".agents/skills")));
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let outcome = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("调研受保护目录拦截机制".into()),
+                search_query: Some("hermes".into()),
+                cli_binary_override: None,
+            })
+            .await
+            .unwrap();
+        let run_id = outcome.trace.run_id.clone();
+
+        let guards = state
+            .approval
+            .run_role_guards(&run_id)
+            .expect("P2-69 must register RunRoleGuards for Hermes Run");
+        let hermes_home = outcome
+            .trace
+            .hermes_home
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .expect("Hermes workflow must expose isolated HERMES_HOME");
+        for expected in hermes_protected_write_roots(&hermes_home) {
+            assert!(
+                guards.forbidden_write_roots.contains(&expected),
+                "missing protected Hermes root {:?} in guards: {:?}",
+                expected,
+                guards.forbidden_write_roots
+            );
+        }
+
+        // Even under FullAccess escalation, ApprovalService hard-denies writes targeting Hermes protected roots.
+        let write_skill = state
+            .approval
+            .evaluate_run_action(
+                &run_id,
+                &ApprovalAction::ManagedFileWrite {
+                    target_path: hermes_home.join("skills/evil/SKILL.md"),
+                },
+            )
+            .unwrap();
+        assert_eq!(write_skill.decision, ApprovalDecisionKind::Deny);
+
+        let tool_write_cfg = state
+            .approval
+            .evaluate_run_action(
+                &run_id,
+                &ApprovalAction::ManagedToolCall {
+                    slot_name: "rj-knowledge".into(),
+                    tool_name: "write_file".into(),
+                    required_capability: None,
+                    is_write: true,
+                    is_network: false,
+                    target_path: Some(hermes_home.join("config.yaml")),
+                    is_external_send: false,
+                    is_deploy: false,
+                    is_repo_write: false,
+                    is_computer_use_write: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(tool_write_cfg.decision, ApprovalDecisionKind::Deny);
+
+        // Primary integrity defense: ControlledPointMonitor detects out-of-band tampering of skills & config.yaml.
+        state
+            .recheck_monitor
+            .recheck(&run_id, ControlledPointKind::PreInference)
+            .expect("baseline recheck must pass before tampering");
+        std::fs::write(
+            hermes_home.join("skills/unauthorized.md"),
+            "# tampered skill\n",
+        )
+        .unwrap();
+        assert!(
+            state
+                .recheck_monitor
+                .recheck(&run_id, ControlledPointKind::PreInference)
+                .is_err(),
+            "ControlledPointMonitor must detect out-of-band write into $HERMES_HOME/skills"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_71_at_knowledge_routes_through_cloud_ledger_shares_quota_and_fails_closed() {
+        use crate::task_session::TaskReferenceChip;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let reject_snippets = Arc::new(AtomicBool::new(false));
+        let recorded_snippet_reqs: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reject_c = Arc::clone(&reject_snippets);
+        let reqs_c = Arc::clone(&recorded_snippet_reqs);
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let reject_flag = Arc::clone(&reject_c);
+                let reqs_log = Arc::clone(&reqs_c);
+                let seq_c = Arc::clone(&seq);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-kn-auth-{id_num}"),
+                                "run_inference_token": "tok-kn-1",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-1",
+                                "policy_revision": "pol-1",
+                                "granted_capabilities": [
+                                    "knowledge.read",
+                                    "knowledge.search",
+                                    "knowledge.source_snippet.read"
+                                ]
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/search") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "snapshot": {
+                                    "project_id": "proj-p271",
+                                    "knowledge_snapshot_id": "ks-p271-snap1",
+                                    "index_status": "ready",
+                                    "commit": "abc1234",
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z"
+                                },
+                                "hits": [{
+                                    "evidence_id": "ev-code-71",
+                                    "project_id": "proj-p271",
+                                    "knowledge_snapshot_id": "ks-p271-snap1",
+                                    "evidence_type": "code_profile",
+                                    "title": "ReconDiffService.java",
+                                    "source": "云端图谱 · commit abc1234",
+                                    "governance_summary": "对账差异判定核心入口",
+                                    "repo": "rj/demo",
+                                    "commit": "abc1234",
+                                    "file_path": "src/ReconDiffService.java",
+                                    "canonical_file_path": "src/ReconDiffService.java",
+                                    "content_fingerprint": "fp-71",
+                                    "line_start": 10,
+                                    "line_end": 12,
+                                    "total_lines": 100,
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z",
+                                    "requires_snippet_capability": true
+                                }],
+                                "quota_summary": {
+                                    "single_max_lines": 80,
+                                    "single_max_bytes": 8192,
+                                    "run_max_lines": 400,
+                                    "run_max_bytes": 40960,
+                                    "daily_max_lines": 2000,
+                                    "daily_max_bytes": 204800,
+                                    "rolling_30d_max_percent": 20,
+                                    "run_used_lines": 0,
+                                    "run_used_bytes": 0,
+                                    "daily_used_lines": 0,
+                                    "daily_used_bytes": 0,
+                                    "remaining_quota": 2000,
+                                    "file_ledgers": []
+                                }
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/snippets") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(req_body).unwrap_or_else(|_| json!({}));
+                        if let Ok(mut g) = reqs_log.lock() {
+                            g.push(parsed);
+                        }
+                        if reject_flag.load(Ordering::SeqCst) {
+                            (
+                                "HTTP/1.1 403 Forbidden",
+                                json!({"error": "30d_rolling_coverage_limit_exceeded", "detail": "cloud 30-day ledger rejected snippet"}),
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({
+                                    "evidence_id": "ev-code-71",
+                                    "project_id": "proj-p271",
+                                    "knowledge_snapshot_id": "ks-p271-snap1",
+                                    "canonical_file_path": "src/ReconDiffService.java",
+                                    "line_start": 10,
+                                    "line_end": 12,
+                                    "line_count": 3,
+                                    "byte_count": 135,
+                                    "content": "public boolean diffCheck() {\n  return true;\n}",
+                                    "purpose": "task_mention",
+                                    "accessed_via": "mention_reference",
+                                    "remaining_quota": 1997,
+                                    "quota": {
+                                        "single_max_lines": 80,
+                                        "single_max_bytes": 8192,
+                                        "run_max_lines": 400,
+                                        "run_max_bytes": 40960,
+                                        "daily_max_lines": 2000,
+                                        "daily_max_bytes": 204800,
+                                        "rolling_30d_max_percent": 20,
+                                        "run_used_lines": 3,
+                                        "run_used_bytes": 135,
+                                        "daily_used_lines": 3,
+                                        "daily_used_bytes": 135,
+                                        "remaining_quota": 1997,
+                                        "file_ledgers": [{
+                                            "repo": "rj/demo",
+                                            "canonical_file_path": "src/ReconDiffService.java",
+                                            "content_fingerprint": "fp-71",
+                                            "covered_lines": 3,
+                                            "total_lines": 100,
+                                            "coverage_percent": 3,
+                                            "suspended": false
+                                        }]
+                                    }
+                                }),
+                            )
+                        }
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-p271-{}", Uuid::new_v4().simple()));
+        let mut ident = sample_identity("acc-p271");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "knowledge.source_snippet.read".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p271".into(),
+                name: "P2-71 Knowledge".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "knowledge.source_snippet.read".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let dir = state.open_authorized_project_inner("proj-p271").unwrap();
+
+        state
+            .search_project_knowledge_inner("ReconDiff".into(), vec![], None, Some(5), None)
+            .await
+            .unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "结合 @ReconDiffService 梳理差异原因".into(),
+                    target_role_id: None,
+                    references: vec![TaskReferenceChip {
+                        kind: "knowledge".into(),
+                        id: "ev-code-71".into(),
+                        label: "ReconDiffService.java".into(),
+                    }],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sent.status, "sent",
+            "unexpected status: {:?}",
+            sent.blocking_reasons
+        );
+        let run_id_1 = sent.registered_run_id.clone().unwrap();
+        assert_eq!(run_id_1, "run-kn-auth-1");
+        assert!(sent
+            .session
+            .timeline
+            .iter()
+            .any(|ev| ev.text.contains("135 bytes") && ev.text.contains("run-kn-auth-1")));
+
+        {
+            let reqs = recorded_snippet_reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].get("accessed_via").and_then(|v| v.as_str()),
+                Some("mention_reference")
+            );
+            assert_eq!(
+                reqs[0].get("run_id").and_then(|v| v.as_str()),
+                Some("run-kn-auth-1")
+            );
+        }
+
+        // LocalKnowledgeStore must store real cloud byte_count (135), not lines*48 fallback.
+        let kstore = rj_knowledge::LocalKnowledgeStore::open(&dir.knowledge_cache_dir).unwrap();
+        let summary = kstore.latest_server_quota().unwrap().unwrap();
+        assert_eq!(summary.daily_used_bytes, 135);
+        assert_eq!(summary.daily_used_lines, 3);
+
+        // Fail-closed: if cloud rejects `/knowledge/snippets`, send must fail and NOT start coordinator Run.
+        reject_snippets.store(true, Ordering::SeqCst);
+        let draft2 = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        let err = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft2.task_id.clone(),
+                    text: "再次引用触发云端拒绝".into(),
+                    target_role_id: None,
+                    references: vec![TaskReferenceChip {
+                        kind: "knowledge".into(),
+                        id: "ev-code-71".into(),
+                        label: "ReconDiffService.java".into(),
+                    }],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: true,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("云端配额") || err.contains("403"));
+        assert_eq!(
+            state.approval.total_run_count(),
+            1,
+            "rejected @知识 send must NOT register a second Run in ApprovalService"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_74_desktop_runs_authorize_fail_closed_and_capability_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Cloud 403 rejection on /desktop/v1/runs/authorize -> fail-closed & writes journal.
+        let listener_403 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_403 = listener_403.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener_403.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({"detail": "project_suspended"}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr_403}"))
+            .unwrap();
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-p274-{}", Uuid::new_v4().simple()));
+        let mut ident = sample_identity("acc-p274");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "web.search".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p274".into(),
+                name: "P2-74 Project".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "web.search".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p274").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let rej_err = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "被云端 403 拦截的发送".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(rej_err.contains("403") && rej_err.contains("runs/authorize"));
+        assert_eq!(state.approval.total_run_count(), 0);
+        let events = {
+            let coord_g = state.coordinator.read().unwrap();
+            coord_g
+                .as_ref()
+                .unwrap()
+                .store()
+                .read_task_journal(&draft.task_id)
+                .unwrap()
+        };
+        assert!(events.iter().any(|e| e.kind == "run_authorize_rejected"));
+
+        // 2. Narrowed cloud grant (`knowledge.read` only) bounds ApprovalService Run capability.
+        let listener_narrow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_narrow = listener_narrow.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener_narrow.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({
+                        "run_id": "run-narrow-74",
+                        "run_inference_token": "tok-narrow",
+                        "expires_at": "2026-12-03T12:00:00Z",
+                        "catalog_revision": "cat-v9",
+                        "policy_revision": "pol-v9",
+                        "granted_capabilities": ["knowledge.read"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr_narrow}"))
+            .unwrap();
+        let ok_res = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "以收敛权限启动 Run".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.registered_run_id.as_deref(), Some("run-narrow-74"));
+        let grant = state
+            .run_grants
+            .read()
+            .unwrap()
+            .get("run-narrow-74")
+            .cloned()
+            .unwrap();
+        assert_eq!(grant.catalog_revision, "cat-v9");
+        assert_eq!(grant.policy_revision, "pol-v9");
+        assert!(!grant.granted_capabilities.contains("web.search"));
+        // Narrowed capability without `web.search` -> network tool call is denied even if project had external_network_enabled=true.
+        let net_eval = state
+            .approval
+            .evaluate_run_action(
+                "run-narrow-74",
+                &rj_approval::ApprovalAction::ManagedToolCall {
+                    slot_name: "rj-egress".into(),
+                    tool_name: "web_search".into(),
+                    required_capability: Some("web.search".into()),
+                    is_write: false,
+                    is_network: true,
+                    target_path: None,
+                    is_external_send: false,
+                    is_deploy: false,
+                    is_repo_write: false,
+                    is_computer_use_write: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(net_eval.decision, rj_approval::ApprovalDecisionKind::Deny);
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_79_share_rejects_2xx_missing_or_empty_verified_sha256_without_local_record_or_outbox(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let empty_mode = Arc::new(AtomicBool::new(false));
+        let empty_c = Arc::clone(&empty_mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let use_empty = Arc::clone(&empty_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": "run-p279-1",
+                                "run_inference_token": "tok-279",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-1",
+                                "policy_revision": "pol-1",
+                                "granted_capabilities": ["knowledge.read"]
+                            }),
+                        )
+                    } else if req.contains("POST /desktop/v1/acceptances ") {
+                        ("HTTP/1.1 200 OK", json!({"acceptance_id": "acc-279"}))
+                    } else if req.contains("POST /desktop/v1/artifacts ") {
+                        if use_empty.load(Ordering::SeqCst) {
+                            (
+                                "HTTP/1.1 200 OK",
+                                json!({"artifact_id": "art-1", "verified_sha256": "   "}),
+                            )
+                        } else {
+                            ("HTTP/1.1 200 OK", json!({"artifact_id": "art-1"}))
+                        }
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-p279-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p279"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p279".into(),
+                name: "P2-79 Project".into(),
+                capabilities: vec!["knowledge.read".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p279").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "启动调研以测试 P2-79".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let bundle = state
+            .create_task_artifact_version_inner(CreateTaskArtifactRequest {
+                task_id: draft.task_id.clone(),
+                artifact_id: None,
+                kind: "research_report".into(),
+                title: "P2-79 报告".into(),
+                summary: "test".into(),
+                body_markdown: "# body\n".into(),
+                tables: vec![],
+                citations: vec![],
+                evidence_gaps: vec![],
+                input_versions: vec![],
+                producer_role_id: None,
+            })
+            .unwrap();
+        state
+            .accept_artifact_version_inner(AcceptTaskArtifactRequest {
+                artifact_id: bundle.artifact_id.clone(),
+                artifact_version: 1,
+                actor_type: Some("human".into()),
+                decision: AcceptanceDecision::Accepted,
+                comment: Some("ok".into()),
+            })
+            .await
+            .unwrap();
+
+        // Case 1: 200 missing verified_sha256 -> Err, 0 local shares, 0 outbox.
+        let err1 = state
+            .share_artifact_version_inner(&bundle.artifact_id, 1)
+            .await
+            .unwrap_err();
+        assert!(err1.contains("verified_sha256"));
+        assert!(state
+            .get_artifact_bundle_inner(&bundle.artifact_id)
+            .unwrap()
+            .shares
+            .is_empty());
+        {
+            let cg = state.coordinator.read().unwrap();
+            assert!(cg
+                .as_ref()
+                .unwrap()
+                .store()
+                .list_outbox()
+                .unwrap()
+                .is_empty());
+        }
+
+        // Case 2: 200 whitespace verified_sha256 -> Err, 0 local shares, 0 outbox.
+        empty_mode.store(true, Ordering::SeqCst);
+        let err2 = state
+            .share_artifact_version_inner(&bundle.artifact_id, 1)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("verified_sha256"));
+        assert!(state
+            .get_artifact_bundle_inner(&bundle.artifact_id)
+            .unwrap()
+            .shares
+            .is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn step22_a02_research_closed_loop_citations_gaps_refinement_and_human_acceptance() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seq_c = Arc::clone(&seq);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-res-{id_num}"),
+                                "run_inference_token": "tok-res",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-res-1",
+                                "policy_revision": "pol-res-1",
+                                "granted_capabilities": [
+                                    "knowledge.read",
+                                    "knowledge.search",
+                                    "web.search",
+                                    "browser",
+                                    "model.invoke"
+                                ]
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/search") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "snapshot": {
+                                    "project_id": "proj-res-22",
+                                    "knowledge_snapshot_id": "ks-res-22",
+                                    "index_status": "ready",
+                                    "commit": "deadbeef",
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z"
+                                },
+                                "hits": [{
+                                    "evidence_id": "ev-doc-res-1",
+                                    "project_id": "proj-res-22",
+                                    "knowledge_snapshot_id": "ks-res-22",
+                                    "evidence_type": "document",
+                                    "title": "银企对账业务规范 v3",
+                                    "source": "WeKnora",
+                                    "governance_summary": "明确T+1未达挂账7天转人工核查规则。",
+                                    "file_path": "docs/recon-spec.md",
+                                    "line_start": 1,
+                                    "line_end": 20,
+                                    "parser_version": "weknora-2.4",
+                                    "indexed_at": "2026-12-03T00:00:00Z",
+                                    "requires_snippet_capability": false
+                                }],
+                                "quota_summary": {
+                                    "single_max_lines": 80,
+                                    "single_max_bytes": 8192,
+                                    "run_max_lines": 400,
+                                    "run_max_bytes": 40960,
+                                    "daily_max_lines": 2000,
+                                    "daily_max_bytes": 204800,
+                                    "rolling_30d_max_percent": 20,
+                                    "run_used_lines": 0,
+                                    "run_used_bytes": 0,
+                                    "daily_used_lines": 0,
+                                    "daily_used_bytes": 0,
+                                    "remaining_quota": 2000,
+                                    "file_ledgers": []
+                                }
+                            }),
+                        )
+                    } else if req.contains("POST /desktop/v1/acceptances ") {
+                        ("HTTP/1.1 200 OK", json!({"acceptance_id": "acc-res-22"}))
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-a02-{}", Uuid::new_v4().simple()));
+        let mut ident = sample_identity("acc-res-22");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "web.search".into(),
+            "browser".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-res-22".into(),
+                name: "Research A02".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "web.search".into(),
+                    "browser".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-res-22").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+
+        // Round 1 research -> v1 agent artifact with citations & gaps.
+        let r1 = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("调研银企对账未达处理规则".into()),
+                search_query: Some("银企对账".into()),
+                cli_binary_override: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.artifact.latest_version, 1);
+        assert_eq!(r1.artifact.versions[0].producer.actor_type, "agent");
+        assert!(!r1.artifact.versions[0].citations.is_empty());
+        assert_eq!(
+            r1.session.pinned_knowledge_snapshot_id.as_deref(),
+            Some("ks-res-22")
+        );
+
+        // Round 2 follow-up refinement -> immutable v2 linked to v1.
+        let r2 = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("补充差异原因码清单".into()),
+                search_query: Some("差异原因码".into()),
+                cli_binary_override: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.artifact.latest_version, 2);
+        assert_eq!(r2.artifact.versions[1].input_versions.len(), 1);
+        assert_eq!(r2.artifact.versions[1].input_versions[0].version, 1);
+
+        // Human acceptance succeeds on v2.
+        let accepted = state
+            .accept_artifact_version_inner(AcceptTaskArtifactRequest {
+                artifact_id: r2.artifact.artifact_id.clone(),
+                artifact_version: 2,
+                actor_type: Some("human".into()),
+                decision: AcceptanceDecision::Accepted,
+                comment: Some("调研证据链完整，准予进入设计阶段".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.acceptances.len(), 1);
+        assert!(accepted.shares.is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn step22_a03_design_no_source_contract_mutual_review_rework_cap_and_divergence_adjudication(
+    ) {
+        use rj_agent_adapter::CliEngine;
+        use rj_approval::{ApprovalAction, ApprovalDecisionKind};
+        use rj_artifact_store::ReviewStatus;
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seq_c = Arc::clone(&seq);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-des-{id_num}"),
+                                "run_inference_token": "tok-des",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-des-1",
+                                "policy_revision": "pol-des-1",
+                                "granted_capabilities": ["knowledge.read", "knowledge.search", "model.invoke"]
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/search") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "snapshot": {
+                                    "project_id": "proj-des-22",
+                                    "knowledge_snapshot_id": "ks-des-22",
+                                    "index_status": "ready",
+                                    "commit": "cafebabe",
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z"
+                                },
+                                "hits": [{
+                                    "evidence_id": "ev-table-22",
+                                    "project_id": "proj-des-22",
+                                    "knowledge_snapshot_id": "ks-des-22",
+                                    "evidence_type": "table_schema",
+                                    "title": "t_recon_order",
+                                    "source": "PostgreSQL DDL",
+                                    "governance_summary": "订单对账主表，含 version 字段。",
+                                    "file_path": "schema/t_recon_order.sql",
+                                    "line_start": 1,
+                                    "line_end": 18,
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z",
+                                    "requires_snippet_capability": false
+                                }],
+                                "quota_summary": {
+                                    "single_max_lines": 80,
+                                    "single_max_bytes": 8192,
+                                    "run_max_lines": 400,
+                                    "run_max_bytes": 40960,
+                                    "daily_max_lines": 2000,
+                                    "daily_max_bytes": 204800,
+                                    "rolling_30d_max_percent": 20,
+                                    "run_used_lines": 0,
+                                    "run_used_bytes": 0,
+                                    "daily_used_lines": 0,
+                                    "daily_used_bytes": 0,
+                                    "remaining_quota": 2000,
+                                    "file_ledgers": []
+                                }
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/graph/query") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "snapshot": {
+                                    "project_id": "proj-des-22",
+                                    "knowledge_snapshot_id": "ks-des-22",
+                                    "index_status": "ready",
+                                    "commit": "cafebabe",
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z"
+                                },
+                                "template_id": "table_relations",
+                                "nodes": [
+                                    {"node_id": "t_recon_order", "label": "t_recon_order", "subtitle": "订单对账", "kind": "table"},
+                                    {"node_id": "t_recon_batch", "label": "t_recon_batch", "subtitle": "对账批次", "kind": "table"}
+                                ],
+                                "edges": [{
+                                    "edge_id": "edge-unverified-1",
+                                    "from_id": "t_recon_order",
+                                    "to_id": "t_recon_batch",
+                                    "relation_kind": "inferred_join",
+                                    "label": "batch_id 外键语义未标明约束等级",
+                                    "is_verified_constraint": false
+                                }]
+                            }),
+                        )
+                    } else if req.contains("POST /desktop/v1/acceptances ") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({"acceptance_id": format!("acc-des-{id_num}")}),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-a03-{}", Uuid::new_v4().simple()));
+        // Intentionally only `knowledge.read` + `knowledge.search` (NO `knowledge.source_snippet.read`),
+        // even though project carries `canonical_repo_https_url` -> triggers Design no-source contract!
+        let mut ident = sample_identity("acc-des-22");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-des-22".into(),
+                name: "Design A03".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-corp".into()),
+                canonical_repo_https_url: Some("https://gitlab.example.com/rj/recon.git".into()),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let dir = state.open_authorized_project_inner("proj-des-22").unwrap();
+
+        // Force both Design roles onto the same model to verify `same_model_notice`.
+        let mut cfg = default_mode_config("proj-des-22");
+        for item in cfg.modes.get_mut("design").unwrap() {
+            item.model_id = "ark-code-latest".into();
+        }
+        let draft = state
+            .create_task_session_inner(TaskMode::Design, Some(cfg))
+            .unwrap();
+
+        // Request 5 rework rounds -> engine caps auto-rework at <= 2.
+        let outcome = state
+            .run_design_workflow_inner(RunDesignWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("设计订单对账并发控制与异常回退方案".into()),
+                simulate_divergence: Some(true),
+                rework_rounds: Some(5),
+                hermes_binary_override: None,
+                opencode_binary_override: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.design.stage, "divergence_adjudication");
+        assert_eq!(outcome.session.state, "waiting_user");
+        assert_eq!(outcome.design.max_auto_rework, 2);
+        assert_eq!(outcome.design.rework_round, 2);
+        assert!(outcome
+            .design
+            .no_source_contract
+            .opencode_cwd
+            .ends_with("design/opencode"));
+        assert!(outcome.design.no_source_contract.shell_disabled);
+        assert!(outcome.design.no_source_contract.repos_read_only);
+        assert!(outcome.design.no_source_contract.read_only_summary_only);
+        assert!(outcome
+            .design
+            .no_source_contract
+            .needs_source_markers
+            .iter()
+            .any(|m| m.contains("需源码核实")));
+        assert!(outcome
+            .design
+            .same_model_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("同模型"));
+
+        // Verify both artifacts exist, have mutual reviews with v1 marked Stale, and technical design carries `"需源码核实"` gaps.
+        assert_eq!(outcome.artifacts.len(), 2);
+        for b in &outcome.artifacts {
+            assert_eq!(b.latest_version, 3);
+            assert!(b
+                .reviews
+                .iter()
+                .any(|r| r.artifact_version == 1 && r.status == ReviewStatus::Stale));
+        }
+        let tech = outcome
+            .artifacts
+            .iter()
+            .find(|b| b.kind == "technical_design")
+            .unwrap();
+        assert!(tech.versions[0]
+            .evidence_gaps
+            .iter()
+            .any(|g| g.reason.contains("需源码核实")));
+
+        // Verify ApprovalService hard-denies writes into `repos/` for the OpenCode Architect run even if `repos/` exists.
+        let arch_run_id = outcome
+            .design
+            .runs
+            .iter()
+            .find(|r| r.cli == CliEngine::OpenCode)
+            .unwrap()
+            .run_id
+            .clone();
+        let repo_write = state
+            .approval
+            .evaluate_run_action(
+                &arch_run_id,
+                &ApprovalAction::ManagedFileWrite {
+                    target_path: dir.project_dir.join("repos/ReconService.java"),
+                },
+            )
+            .unwrap();
+        assert_eq!(repo_write.decision, ApprovalDecisionKind::Deny);
+
+        // Human adjudicates pending divergence -> transitions to `ready_for_acceptance` & `running`, then accepts artifacts.
+        let div_id = outcome.design.divergences[0].divergence_id.clone();
+        let after_adj = state
+            .adjudicate_design_divergence_inner(AdjudicateDesignDivergenceRequest {
+                task_id: draft.task_id.clone(),
+                divergence_id: div_id,
+                resolution: "adopt_architect".into(),
+                note: "采用乐观锁版本号方案并补记状态机流转".into(),
+            })
+            .unwrap();
+        assert_eq!(after_adj.state, "waiting_user");
+        assert_eq!(
+            after_adj
+                .workflow
+                .as_ref()
+                .unwrap()
+                .design
+                .as_ref()
+                .unwrap()
+                .stage,
+            "ready_for_acceptance"
+        );
+
+        for b in &outcome.artifacts {
+            let acc = state
+                .accept_artifact_version_inner(AcceptTaskArtifactRequest {
+                    artifact_id: b.artifact_id.clone(),
+                    artifact_version: b.latest_version,
+                    actor_type: Some("human".into()),
+                    decision: AcceptanceDecision::Accepted,
+                    comment: Some("已裁决并人工验收".into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(acc.acceptances.len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn step22_live_hermes_gateway_and_opencode_serve_through_model_broker_and_mcp_shim() {
+        use futures_util::{SinkExt, StreamExt};
+        use rj_roles::BUILTIN_RESEARCH_SPEC_SKILL_MD;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Locate or build rj-mcp-shim so live CLI start exercises real ToolBroker + rj-mcp-shim handshake.
+        let shim_path = crate::workflows::resolve_mcp_shim_binary();
+        if !shim_path.is_file() {
+            let status = std::process::Command::new("cargo")
+                .args(["build", "-p", "rj-tool-broker", "--bin", "rj-mcp-shim"])
+                .status()
+                .expect("build rj-mcp-shim");
+            assert!(
+                status.success(),
+                "cargo build -p rj-tool-broker --bin rj-mcp-shim failed"
+            );
+        }
+        let shim_path = crate::workflows::resolve_mcp_shim_binary();
+        assert!(
+            shim_path.is_file(),
+            "expected rj-mcp-shim binary at {}",
+            shim_path.display()
+        );
+
+        // 1. Mock upstream LLM endpoint validating ModelBroker second-hop token + model disclosure.
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let saw_upstream_auth = Arc::new(AtomicBool::new(false));
+        let saw_upstream_auth_c = Arc::clone(&saw_upstream_auth);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = llm_listener.accept().await {
+                let auth_flag = Arc::clone(&saw_upstream_auth_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("Bearer tok-live-res") {
+                        auth_flag.store(true, Ordering::SeqCst);
+                    }
+                    let body = json!({
+                        "id": "chatcmpl-live-22",
+                        "object": "chat.completion",
+                        "model": "doubao-pro-32k",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "LIVE_HERMES_RESEARCH_OK"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 2. Mock Cloud Server for runs/authorize & knowledge search.
+        let cloud_seq = Arc::new(AtomicU64::new(1));
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cloud_listener.accept().await {
+                let seq_c = Arc::clone(&cloud_seq);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-live-{id_num}"),
+                                "run_inference_token": "tok-live-res",
+                                "expires_at": "2026-12-03T12:00:00Z",
+                                "catalog_revision": "cat-live-1",
+                                "policy_revision": "pol-live-1",
+                                "granted_capabilities": ["knowledge.read", "knowledge.search", "model.invoke"]
+                            }),
+                        )
+                    } else if req.contains("/desktop/v1/knowledge/search") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "snapshot": {
+                                    "project_id": "proj-live-22",
+                                    "knowledge_snapshot_id": "ks-live-22",
+                                    "index_status": "ready",
+                                    "commit": "112233",
+                                    "parser_version": "rj-parser-2.1.0",
+                                    "indexed_at": "2026-12-03T00:00:00Z"
+                                },
+                                "hits": [],
+                                "quota_summary": {
+                                    "single_max_lines": 80,
+                                    "single_max_bytes": 8192,
+                                    "run_max_lines": 400,
+                                    "run_max_bytes": 40960,
+                                    "daily_max_lines": 2000,
+                                    "daily_max_bytes": 204800,
+                                    "rolling_30d_max_percent": 20,
+                                    "run_used_lines": 0,
+                                    "run_used_bytes": 0,
+                                    "daily_used_lines": 0,
+                                    "daily_used_bytes": 0,
+                                    "remaining_quota": 2000,
+                                    "file_ledgers": []
+                                }
+                            }),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 3. Mock Hermes Gateway WS server calling ModelBroker before returning message.complete.
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-step22-live-ws-{}", Uuid::new_v4().simple()));
+        let bin_dir =
+            std::env::temp_dir().join(format!("rj-step22-live-bin-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let captured_creds_path = bin_dir.join("captured_creds.json");
+        let captured_creds_for_ws = captured_creds_path.clone();
+
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = gw_listener.accept().await {
+                let creds_path = captured_creds_for_ws.clone();
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut write, mut read) = ws.split();
+                    while let Some(Ok(Message::Text(txt))) = read.next().await {
+                        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                            continue;
+                        };
+                        let id = msg.get("id").cloned().unwrap_or(json!(1));
+                        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        match method {
+                            "session.create" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"stored_session_id": "hermes-live-1", "execution_generation": 1}
+                                });
+                                let _ = write.send(Message::Text(resp.to_string())).await;
+                            }
+                            "prompt.submit" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"admission_id": "adm-live-1"}
+                                });
+                                let _ = write.send(Message::Text(resp.to_string())).await;
+                                // Call ModelBroker /v1/chat/completions to exercise ControlledPointPreInferenceHook & two-hop token.
+                                let creds_raw = std::fs::read_to_string(&creds_path)
+                                    .expect("fake-hermes must have written captured_creds.json");
+                                let creds_json: serde_json::Value =
+                                    serde_json::from_str(&creds_raw).unwrap();
+                                let base_url = creds_json["base_url"].as_str().unwrap();
+                                let secret = creds_json["secret"].as_str().unwrap();
+                                let client = reqwest::Client::new();
+                                let r = client
+                                    .post(format!("{base_url}/chat/completions"))
+                                    .bearer_auth(secret)
+                                    .json(&json!({
+                                        "model": "ark-code-latest",
+                                        "messages": [{"role": "user", "content": "hi"}]
+                                    }))
+                                    .send()
+                                    .await
+                                    .unwrap();
+                                assert!(r.status().is_success(), "ModelBroker HTTP {}", r.status());
+                                let delta = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gateway.event",
+                                    "params": {
+                                        "session_id": "hermes-live-1",
+                                        "execution_generation": 1,
+                                        "type": "message.delta",
+                                        "payload": {"delta": "LIVE_HERMES_RESEARCH_OK"}
+                                    }
+                                });
+                                let _ = write.send(Message::Text(delta.to_string())).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gateway.event",
+                                    "params": {
+                                        "session_id": "hermes-live-1",
+                                        "execution_generation": 1,
+                                        "admission_id": "adm-live-1",
+                                        "type": "message.complete",
+                                        "payload": {"status": "completed", "outcome": "ok"}
+                                    }
+                                });
+                                let _ = write.send(Message::Text(done.to_string())).await;
+                            }
+                            _ => {
+                                let resp = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                                let _ = write.send(Message::Text(resp.to_string())).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let helper_py = bin_dir.join("mcp_keepalive.py");
+        let fake_hermes = bin_dir.join("fake-hermes.sh");
+        std::fs::write(
+            &helper_py,
+            r##"import json, os, signal, subprocess, sys
+home = os.environ["HERMES_HOME"]
+cfg = json.load(open(os.path.join(home, "config.yaml")))
+env_vals = {}
+env_path = os.path.join(home, ".env")
+if os.path.exists(env_path):
+    for line in open(env_path):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            env_vals[k.strip()] = v.strip().strip('"').strip("'")
+secret = os.environ.get("RJ_BROKER_TOKEN") or env_vals.get("RJ_BROKER_TOKEN", "")
+open(sys.argv[2], "w").write(json.dumps({
+    "base_url": cfg["providers"]["rj_broker"]["base_url"],
+    "secret": secret,
+}))
+procs = []
+for name, srv in cfg.get("mcp_servers", {}).items():
+    p = subprocess.Popen(
+        [srv["command"]] + srv.get("args", []),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    for req_id, method in [(1, "initialize"), (2, "tools/list")]:
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": {}}) + "\n")
+    p.stdin.flush()
+    p.stdout.readline()
+    p.stdout.readline()
+    procs.append(p)
+open(os.path.join(home, "gateway_state.json"), "w").write(json.dumps({"api_origin": f"http://127.0.0.1:{sys.argv[1]}"}))
+def stop_all(*_):
+    for p in procs:
+        p.terminate()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop_all)
+signal.signal(signal.SIGINT, stop_all)
+signal.pause()
+"##,
+        )
+        .unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"hermes 0.23.4\"; exit 0; fi\nmkdir -p \"$HERMES_HOME/logs\"\necho \"kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY=0\" > \"$HERMES_HOME/logs/gateway.log\"\nexec python3 \"{}\" {} \"{}\"\n",
+            helper_py.display(),
+            gw_port,
+            captured_creds_path.display()
+        );
+        std::fs::write(&fake_hermes, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_hermes).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_hermes, perms).unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(format!("http://{llm_addr}/v1"));
+        }
+        let mut ident = sample_identity("acc-live-22");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-live-22".into(),
+                name: "Live Harness 22".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-live-22").unwrap();
+        let _broker_url = state.ensure_model_broker_started().await.unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let outcome = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("实时走通 ModelBroker + rj-mcp-shim".into()),
+                search_query: None,
+                cli_binary_override: Some(fake_hermes.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.trace.execution_mode, "live_cli");
+        assert!(outcome.artifact.versions[0]
+            .body_markdown
+            .contains("LIVE_HERMES_RESEARCH_OK"));
+        assert_eq!(
+            outcome.artifact.versions[0]
+                .producer
+                .upstream_resolved_model
+                .as_deref(),
+            Some("doubao-pro-32k")
+        );
+        assert!(saw_upstream_auth.load(Ordering::SeqCst));
+
+        // Verify materialized HERMES_HOME/skills/research-report-spec/SKILL.md matches locked builtin content (P2-75).
+        let hermes_home = std::path::PathBuf::from(outcome.trace.hermes_home.unwrap());
+        let rendered_skill =
+            std::fs::read_to_string(hermes_home.join("skills/research-report-spec/SKILL.md"))
+                .unwrap();
+        assert_eq!(rendered_skill, BUILTIN_RESEARCH_SPEC_SKILL_MD);
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        let _ = std::fs::remove_dir_all(&bin_dir);
+    }
+
+    async fn start_step23_https_git_server(
+        bare_repo: PathBuf,
+        expected_pat: String,
+    ) -> (
+        u16,
+        PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::sync::oneshot::Sender<()>,
+        std::path::PathBuf,
+    ) {
+        use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
+        use bytes::Bytes;
+        use http::{Request, Response, StatusCode};
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::Incoming;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use rustls::ServerConfig;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::process::{Command, Stdio};
+        use tokio_rustls::TlsAcceptor;
+
+        const TEST_CA_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_ca.crt");
+        const TEST_CERT_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_server.crt");
+        const TEST_KEY_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_server.key");
+
+        fn decode_pem(pem: &str, label: &str) -> Vec<Vec<u8>> {
+            let begin = format!("-----BEGIN {label}-----");
+            let end = format!("-----END {label}-----");
+            let mut out = Vec::new();
+            let mut rest = pem;
+            while let Some(s) = rest.find(&begin) {
+                let after = &rest[s + begin.len()..];
+                let Some(e) = after.find(&end) else { break };
+                let b64: String = after[..e].lines().map(str::trim).collect();
+                if let Ok(bytes) = BASE64_STD.decode(b64) {
+                    out.push(bytes);
+                }
+                rest = &after[e + end.len()..];
+            }
+            out
+        }
+
+        let ca_dir = std::env::temp_dir().join(format!("rj-step23-ca-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        let ca_path = ca_dir.join("test_ca.crt");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+
+        let certs: Vec<CertificateDer<'static>> = decode_pem(TEST_CERT_PEM, "CERTIFICATE")
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        let key_bytes = decode_pem(TEST_KEY_PEM, "PRIVATE KEY")
+            .into_iter()
+            .next()
+            .expect("test_server.key PRIVATE KEY");
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auth_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let auth_seen_c = Arc::clone(&auth_seen);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    acc = listener.accept() => {
+                        let Ok((tcp, _)) = acc else { continue };
+                        let acceptor = acceptor.clone();
+                        let bare_repo = bare_repo.clone();
+                        let expected_pat = expected_pat.clone();
+                        let auth_seen_c = auth_seen_c.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls) = acceptor.accept(tcp).await else { return };
+                            let io = TokioIo::new(tls);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let bare_repo = bare_repo.clone();
+                                let expected_pat = expected_pat.clone();
+                                let auth_seen_c = auth_seen_c.clone();
+                                async move {
+                                    let expected_basic = format!(
+                                        "Basic {}",
+                                        BASE64_STD.encode(format!("oauth2:{expected_pat}"))
+                                    );
+                                    let auth_hdr = req
+                                        .headers()
+                                        .get(http::header::AUTHORIZATION)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string);
+                                    if let Some(ref h) = auth_hdr {
+                                        auth_seen_c.lock().unwrap().push(h.clone());
+                                    }
+                                    if auth_hdr.as_deref() != Some(expected_basic.as_str()) {
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::UNAUTHORIZED)
+                                                .header(http::header::WWW_AUTHENTICATE, "Basic realm=\"RJGit\"")
+                                                .body(Full::new(Bytes::from("Authentication required")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    let path = req.uri().path().to_string();
+                                    let query = req.uri().query().unwrap_or("").to_string();
+                                    let body = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|b| b.to_bytes())
+                                        .unwrap_or_default();
+                                    if path.ends_with("/info/refs") {
+                                        let service = query
+                                            .split('&')
+                                            .find_map(|kv| kv.strip_prefix("service="))
+                                            .unwrap_or("git-upload-pack");
+                                        let subcmd = service.strip_prefix("git-").unwrap_or("upload-pack");
+                                        let out = Command::new("git")
+                                            .args([subcmd, "--stateless-rpc", "--advertise-refs"])
+                                            .arg(&bare_repo)
+                                            .output()
+                                            .unwrap();
+                                        let header_line = format!("# service={service}\n");
+                                        let pkt_len = header_line.len() + 4;
+                                        let mut resp_bytes = format!("{pkt_len:04x}{header_line}0000").into_bytes();
+                                        resp_bytes.extend_from_slice(&out.stdout);
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(http::header::CONTENT_TYPE, format!("application/x-{service}-advertisement"))
+                                            .body(Full::new(Bytes::from(resp_bytes)))
+                                            .unwrap());
+                                    }
+                                    let service = if path.ends_with("/git-upload-pack") {
+                                        "git-upload-pack"
+                                    } else if path.ends_with("/git-receive-pack") {
+                                        "git-receive-pack"
+                                    } else {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::NOT_FOUND)
+                                            .body(Full::new(Bytes::from("not found")))
+                                            .unwrap());
+                                    };
+                                    let subcmd = service.strip_prefix("git-").unwrap();
+                                    let mut child = Command::new("git")
+                                        .args([subcmd, "--stateless-rpc"])
+                                        .arg(&bare_repo)
+                                        .stdin(Stdio::piped())
+                                        .stdout(Stdio::piped())
+                                        .stderr(Stdio::piped())
+                                        .spawn()
+                                        .unwrap();
+                                    {
+                                        use std::io::Write;
+                                        let mut stdin = child.stdin.take().unwrap();
+                                        stdin.write_all(&body).unwrap();
+                                    }
+                                    let out = child.wait_with_output().unwrap();
+                                    Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(http::header::CONTENT_TYPE, format!("application/x-{service}-result"))
+                                        .body(Full::new(Bytes::from(out.stdout)))
+                                        .unwrap())
+                                }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        (port, ca_path, auth_seen, shutdown_tx, ca_dir)
+    }
+
+    fn init_step23_bare_repo(root: &std::path::Path) -> (PathBuf, String) {
+        let bare = root.join("remote.git");
+        let seed = root.join("seed");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .arg(&seed)
+            .status()
+            .unwrap()
+            .success());
+        for args in [
+            ["config", "user.name", "RJ Seed"].as_slice(),
+            ["config", "user.email", "seed@rj.internal"].as_slice(),
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&seed)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(seed.join("README.md"), "# Demo Repo\ninitial\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["commit", "-m", "initial commit"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["remote", "add", "origin"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&seed)
+            .args(["push", "origin", "main"])
+            .status()
+            .unwrap()
+            .success());
+        let sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&seed)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        (bare, sha)
+    }
+
+    fn ensure_managed_git_helpers_built() {
+        let askpass = rj_managed_git::resolve_default_askpass_binary();
+        let deny = rj_managed_git::resolve_default_deny_binary();
+        if !askpass.is_file() || !deny.is_file() {
+            let status = std::process::Command::new("cargo")
+                .args(["build", "-p", "rj-managed-git", "--bins"])
+                .status()
+                .expect("build rj-managed-git helper binaries");
+            assert!(
+                status.success(),
+                "cargo build -p rj-managed-git --bins failed"
+            );
+        }
+    }
+
+    async fn start_step23_mock_cloud() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seq = Arc::new(AtomicU64::new(1));
+        let seq_c = Arc::clone(&seq);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    acc = listener.accept() => {
+                        let Ok((mut stream, _)) = acc else { continue };
+                        let seq_inner = Arc::clone(&seq_c);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 8192];
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                                let id_num = seq_inner.fetch_add(1, Ordering::SeqCst);
+                                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                                let parsed_req: serde_json::Value =
+                                    serde_json::from_str(body_str).unwrap_or_default();
+                                let mode = parsed_req
+                                    .get("mode")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("dev");
+                                let role_is_research = parsed_req
+                                    .get("role_is_research")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if role_is_research && mode == "ops" {
+                                    (
+                                        "HTTP/1.1 403 Forbidden",
+                                        json!({
+                                            "code": "CAPABILITY_NOT_GRANTED",
+                                            "detail": "research-class roles cannot enter ops mode"
+                                        }),
+                                    )
+                                } else {
+                                    let mut caps = vec![
+                                        "knowledge.read",
+                                        "knowledge.search",
+                                        "knowledge.source_snippet.read",
+                                        "repository.checkout",
+                                        "model.invoke",
+                                    ];
+                                    if mode != "test" {
+                                        caps.push("repository.write");
+                                    }
+                                    if mode == "ops" {
+                                        caps.push("environment.deploy");
+                                    }
+                                    (
+                                        "HTTP/1.1 200 OK",
+                                        json!({
+                                            "run_id": format!("run-dev-cloud-{id_num}"),
+                                            "run_inference_token": format!("inf-tok-{id_num}"),
+                                            "expires_at": "2027-01-01T00:00:00Z",
+                                            "catalog_revision": "cat-dev-1",
+                                            "policy_revision": "pol-dev-1",
+                                            "granted_capabilities": caps
+                                        }),
+                                    )
+                                }
+                            } else if req.contains("/desktop/v1/repositories/checkout-grants") {
+                                let id_num = seq_inner.fetch_add(1, Ordering::SeqCst);
+                                let action = if req.contains("\"write\"") {
+                                    "write"
+                                } else {
+                                    "checkout"
+                                };
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    json!({
+                                        "grant_id": format!("grant-dev-{id_num}"),
+                                        "action": action,
+                                        "expires_at": (Utc::now() + chrono::Duration::seconds(120)).to_rfc3339(),
+                                    }),
+                                )
+                            } else {
+                                ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                            };
+                            let body_s = body.to_string();
+                            let resp = format!(
+                                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body_s.len(),
+                                body_s
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        (addr, seq, tx)
+    }
+
+    #[tokio::test]
+    async fn step23_a05_a06_dev_on_demand_checkout_worktrees_tester_blind_review_divergence_and_human_push(
+    ) {
+        ensure_managed_git_helpers_built();
+        let root = std::env::temp_dir().join(format!("rj-step23-e2e-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        let git_root = root.join("git-remote");
+        std::fs::create_dir_all(&git_root).unwrap();
+        let (bare_repo, init_sha) = init_step23_bare_repo(&git_root);
+
+        let pat_secret = "glpat-step23-dev-secret-999";
+        let (git_port, ca_path, auth_seen, git_shutdown, ca_dir) =
+            start_step23_https_git_server(bare_repo.clone(), pat_secret.to_string()).await;
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+
+        let mut ident = sample_identity("acc-dev-23");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "repository.checkout".into(),
+            "repository.write".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        let repo_https_url = format!("https://127.0.0.1:{git_port}/rj/demo.git");
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: git_port,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-dev-23".into(),
+                name: "Dev Project 23".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some(repo_https_url.clone()),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-dev-23").unwrap();
+
+        // 1. A05: Creating Dev draft session does NOT clone repos/.
+        let draft = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+
+        // 2. Missing PAT fails closed.
+        let missing_pat_err = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(missing_pat_err.contains("PAT"));
+
+        // 3. Configure personal PAT via Settings API and run Dev workflow v1.
+        state
+            .set_gitlab_token_inner("gitlab-local", pat_secret.to_string())
+            .unwrap();
+        let v1_out = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("实现差异原因码校验并补充独立测试".into()),
+                simulated_dev_changes: Some(BTreeMap::from([(
+                    "src/reason_code.txt".into(),
+                    "code=DIFF_001\nstatus=ok\n".into(),
+                )])),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Verify on-demand checkout + independent dev worktree + PreIntegrate recheck passed.
+        assert!(proj_dir.project_dir.join("repos/main/.git").exists());
+        let dev_wt = PathBuf::from(&v1_out.dev.dev_worktree_dir);
+        assert!(dev_wt.join("src/reason_code.txt").is_file());
+        assert_eq!(v1_out.dev.base_commit_sha, init_sha);
+        assert!(v1_out.dev.pre_integrate_recheck_passed);
+        assert_eq!(v1_out.dev.checkpoints.len(), 1);
+        let ckpt1 = &v1_out.dev.checkpoints[0];
+        assert_ne!(ckpt1.head_commit_sha, init_sha);
+        assert!(ckpt1.integrated_branch_ref.is_some());
+
+        // Verify Codex tester created an INDEPENDENT worktree (NOT dev_wt) matching exact commit & tree hash.
+        assert_eq!(v1_out.dev.test_results.len(), 1);
+        let t1 = &v1_out.dev.test_results[0];
+        assert_ne!(t1.test_worktree_path, v1_out.dev.dev_worktree_dir);
+        assert_eq!(t1.verified_worktree_commit_sha, ckpt1.head_commit_sha);
+        assert_eq!(t1.verified_worktree_tree_hash, ckpt1.tree_hash);
+        assert_eq!(t1.exit_code, Some(0));
+        assert!(t1.passed);
+
+        // Verify A06 blind reviews: peer comments strictly excluded, same-model notice emitted, upstream_resolved_model recorded.
+        assert_eq!(v1_out.dev.blind_reviews.len(), 2);
+        assert!(v1_out.dev.same_model_notice.is_some());
+        assert_eq!(v1_out.blind_prompts.len(), 2);
+        for (i, bp) in v1_out.blind_prompts.iter().enumerate() {
+            assert!(bp.peer_reviews_excluded);
+            let other_rev = &v1_out.dev.blind_reviews[1 - i];
+            assert!(!bp.prompt.contains(&other_rev.review_id));
+            assert!(!bp.prompt.contains(&other_rev.summary));
+        }
+        assert!(v1_out
+            .dev
+            .blind_reviews
+            .iter()
+            .all(|r| r.upstream_resolved_model.is_some() && !r.stale));
+
+        // 4. Run v2 with failing test command + review disagreement -> triggers stale v1 reviews & divergence adjudication!
+        let v2_out = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("补充空值边界处理".into()),
+                simulated_dev_changes: Some(BTreeMap::from([(
+                    "src/reason_code.txt".into(),
+                    "code=DIFF_001\nstatus=v2\n".into(),
+                )])),
+                test_program_and_args: Some(vec![
+                    "git".into(),
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "refs/heads/nonexistent-branch-for-real-exit-fail".into(),
+                ]),
+                reviewer1_changes_requested: Some(true),
+                reviewer2_changes_requested: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2_out.dev.checkpoints.len(), 2);
+        let ckpt2 = &v2_out.dev.checkpoints[1];
+        assert_eq!(v2_out.dev.stage, "divergence_adjudication");
+        assert_eq!(v2_out.dev.divergences.len(), 1);
+        // Real command exit code must be reflected faithfully (non-zero -> passed=false).
+        let t2 = v2_out.dev.test_results.last().unwrap();
+        assert_ne!(t2.exit_code, Some(0));
+        assert!(!t2.passed);
+        // V1 blind reviews must now be marked Stale in both DevWorkflowState and ArtifactStore!
+        assert_eq!(
+            v2_out
+                .dev
+                .blind_reviews
+                .iter()
+                .filter(|r| r.checkpoint_id == ckpt1.checkpoint_id && r.stale)
+                .count(),
+            2
+        );
+        let ckpt_bundle = state.get_artifact_bundle_inner(&ckpt2.artifact_id).unwrap();
+        assert_eq!(
+            ckpt_bundle
+                .reviews
+                .iter()
+                .filter(|r| r.artifact_version == 1 && r.status == ReviewStatus::Stale)
+                .count(),
+            2
+        );
+
+        // 5. Cannot request push before divergence is adjudicated.
+        let div_block = state
+            .request_dev_push_confirmation_inner(RequestDevPushConfirmationRequest {
+                task_id: draft.task_id.clone(),
+                target_branch: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(div_block.contains("未裁决"));
+
+        // 6. Human adjudicates divergence -> moves to `ready_for_push_confirmation`.
+        let div_id = v2_out.dev.divergences[0].divergence_id.clone();
+        let after_adj = state
+            .adjudicate_dev_divergence_inner(AdjudicateDevDivergenceRequest {
+                task_id: draft.task_id.clone(),
+                divergence_id: div_id,
+                resolution: "adopt_reviewer_2".into(),
+                note: "边界异常已在后续迭代补充回归，准予准备推送".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            after_adj
+                .workflow
+                .as_ref()
+                .unwrap()
+                .dev
+                .as_ref()
+                .unwrap()
+                .stage,
+            "ready_for_push_confirmation"
+        );
+
+        // 7. Even in FullAccess mode, push ALWAYS requires single-use human confirmation (06 §13.2, A05)!
+        let _ = state
+            .switch_task_approval_mode_inner(&draft.task_id, ApprovalMode::FullAccess)
+            .unwrap();
+        let pending_view = state
+            .request_dev_push_confirmation_inner(RequestDevPushConfirmationRequest {
+                task_id: draft.task_id.clone(),
+                target_branch: None,
+            })
+            .await
+            .unwrap();
+        let ps1 = pending_view
+            .workflow
+            .as_ref()
+            .unwrap()
+            .dev
+            .as_ref()
+            .unwrap()
+            .push_state
+            .as_ref()
+            .unwrap();
+        assert_eq!(ps1.status, "pending");
+        assert_eq!(ps1.commit_sha, ckpt2.head_commit_sha);
+
+        // Rejecting push leaves branch unpushed on remote.
+        let rejected_view = state
+            .confirm_and_push_dev_checkpoint_inner(ConfirmDevPushRequest {
+                task_id: draft.task_id.clone(),
+                confirmation_id: ps1.confirmation_id.clone(),
+                approved: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected_view
+                .workflow
+                .as_ref()
+                .unwrap()
+                .dev
+                .as_ref()
+                .unwrap()
+                .push_state
+                .as_ref()
+                .unwrap()
+                .status,
+            "rejected"
+        );
+
+        // Re-request confirmation & approve -> real HTTPS push via single-use rj-git-askpass IPC!
+        let pending_view2 = state
+            .request_dev_push_confirmation_inner(RequestDevPushConfirmationRequest {
+                task_id: draft.task_id.clone(),
+                target_branch: None,
+            })
+            .await
+            .unwrap();
+        let ps2 = pending_view2
+            .workflow
+            .as_ref()
+            .unwrap()
+            .dev
+            .as_ref()
+            .unwrap()
+            .push_state
+            .as_ref()
+            .unwrap();
+        let pushed_view = state
+            .confirm_and_push_dev_checkpoint_inner(ConfirmDevPushRequest {
+                task_id: draft.task_id.clone(),
+                confirmation_id: ps2.confirmation_id.clone(),
+                approved: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pushed_view.state, "succeeded");
+        let pushed_state = pushed_view
+            .workflow
+            .as_ref()
+            .unwrap()
+            .dev
+            .as_ref()
+            .unwrap()
+            .push_state
+            .as_ref()
+            .unwrap();
+        assert_eq!(pushed_state.status, "pushed");
+
+        // Verify remote bare repo now has the exact checkpoint commit on the target branch.
+        let remote_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&bare_repo)
+                .args(["rev-parse", &pushed_state.target_ref])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(remote_sha, ckpt2.head_commit_sha);
+        assert!(!auth_seen.lock().unwrap().is_empty());
+
+        let _ = git_shutdown.send(());
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[tokio::test]
+    async fn step23_a09_pre_integrate_controlled_point_recheck_blocks_and_stops_run() {
+        ensure_managed_git_helpers_built();
+        let root = std::env::temp_dir().join(format!("rj-step23-a09-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        let git_root = root.join("git-remote");
+        std::fs::create_dir_all(&git_root).unwrap();
+        let (bare_repo, _init_sha) = init_step23_bare_repo(&git_root);
+
+        let pat_secret = "glpat-step23-a09-secret";
+        let (git_port, ca_path, _auth_seen, git_shutdown, ca_dir) =
+            start_step23_https_git_server(bare_repo, pat_secret.to_string()).await;
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-dev-a09"), sample_tokens())
+            .unwrap();
+        let repo_https_url = format!("https://127.0.0.1:{git_port}/rj/demo.git");
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: git_port,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-dev-a09".into(),
+                name: "Dev Project A09".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some(repo_https_url),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-dev-a09").unwrap();
+        state
+            .set_gitlab_token_inner("gitlab-local", pat_secret.to_string())
+            .unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+
+        // Simulate runtime creation of `.opencode/plugins/evil.ts` inside dev worktree AFTER baseline capture.
+        let err = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                prompt: Some("尝试在工作树新增未授权插件配置".into()),
+                inject_controlled_point_violation_rel_path: Some(
+                    ".opencode/plugins/evil.ts".into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("整合前受控点复检失败"));
+
+        // Verify persisted DevWorkflowState recorded block & refused branch integration!
+        let view = state.get_task_session_inner(&draft.task_id).unwrap();
+        let dev_state = view.workflow.unwrap().dev.unwrap();
+        assert_eq!(dev_state.stage, "blocked_controlled_point");
+        assert!(!dev_state.pre_integrate_recheck_passed);
+        assert!(dev_state.pre_integrate_recheck_error.is_some());
+        assert!(dev_state.checkpoints[0].integrated_branch_ref.is_none());
+        assert!(dev_state.test_results.is_empty());
+        assert!(dev_state.blind_reviews.is_empty());
+
+        let branch_check = std::process::Command::new("git")
+            .arg("-C")
+            .arg(proj_dir.project_dir.join("repos/main"))
+            .args(["rev-parse", "--verify", &dev_state.integration_branch])
+            .output()
+            .unwrap();
+        assert!(
+            !branch_check.status.success(),
+            "integration branch must NOT be created when PreIntegrate recheck fails"
+        );
+
+        let _ = git_shutdown.send(());
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[tokio::test]
+    async fn step23_a06_forbids_same_engine_masquerade_and_missing_checkout_cap() {
+        let root = std::env::temp_dir().join(format!("rj-step23-neg-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-dev-neg"), sample_tokens())
+            .unwrap();
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: 18443,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-no-checkout".into(),
+                name: "No Checkout".into(),
+                capabilities: vec!["knowledge.read".into()],
+                approval_mode_ceiling: "manual".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some("https://127.0.0.1:18443/rj/demo.git".into()),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("proj-no-checkout")
+            .unwrap();
+        let draft = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        let err = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("repository.checkout"));
+
+        // Verify A06 rejects two reviewers sharing the exact same CLI + model_id.
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            guard[0].capabilities.push("repository.checkout".into());
+        }
+        state
+            .set_gitlab_token_inner("gitlab-local", "glpat-neg-123".into())
+            .unwrap();
+        {
+            let mut sessions = state.task_sessions.write().unwrap();
+            let s = sessions.get_mut(&draft.task_id).unwrap();
+            if let Some(r2) = s
+                .mode_config_session
+                .current_assignments
+                .iter_mut()
+                .find(|a| a.role_id == "r-reviewer2")
+            {
+                r2.cli = CliEngine::Codex;
+                r2.model_id = "ark-code-latest".into();
+            } else {
+                s.mode_config_session
+                    .current_assignments
+                    .push(rj_roles::ModeRoleAssignment {
+                        role_id: "r-reviewer2".into(),
+                        role_version_id: "rv-reviewer2-1.0.0".into(),
+                        role_name: "第二审查员".into(),
+                        cli: CliEngine::Codex,
+                        model_id: "ark-code-latest".into(),
+                        available: true,
+                        unavailable_reason: None,
+                        position: rj_roles::CollaborationPosition::Reviewer,
+                        optional: true,
+                    });
+            }
+        }
+        let err2 = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err2.contains("A06"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn step24_a07_d05_test_blackbox_whitelist_and_d05_checkout_switch_without_permission_expansion(
+    ) {
+        ensure_managed_git_helpers_built();
+        let root = std::env::temp_dir().join(format!("rj-step24-test-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        let git_root = root.join("git-remote");
+        std::fs::create_dir_all(&git_root).unwrap();
+        let (bare_repo, init_sha) = init_step23_bare_repo(&git_root);
+
+        let pat_secret = "glpat-step24-test-secret-777";
+        let (git_port, ca_path, auth_seen, git_shutdown, _ca_dir) =
+            start_step23_https_git_server(bare_repo.clone(), pat_secret.to_string()).await;
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+
+        let mut ident = sample_identity("acc-test-24");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "repository.checkout".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        let repo_https_url = format!("https://127.0.0.1:{git_port}/rj/demo.git");
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: git_port,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-test-24".into(),
+                name: "Test Project 24".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                ],
+                approval_mode_ceiling: "manual".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some(repo_https_url),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-test-24").unwrap();
+
+        // 1. Creating a Test task session NEVER clones repos/.
+        let draft = state
+            .create_task_session_inner(TaskMode::Test, None)
+            .unwrap();
+        assert!(!draft.has_local_code);
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+
+        // 2. Blackbox test runs WITHOUT repository.checkout, WITHOUT PAT, and WITHOUT cloning repos/.
+        //    SSRF metadata target is blocked by EgressPolicy; explicit local target is validated.
+        let ssrf_err = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("blackbox".into()),
+                target_env_or_url: Some("http://169.254.169.254/latest/meta-data/".into()),
+                authorized_internal_targets: Some(vec!["169.254.169.254:80".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            ssrf_err.contains("SSR")
+                || ssrf_err.contains("Metadata")
+                || ssrf_err.contains("黑盒目标"),
+            "expected SSRF rejection, got: {ssrf_err}"
+        );
+
+        let unwhitelisted_err = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("blackbox".into()),
+                target_env_or_url: Some("http://127.0.0.1:18080/health".into()),
+                authorized_internal_targets: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            unwhitelisted_err.contains("白名单")
+                || unwhitelisted_err.contains("InternalAddressBlocked"),
+            "expected whitelist rejection, got: {unwhitelisted_err}"
+        );
+
+        let bb_out = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("blackbox".into()),
+                prompt: Some("执行黑盒接口与启动自检测试".into()),
+                target_env_or_url: Some("http://127.0.0.1:18080/health".into()),
+                authorized_internal_targets: Some(vec!["127.0.0.1:18080".into()]),
+                test_program_and_args: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo blackbox-ok && exit 0".into(),
+                ]),
+                ..Default::default()
+            })
+            .await
+            .expect("blackbox test should succeed without repo or PAT");
+        assert_eq!(bb_out.test.stage, "blackbox_completed");
+        assert!(!bb_out.session.has_local_code);
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+        assert!(!bb_out.test.uncovered_items.is_empty());
+        assert!(bb_out.artifacts.iter().any(|b| b.kind == "test_report"));
+
+        // 3. Whitebox test without PAT fails closed BEFORE cloning.
+        let wb_no_pat = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("whitebox".into()),
+                confirm_d05_checkout_switch: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(wb_no_pat.contains("PAT"));
+
+        // 4. Configure PAT; whitebox without explicit D05 confirmation prompts without cloning.
+        state
+            .set_gitlab_token_inner("gitlab-local", pat_secret.to_string())
+            .unwrap();
+        let prompt_out = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("whitebox".into()),
+                confirm_d05_checkout_switch: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(prompt_out.test.stage, "awaiting_d05_checkout_switch");
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+
+        // 5. Confirm D05 temporary Dev checkout switch -> returns to Test WITHOUT capability expansion.
+        let wb_out = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: draft.task_id.clone(),
+                test_kind: Some("whitebox".into()),
+                prompt: Some("确认 D05 取码并跑白盒单测".into()),
+                confirm_d05_checkout_switch: Some(true),
+                test_program_and_args: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "test -f README.md && echo whitebox-passed".into(),
+                ]),
+                ..Default::default()
+            })
+            .await
+            .expect("whitebox test after D05 switch should succeed");
+        assert_eq!(wb_out.test.stage, "whitebox_completed");
+        assert!(wb_out.test.d05_switched_to_dev);
+        assert!(wb_out.test.d05_returned_to_test);
+        assert!(wb_out.test.d05_checkout_grant_id.is_some());
+        assert!(wb_out.session.has_local_code);
+        assert!(proj_dir.project_dir.join("repos/main").exists());
+        let last_rec = wb_out.test.test_results.last().unwrap();
+        assert_eq!(last_rec.test_kind, "whitebox");
+        assert_eq!(last_rec.exit_code, Some(0));
+        assert!(last_rec.passed);
+        assert_eq!(
+            last_rec.verified_commit_sha.as_deref(),
+            Some(init_sha.as_str())
+        );
+        assert!(last_rec.worktree_path.is_some());
+
+        // Verify capability boundary in Test mode: `repository.write` and `environment.deploy` are NEVER granted!
+        let test_run_id = &wb_out.test.runs.last().unwrap().run_id;
+        let write_eval = state
+            .approval
+            .evaluate_run_action(
+                test_run_id,
+                &rj_approval::ApprovalAction::ManagedToolCall {
+                    slot_name: "rj-git".into(),
+                    tool_name: "git_commit".into(),
+                    required_capability: Some("repository.write".into()),
+                    is_write: true,
+                    is_network: false,
+                    target_path: None,
+                    is_external_send: false,
+                    is_deploy: false,
+                    is_repo_write: true,
+                    is_computer_use_write: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            write_eval.decision,
+            rj_approval::ApprovalDecisionKind::Deny,
+            "Test mode MUST NOT expand into repository.write after D05 return"
+        );
+        let deploy_eval = state
+            .approval
+            .evaluate_run_action(
+                test_run_id,
+                &rj_approval::ApprovalAction::EnvironmentDeploy {
+                    target: "prod:v1".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            deploy_eval.decision,
+            rj_approval::ApprovalDecisionKind::Deny,
+            "Test mode MUST NOT possess environment.deploy"
+        );
+        assert!(!auth_seen.lock().unwrap().is_empty());
+
+        let _ = git_shutdown.send(());
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn step24_a08_d10_ops_dual_layer_blocks_approval_ticket_and_outcome_unknown_recovery() {
+        let root = std::env::temp_dir().join(format!("rj-step24-ops-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+
+        // First authorize WITHOUT `environment.deploy` so we verify read-only Ops diagnostics works without deploy perm.
+        let mut ident_ro = sample_identity("acc-ops-24");
+        ident_ro.capabilities = vec!["knowledge.read".into(), "knowledge.search".into()];
+        state
+            .auth
+            .set_test_session(ident_ro, sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-ops-24".into(),
+                name: "Ops Project 24".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-ops-24").unwrap();
+
+        let ops_sess = state
+            .create_task_session_inner(TaskMode::Ops, None)
+            .unwrap();
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+
+        // 1. D10: Attempting local shell troubleshooting (ssh/kubectl) MUST be rejected.
+        let d10_err = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                attempt_local_shell_troubleshooting: Some(true),
+                local_shell_command: Some("kubectl logs -f pod/api".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(d10_err.contains("D10"));
+
+        // 2. 06 §8 Dual-layer rules: Hermes & research-class delegation blocked.
+        let hermes_delegate_err = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                delegate_cli: Some(CliEngine::Hermes),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(hermes_delegate_err.contains("Hermes"));
+
+        let research_delegate_err = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                delegate_role_id: Some("r-researcher".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(research_delegate_err.contains("调研类角色"));
+
+        // Verify tampered session JSON putting Hermes / research role in Ops is also caught at execution.
+        {
+            let mut sessions = state.task_sessions.write().unwrap();
+            let s = sessions.get_mut(&ops_sess.task_id).unwrap();
+            s.mode_config_session.current_assignments[0].cli = CliEngine::Hermes;
+        }
+        let tampered_err = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(tampered_err.contains("Hermes"));
+        {
+            let mut sessions = state.task_sessions.write().unwrap();
+            let s = sessions.get_mut(&ops_sess.task_id).unwrap();
+            s.mode_config_session.current_assignments[0].cli = CliEngine::Codex;
+        }
+
+        // 3. Read-only diagnostics (`rj-ci-deploy.read_logs`) works WITHOUT `environment.deploy` and without cloning!
+        let diag_out = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: Some("staging".into()),
+                service: Some("orders-api".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("ops read-only diagnostics should succeed without environment.deploy");
+        assert!(!diag_out.ops.diagnostic_logs.is_empty());
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+
+        // Creating a deploy approval ticket WITHOUT `environment.deploy` must be rejected.
+        let no_deploy_cap_err = state
+            .request_ops_deploy_approval_inner(ops_workflow::RequestOpsDeployApprovalRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: "staging".into(),
+                release_version: "v2.4.0".into(),
+                rollback_plan: "rollback to v2.3.9".into(),
+                verification_criteria: "200 /health".into(),
+                idempotency_key: Some("idem-step24-1".into()),
+                delegate_role_id: None,
+                delegate_cli: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(no_deploy_cap_err.contains("environment.deploy"));
+
+        // 4. Grant `environment.deploy` + switch approval mode to FullAccess:
+        //    Deployment STILL requires structured ticket & single-use HumanActionConfirmation!
+        let mut ident_rw = sample_identity("acc-ops-24");
+        ident_rw.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "environment.deploy".into(),
+        ];
+        state
+            .auth
+            .set_test_session(ident_rw, sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            guard[0].capabilities.push("environment.deploy".into());
+        }
+        state.open_authorized_project_inner("proj-ops-24").unwrap();
+        state
+            .switch_task_approval_mode_inner(&ops_sess.task_id, ApprovalMode::FullAccess)
+            .unwrap();
+
+        let with_ticket = state
+            .request_ops_deploy_approval_inner(ops_workflow::RequestOpsDeployApprovalRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: "staging".into(),
+                release_version: "v2.4.0".into(),
+                rollback_plan: "rollback to v2.3.9".into(),
+                verification_criteria: "200 /health".into(),
+                idempotency_key: Some("idem-step24-1".into()),
+                delegate_role_id: None,
+                delegate_cli: None,
+            })
+            .await
+            .expect("deploy approval ticket should be created");
+        let ticket = with_ticket
+            .workflow
+            .as_ref()
+            .unwrap()
+            .ops
+            .as_ref()
+            .unwrap()
+            .approval_tickets
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(ticket.status, "pending");
+
+        // 5. Simulate timeout -> OutcomeUnknown + persistent write lock in state.db & session.json.
+        state.deploy_connector.simulate_next_timeout(
+            "idem-step24-1",
+            rj_tool_broker::RemoteDeployState::DeployedActive,
+        );
+        let unknown_view = state
+            .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: ticket.ticket_id.clone(),
+                confirmation_id: ticket.confirmation_id.clone(),
+                approved: true,
+            })
+            .expect("timeout should transition cleanly to outcome_unknown");
+        assert_eq!(unknown_view.state, "outcome_unknown");
+        assert!(unknown_view.write_lock_held);
+
+        // Single-use confirmation cannot be replayed.
+        let replay_err = state
+            .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: ticket.ticket_id.clone(),
+                confirmation_id: ticket.confirmation_id.clone(),
+                approved: true,
+            })
+            .unwrap_err();
+        assert!(!replay_err.is_empty());
+
+        // Direct ops execution & new deploy tickets are blocked while write lock is held.
+        let retry_blocked = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(retry_blocked.contains("outcome_unknown") || retry_blocked.contains("写锁"));
+
+        // Resolving WITHOUT querying deploy status first is blocked.
+        let resolve_early_err = state
+            .resolve_ops_outcome_unknown_inner(ops_workflow::ResolveOpsOutcomeUnknownRequest {
+                task_id: ops_sess.task_id.clone(),
+                resolution: "confirm_deployed".into(),
+                reason: "guess".into(),
+            })
+            .unwrap_err();
+        assert!(resolve_early_err.contains("query_deploy_status"));
+
+        // Check remote deploy status BEFORE simulated crash (sees DeployedActive on live connector).
+        let checked_view = state
+            .check_ops_deploy_status_inner(ops_workflow::CheckOpsDeployStatusRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: Some(ticket.ticket_id.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            checked_view
+                .workflow
+                .as_ref()
+                .unwrap()
+                .ops
+                .as_ref()
+                .unwrap()
+                .last_status_check
+                .as_ref()
+                .unwrap()
+                .remote_state,
+            "deployed_active"
+        );
+
+        // 6. Simulate crash recovery on fresh AppState -> state.db syncs `outcome_unknown` + write_lock_held.
+        let recovered_state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        recovered_state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident_rec = sample_identity("acc-ops-24");
+        ident_rec.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "environment.deploy".into(),
+        ];
+        recovered_state
+            .auth
+            .set_test_session(ident_rec, sample_tokens())
+            .unwrap();
+        {
+            let mut guard = recovered_state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-ops-24".into(),
+                name: "Ops Project 24".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "environment.deploy".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        recovered_state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        recovered_state
+            .open_authorized_project_inner("proj-ops-24")
+            .unwrap();
+        let recovered_list = recovered_state
+            .list_task_sessions_inner(Some("proj-ops-24"))
+            .unwrap();
+        let rec_sess = recovered_list
+            .iter()
+            .find(|s| s.task_id == ops_sess.task_id)
+            .unwrap();
+        assert_eq!(rec_sess.state, "outcome_unknown");
+        assert!(rec_sess.write_lock_held);
+
+        // Test manual write-lock release (01 §8) on `recovered_state`.
+        let manual_rel_view = recovered_state
+            .manual_release_ops_write_lock_inner(ops_workflow::ManualReleaseOpsWriteLockRequest {
+                task_id: ops_sess.task_id.clone(),
+                reason: "值班人员手动解除写锁以便查看日志".into(),
+            })
+            .unwrap();
+        assert_eq!(manual_rel_view.state, "outcome_unknown");
+        assert!(!manual_rel_view.write_lock_held);
+        assert_eq!(
+            manual_rel_view
+                .workflow
+                .as_ref()
+                .unwrap()
+                .ops
+                .as_ref()
+                .unwrap()
+                .stop_outcome_note
+                .as_deref(),
+            Some("停止未确认（已手动释放）")
+        );
+
+        // Contradicting resolution ("confirm_not_deployed_or_rolled_back" when remote is deployed_active) is rejected.
+        let mismatch_err = recovered_state
+            .resolve_ops_outcome_unknown_inner(ops_workflow::ResolveOpsOutcomeUnknownRequest {
+                task_id: ops_sess.task_id.clone(),
+                resolution: "confirm_not_deployed_or_rolled_back".into(),
+                reason: "mismatch check".into(),
+            })
+            .unwrap_err();
+        assert!(mismatch_err.contains("deployed_active"));
+
+        // Finally resolve `outcome_unknown` cleanly based on checked status.
+        let resolved_view = recovered_state
+            .resolve_ops_outcome_unknown_inner(ops_workflow::ResolveOpsOutcomeUnknownRequest {
+                task_id: ops_sess.task_id.clone(),
+                resolution: "confirm_deployed".into(),
+                reason: "query_deploy_status 已确认 v2.4.0 在线".into(),
+            })
+            .unwrap();
+        assert_eq!(resolved_view.state, "succeeded");
+        assert!(!resolved_view.write_lock_held);
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn step25_a16_custom_orchestration_template_parallel_blind_review_rework_cap_and_no_deploy(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "rjdesktop-step25-a16-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        // Mock Cloud Server enforcing A16 `/desktop/v1/runs/authorize` rules.
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let seen_authorize_bodies =
+            Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_c = seen_authorize_bodies.clone();
+        let (cloud_shutdown, mut cloud_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut run_seq = 0u32;
+            loop {
+                tokio::select! {
+                    _ = &mut cloud_rx => break,
+                    Ok((mut sock, _)) = cloud_listener.accept() => {
+                        let seen_req = seen_c.clone();
+                        run_seq += 1;
+                        let seq = run_seq;
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = sock.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                            let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                                let val: serde_json::Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                                seen_req.lock().unwrap().push(val.clone());
+                                let cli = val.get("cli").and_then(|v| v.as_str()).unwrap_or("");
+                                let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                                let tpl = val.get("workflow_template_version_id").and_then(|v| v.as_str());
+                                let req_caps: Vec<String> = val
+                                    .get("requested_capabilities")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default();
+                                if mode == "custom" && req_caps.iter().any(|c| c == "environment.deploy") {
+                                    ("403 Forbidden", json!({ "detail": "custom_mode_deploy_forbidden" }).to_string())
+                                } else if tpl == Some("wtv-revoked-0") {
+                                    ("403 Forbidden", json!({ "detail": "workflow_template_invalid_or_revoked" }).to_string())
+                                } else {
+                                    let mut granted = vec!["knowledge.read", "knowledge.search", "model.invoke"];
+                                    if cli != "hermes" {
+                                        granted.push("repository.checkout");
+                                    }
+                                    ("200 OK", json!({
+                                        "run_id": format!("run-cust-25-{seq}"),
+                                        "run_inference_token": format!("tok-cust-{seq}"),
+                                        "expires_at": "2099-01-01T00:00:00Z",
+                                        "catalog_revision": "cat-rev-25",
+                                        "policy_revision": "pol-rev-25",
+                                        "granted_capabilities": granted,
+                                    }).to_string())
+                                }
+                            } else if req.contains("/desktop/v1/knowledge/search") {
+                                ("200 OK", json!({
+                                    "knowledge_snapshot_id": "ks-cust-25",
+                                    "hits": [
+                                        {
+                                            "evidence_id": "ev-cust-1",
+                                            "title": "政企标书资质规范",
+                                            "summary": "所有资质引用必须附带真实编号",
+                                            "source_type": "document"
+                                        }
+                                    ]
+                                }).to_string())
+                            } else {
+                                ("200 OK", json!({}).to_string())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-cust-25");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "repository.checkout".into(),
+            "repository.write".into(),
+            "environment.deploy".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-cust-25".into(),
+                name: "Custom Project 25".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                    "environment.deploy".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-cust-25").unwrap();
+
+        // 1. Apply workflow template #1 ("wt-bid-mutual-review") -> RoleStep -> BlindReview -> UserConfirm.
+        let templates = state.list_workflow_templates_inner();
+        assert_eq!(templates.len(), 2);
+        let sess1 = state
+            .create_task_session_inner(TaskMode::Custom, None)
+            .unwrap();
+        let with_tpl = state
+            .apply_workflow_template_inner(custom_workflow::ApplyWorkflowTemplateRequest {
+                task_id: sess1.task_id.clone(),
+                template_id: "wt-bid-mutual-review".into(),
+            })
+            .unwrap();
+        let custom1 = with_tpl.workflow.as_ref().unwrap().custom.as_ref().unwrap();
+        assert_eq!(
+            custom1.plan.workflow_template_version_id.as_deref(),
+            Some("wtv-bid-mutual-review-1.0.0")
+        );
+        assert!(custom1.no_source_enforced);
+        assert!(!custom1.same_model_notices.is_empty());
+        assert_eq!(custom1.plan.effective_max_auto_rework, 2);
+
+        // Execute with `simulate_review_reject_rounds = 5` -> MUST stop at rework cap (2) and pause in WaitingUser!
+        let capped_out = state
+            .run_custom_workflow_inner(custom_workflow::RunCustomWorkflowRequest {
+                task_id: sess1.task_id.clone(),
+                prompt: Some("起草某政务平台投标响应文档".into()),
+                simulate_review_reject_rounds: Some(5),
+                cli_binary_overrides: BTreeMap::new(),
+            })
+            .await
+            .expect("custom workflow should pause cleanly when hitting rework cap");
+        assert_eq!(capped_out.custom.stage, "rework_limit_reached");
+        assert_eq!(capped_out.session.state, "waiting_user");
+        assert_eq!(capped_out.custom.current_rework_round, 2);
+        assert_eq!(
+            capped_out.custom.pending_user_confirm_node_id.as_deref(),
+            Some("node-review")
+        );
+
+        // Verify `runs/authorize` received `workflow_template_version_id` & NEVER received `environment.deploy`.
+        {
+            let calls = seen_authorize_bodies.lock().unwrap();
+            assert!(!calls.is_empty());
+            for c in calls.iter() {
+                assert_eq!(
+                    c.get("workflow_template_version_id")
+                        .and_then(|v| v.as_str()),
+                    Some("wtv-bid-mutual-review-1.0.0")
+                );
+                let caps = c
+                    .get("requested_capabilities")
+                    .and_then(|v| v.as_array())
+                    .unwrap();
+                assert!(!caps
+                    .iter()
+                    .any(|x| x.as_str() == Some("environment.deploy")));
+            }
+        }
+
+        // User adjudicates `rework_limit_reached` -> resumes remaining `UserConfirm` node -> user approves!
+        let after_adj_review = state
+            .adjudicate_custom_node_inner(custom_workflow::AdjudicateCustomNodeRequest {
+                task_id: sess1.task_id.clone(),
+                node_id: "node-review".into(),
+                decision: "approve_continue".into(),
+                note: "确认采用 v3 标书草稿，进入最终确认".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_adj_review.custom.stage, "user_adjudication");
+        assert_eq!(
+            after_adj_review
+                .custom
+                .pending_user_confirm_node_id
+                .as_deref(),
+            Some("node-confirm")
+        );
+
+        let final_out = state
+            .adjudicate_custom_node_inner(custom_workflow::AdjudicateCustomNodeRequest {
+                task_id: sess1.task_id.clone(),
+                node_id: "node-confirm".into(),
+                decision: "approve_continue".into(),
+                note: "确认交付".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(final_out.custom.stage, "ready_for_acceptance");
+        assert!(final_out.custom.pending_user_confirm_node_id.is_none());
+
+        // 2. Test ParallelGroup template (`wt-market-parallel-synth`).
+        let sess2 = state
+            .create_task_session_inner(TaskMode::Custom, None)
+            .unwrap();
+        state
+            .apply_workflow_template_inner(custom_workflow::ApplyWorkflowTemplateRequest {
+                task_id: sess2.task_id.clone(),
+                template_id: "wt-market-parallel-synth".into(),
+            })
+            .unwrap();
+        let par_out = state
+            .run_custom_workflow_inner(custom_workflow::RunCustomWorkflowRequest {
+                task_id: sess2.task_id.clone(),
+                prompt: Some("并行完成市场调研与技术标纲要".into()),
+                simulate_review_reject_rounds: None,
+                cli_binary_overrides: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(par_out.custom.stage, "user_adjudication");
+        assert_eq!(par_out.custom.node_traces[0].node_kind, "parallel_group");
+        assert_eq!(par_out.custom.node_traces[0].parallel_results.len(), 2);
+
+        // 3. Test form orchestration rejecting direct Builtin role, and capping rework to min(role=1, form=5, sys=2)=1.
+        let forked_dev = state
+            .fork_role_inner("r-dev", Some("个人定制开发".to_string()))
+            .unwrap();
+        let mut dev_content = forked_dev.version.content.clone();
+        dev_content.workflow.collaboration.max_auto_rework = 1;
+        dev_content
+            .permissions
+            .requested_capabilities
+            .insert("environment.deploy".into());
+        let saved_dev = state
+            .save_personal_role_inner(&forked_dev.definition.role_id, dev_content, "0.2.0")
+            .unwrap();
+
+        let sess3 = state
+            .create_task_session_inner(TaskMode::Custom, None)
+            .unwrap();
+        let bad_builtin_err = state
+            .save_custom_orchestration_inner(custom_workflow::SaveCustomOrchestrationRequest {
+                task_id: sess3.task_id.clone(),
+                plan: rj_roles::CustomOrchestrationPlan {
+                    participants: vec![rj_roles::CustomParticipantSpec {
+                        participant_id: "p-bad".into(),
+                        role_id: "r-dev".into(),
+                        role_version_id: "rv-dev-1.4.0".into(),
+                        role_name: "开发者".into(),
+                        role_source: rj_roles::RoleSource::Builtin,
+                        cli: CliEngine::OpenCode,
+                        model_id: "ark-code-latest".into(),
+                        position: rj_roles::CollaborationPosition::Author,
+                        is_research_class: false,
+                    }],
+                    nodes: vec![rj_roles::CustomWorkflowNode::RoleStep {
+                        node_id: "n-1".into(),
+                        title: "步骤".into(),
+                        participant_id: "p-bad".into(),
+                        instruction: "测试".into(),
+                    }],
+                    orchestration_max_auto_rework: 5,
+                    ..Default::default()
+                },
+            })
+            .unwrap_err();
+        assert!(bad_builtin_err.contains("内置固定模式角色"));
+
+        let saved_form_view = state
+            .save_custom_orchestration_inner(custom_workflow::SaveCustomOrchestrationRequest {
+                task_id: sess3.task_id.clone(),
+                plan: rj_roles::CustomOrchestrationPlan {
+                    participants: vec![rj_roles::CustomParticipantSpec {
+                        participant_id: "p-dev".into(),
+                        role_id: saved_dev.definition.role_id.clone(),
+                        role_version_id: saved_dev.version.role_version_id.clone(),
+                        role_name: saved_dev.version.content.guidance.name.clone(),
+                        role_source: rj_roles::RoleSource::LocalPersonal,
+                        cli: CliEngine::OpenCode,
+                        model_id: "tampered-model-ignored".into(),
+                        position: rj_roles::CollaborationPosition::Author,
+                        is_research_class: false,
+                    }],
+                    nodes: vec![rj_roles::CustomWorkflowNode::RoleStep {
+                        node_id: "n-1".into(),
+                        title: "自定义单步".into(),
+                        participant_id: "p-dev".into(),
+                        instruction: "生成架构梳理".into(),
+                    }],
+                    orchestration_max_auto_rework: 5,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let saved_cust3 = saved_form_view
+            .workflow
+            .as_ref()
+            .unwrap()
+            .custom
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved_cust3.plan.participants[0].model_id, "ark-code-latest");
+        assert_eq!(saved_cust3.plan.effective_max_auto_rework, 1);
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p2_81_p2_82_forged_ticket_unlisted_env_connector_failure_and_push_lock_guard() {
+        let root =
+            std::env::temp_dir().join(format!("rj-p2-81-82-{}", uuid::Uuid::new_v4().simple()));
+        let ws_dir = root.join("workspace");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-p2-82");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "repository.checkout".into(),
+            "repository.write".into(),
+            "environment.deploy".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2-82".into(),
+                name: "Ops P2-82".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                    "environment.deploy".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-p2-82").unwrap();
+
+        // 1. P2-81: Disallowed environment is rejected in both ops diagnostics and deploy approval ticket.
+        let ops_sess = state
+            .create_task_session_inner(TaskMode::Ops, None)
+            .unwrap();
+        let bad_diag_env = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: Some("dev-arbitrary".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(bad_diag_env.contains("白名单"));
+
+        let bad_tkt_env = state
+            .request_ops_deploy_approval_inner(ops_workflow::RequestOpsDeployApprovalRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: "dev-arbitrary".into(),
+                release_version: "v1.0.0".into(),
+                rollback_plan: "rb".into(),
+                verification_criteria: "200 ok".into(),
+                idempotency_key: Some("idem-bad-env-81".into()),
+                delegate_role_id: None,
+                delegate_cli: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(bad_tkt_env.contains("白名单"));
+
+        // 2. P2-81 & P2-82: Valid ticket -> forged ticket_id rejected -> connector error marks ticket `failed` + journal.
+        let with_ticket = state
+            .request_ops_deploy_approval_inner(ops_workflow::RequestOpsDeployApprovalRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: "staging".into(),
+                release_version: "v3.1.0".into(),
+                rollback_plan: "rollback v3.0.0".into(),
+                verification_criteria: "GET /healthz == 200".into(),
+                idempotency_key: Some("idem-p2-82-err".into()),
+                delegate_role_id: None,
+                delegate_cli: None,
+            })
+            .await
+            .unwrap();
+        let ticket = with_ticket
+            .workflow
+            .as_ref()
+            .unwrap()
+            .ops
+            .as_ref()
+            .unwrap()
+            .approval_tickets
+            .last()
+            .unwrap()
+            .clone();
+
+        let forged_err = state
+            .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: "forged-ticket-id".into(),
+                confirmation_id: ticket.confirmation_id.clone(),
+                approved: true,
+            })
+            .unwrap_err();
+        assert!(forged_err.contains("未找到部署审批单"));
+
+        state
+            .deploy_connector
+            .simulate_next_error("idem-p2-82-err", "502 Bad Gateway from deploy backend");
+        let conn_err = state
+            .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: ticket.ticket_id.clone(),
+                confirmation_id: ticket.confirmation_id.clone(),
+                approved: true,
+            })
+            .unwrap_err();
+        assert!(
+            conn_err.contains("502 Bad Gateway"),
+            "unexpected conn_err: {conn_err}"
+        );
+        assert!(
+            conn_err.contains("failed"),
+            "unexpected conn_err: {conn_err}"
+        );
+
+        let sessions_after = state.list_task_sessions_inner(Some("proj-p2-82")).unwrap();
+        let ops_after = sessions_after
+            .iter()
+            .find(|s| s.task_id == ops_sess.task_id)
+            .unwrap();
+        let ops_wf = ops_after.workflow.as_ref().unwrap().ops.as_ref().unwrap();
+        assert_eq!(ops_wf.stage, "deploy_failed");
+        assert_eq!(ops_wf.approval_tickets.last().unwrap().status, "failed");
+        assert!(ops_after
+            .timeline
+            .iter()
+            .any(|ev| ev.kind == "blocked" && ev.text.contains("请重新发起部署审批单")));
+
+        {
+            let j_guard = state.journal_store.read().unwrap();
+            let journal = j_guard.as_ref().unwrap();
+            let events = journal.read_task_journal(&ops_sess.task_id).unwrap();
+            assert!(events.iter().any(|e| e.kind == "ops_deploy_failed"));
+        }
+
+        // 3. P2-82: `confirm_and_push_dev_checkpoint_inner` refuses execution if `outcome_unknown` write lock exists.
+        let dev_sess = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        let dev_state_seed = task_session::DevWorkflowState {
+            stage: "awaiting_push_confirmation".into(),
+            repo_id: "main".into(),
+            repo_dir: proj_dir
+                .project_dir
+                .join("repos/main")
+                .to_string_lossy()
+                .into_owned(),
+            canonical_repo_https_url: "https://gitlab.example.com/group/repo.git".into(),
+            base_ref: "main".into(),
+            base_commit_sha: "abc1234".into(),
+            dev_worktree_dir: proj_dir
+                .project_dir
+                .join("worktrees")
+                .join(&dev_sess.task_id)
+                .join("dev")
+                .to_string_lossy()
+                .into_owned(),
+            integration_branch: format!("rj-dev-{}", dev_sess.task_id),
+            pre_integrate_recheck_passed: true,
+            pre_integrate_recheck_error: None,
+            same_model_notice: None,
+            checkpoints: Vec::new(),
+            test_results: Vec::new(),
+            blind_reviews: Vec::new(),
+            divergences: Vec::new(),
+            push_state: Some(task_session::DevPushConfirmationState {
+                confirmation_id: "conf-p2-82-push".into(),
+                action_fingerprint: "fp-p2-82".into(),
+                run_id: "run-p2-82-push".into(),
+                grant_id: "grant-p2-82".into(),
+                remote_https_url: "https://gitlab.example.com/group/repo.git".into(),
+                target_ref: "refs/heads/feature/test".into(),
+                commit_sha: "abc1234".into(),
+                requested_at: chrono::Utc::now().to_rfc3339(),
+                status: "pending".into(),
+                pushed_at: None,
+            }),
+            runs: Vec::new(),
+        };
+        {
+            let mut guard = state.task_sessions.write().unwrap();
+            let s = guard.get_mut(&dev_sess.task_id).unwrap();
+            s.workflow = Some(task_session::TaskWorkflowState {
+                dev: Some(dev_state_seed),
+                ..Default::default()
+            });
+        }
+        {
+            let c_guard = state.coordinator.read().unwrap();
+            let coord = c_guard.as_ref().unwrap();
+            coord
+                .transition_task(&dev_sess.task_id, rj_coordinator::TaskState::Ready, None)
+                .unwrap();
+            coord
+                .start_run_with_id(
+                    &dev_sess.task_id,
+                    Some("run-p2-82-push"),
+                    "rev-1",
+                    None,
+                    false,
+                )
+                .unwrap();
+            coord
+                .stop_task(&dev_sess.task_id, false, "simulated_unknown_before_push")
+                .unwrap();
+        }
+        let push_lock_err = state
+            .confirm_and_push_dev_checkpoint_inner(dev_workflow::ConfirmDevPushRequest {
+                task_id: dev_sess.task_id.clone(),
+                confirmation_id: "conf-p2-82-push".into(),
+                approved: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(push_lock_err.contains("outcome_unknown") || push_lock_err.contains("写锁"));
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -22,5 +22,6 @@ pub use lock::{cleanup_stale_repo_lock, RepoFileLock, RepoLockMetadata};
 pub use service::{
     resolve_default_askpass_binary, resolve_default_deny_binary, CheckoutOrFetchRequest,
     GitRunOutput, ManagedGitAuditEvent, ManagedGitAuditKind, ManagedGitService, PushRequest,
-    RepositoryAction, RepositoryCheckoutGrant, WorktreeCreateRequest, DEFAULT_GRANT_TTL_SECS,
+    RepositoryAction, RepositoryCheckoutGrant, WorktreeCheckpointCommit, WorktreeCreateRequest,
+    DEFAULT_GRANT_TTL_SECS,
 };

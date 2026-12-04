@@ -1458,3 +1458,115 @@ fn a05_macos_keychain_roundtrip_probe() {
         }
     }
 }
+
+#[test]
+fn step23_checkpoint_commit_diff_integrate_and_tree_mismatch_rejection() {
+    let work = TempDir::new().unwrap();
+    let init_sha = init_bare_repo_with_commit(work.path());
+    let repo_dir = work.path().join("local-repo");
+    assert!(Command::new("git")
+        .args(["clone", "--branch", "main"])
+        .arg(work.path().join("remote.git"))
+        .arg(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+
+    let (_ipc_tmp, ipc_dir) = short_ipc_dir();
+    let mem = Arc::new(MemoryCredentialStore::new());
+    let creds = Arc::new(GitLabCredentialManager::new(mem));
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let svc = ManagedGitService::new(creds, supervisor, None, askpass_bin(), deny_bin(), ipc_dir);
+
+    let (head_sha, head_tree) = svc.read_head_commit_and_tree(&repo_dir).unwrap();
+    assert_eq!(head_sha, init_sha);
+    assert!(!head_tree.is_empty());
+
+    let wt_dev = work.path().join("worktrees/t1/dev");
+    let lock_path = work.path().join("repo.lock");
+    svc.create_independent_worktree(WorktreeCreateRequest {
+        task_id: "t1".into(),
+        run_id: "r-dev-1".into(),
+        repo_dir: repo_dir.clone(),
+        lock_path: lock_path.clone(),
+        worktree_dir: wt_dev.clone(),
+        expected_commit_hash: head_sha.clone(),
+        expected_tree_hash: Some(head_tree),
+        allow_approved_submodules: false,
+    })
+    .unwrap();
+
+    fs::write(wt_dev.join("module.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    let ckpt = svc
+        .commit_worktree_checkpoint(
+            &repo_dir,
+            &lock_path,
+            &wt_dev,
+            "t1",
+            "r-dev-1",
+            &head_sha,
+            "RJ Dev",
+            "dev@rj.internal",
+            "add module.rs",
+        )
+        .unwrap();
+    assert_ne!(ckpt.head_commit_sha, head_sha);
+    assert_eq!(ckpt.changed_files, vec!["module.rs".to_string()]);
+    assert!(ckpt.diff_patch.contains("pub fn ok() -> bool { true }"));
+
+    let (diff2, files2) = svc
+        .read_checkpoint_diff(&repo_dir, &head_sha, &ckpt.head_commit_sha)
+        .unwrap();
+    assert_eq!(diff2, ckpt.diff_patch);
+    assert_eq!(files2, ckpt.changed_files);
+
+    // Tree hash mismatch must be rejected during integration.
+    let mismatch_err = svc
+        .integrate_checkpoint_to_branch(
+            &repo_dir,
+            &lock_path,
+            "t1",
+            "r-dev-1",
+            "refs/heads/rj-dev-t1",
+            &ckpt.head_commit_sha,
+            "0000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+    assert!(matches!(
+        mismatch_err,
+        ManagedGitError::GitCommandFailed { .. }
+    ));
+
+    let integrated_ref = svc
+        .integrate_checkpoint_to_branch(
+            &repo_dir,
+            &lock_path,
+            "t1",
+            "r-dev-1",
+            "refs/heads/rj-dev-t1",
+            &ckpt.head_commit_sha,
+            &ckpt.tree_hash,
+        )
+        .unwrap();
+    assert_eq!(integrated_ref, "refs/heads/rj-dev-t1");
+
+    // Independent test worktree verifies commit + tree hash and can be cleanly removed.
+    let wt_test = work.path().join("worktrees/t1/tester");
+    let (t_commit, t_tree) = svc
+        .create_independent_worktree(WorktreeCreateRequest {
+            task_id: "t1".into(),
+            run_id: "r-test-1".into(),
+            repo_dir: repo_dir.clone(),
+            lock_path: lock_path.clone(),
+            worktree_dir: wt_test.clone(),
+            expected_commit_hash: ckpt.head_commit_sha.clone(),
+            expected_tree_hash: Some(ckpt.tree_hash.clone()),
+            allow_approved_submodules: false,
+        })
+        .unwrap();
+    assert_eq!(t_commit, ckpt.head_commit_sha);
+    assert_eq!(t_tree, ckpt.tree_hash);
+    svc.remove_worktree(&repo_dir, &lock_path, "t1", "r-test-1", &wt_test)
+        .unwrap();
+    assert!(!wt_test.exists());
+}

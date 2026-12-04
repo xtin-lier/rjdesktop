@@ -237,7 +237,7 @@ impl OpenCodeAdapter {
                             "tool_call": true,
                             "limit": {
                                 "context": 131072,
-                                "output": 8192
+                                "output": 32768
                             }
                         }
                     }

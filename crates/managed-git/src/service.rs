@@ -13,6 +13,7 @@ use rj_run_supervisor::{
     RunSupervisor, SupervisedProcess,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use url::Url;
 use uuid::Uuid;
@@ -73,6 +74,8 @@ pub enum ManagedGitAuditKind {
     CredentialInvalidated,
     CredentialRevoked,
     WorktreeCreated,
+    CheckpointCommitted,
+    CheckpointIntegrated,
     PushCompleted,
     StopOutcomeUnknown,
 }
@@ -123,17 +126,15 @@ fn resolve_sibling_binary(base: &str) -> PathBuf {
         base.to_string()
     };
     if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let direct = dir.join(&exe_name);
-            if direct.is_file() {
-                return direct;
-            }
-            if dir.file_name().is_some_and(|n| n == "deps") {
-                if let Some(parent) = dir.parent() {
-                    let cand = parent.join(&exe_name);
-                    if cand.is_file() {
-                        return cand;
-                    }
+        for anc in cur.ancestors().skip(1).take(7) {
+            for cand in [
+                anc.join(&exe_name),
+                anc.join("debug").join(&exe_name),
+                anc.join("release").join(&exe_name),
+                anc.join("target/debug").join(&exe_name),
+            ] {
+                if cand.is_file() {
+                    return cand;
                 }
             }
         }
@@ -173,6 +174,15 @@ pub struct PushRequest {
     pub local_ref: String,
     pub remote_branch: String,
     pub human_confirmation: Option<HumanActionConfirmation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeCheckpointCommit {
+    pub head_commit_sha: String,
+    pub tree_hash: String,
+    pub diff_patch: String,
+    pub diff_sha256: String,
+    pub changed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -750,6 +760,378 @@ impl ManagedGitService {
             ),
         );
         Ok((wt_commit, wt_tree))
+    }
+
+    /// Reads the current `HEAD` commit SHA and tree hash under hardened Git config.
+    pub fn read_head_commit_and_tree(
+        &self,
+        repo_dir: &Path,
+    ) -> Result<(String, String), ManagedGitError> {
+        verify_git_version(&self.git_binary)?;
+        let hardening_dir = self
+            .ipc_base_dir
+            .join(format!("head-read-{}", Uuid::new_v4().simple()));
+        let hardening = ManagedGitHardening::prepare(&hardening_dir, self.deny_binary.clone())?;
+        let res = (|| {
+            let head = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &[
+                        "-C",
+                        &repo_dir.to_string_lossy(),
+                        "rev-parse",
+                        "--verify",
+                        "HEAD^{commit}",
+                    ],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            let tree = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &[
+                        "-C",
+                        &repo_dir.to_string_lossy(),
+                        "rev-parse",
+                        "--verify",
+                        "HEAD^{tree}",
+                    ],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            Ok((head, tree))
+        })();
+        let _ = fs::remove_dir_all(&hardening_dir);
+        res
+    }
+
+    /// Stages and commits worktree changes under OS file lock & hardened Git (never uses global
+    /// `.gitconfig` or repo hooks), returning an immutable commit + tree hash + diff snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_worktree_checkpoint(
+        &self,
+        repo_dir: &Path,
+        lock_path: &Path,
+        worktree_dir: &Path,
+        task_id: &str,
+        run_id: &str,
+        base_commit_sha: &str,
+        author_name: &str,
+        author_email: &str,
+        commit_message: &str,
+    ) -> Result<WorktreeCheckpointCommit, ManagedGitError> {
+        verify_git_version(&self.git_binary)?;
+        let _lock = RepoFileLock::acquire(lock_path, task_id, run_id)?;
+        preflight_check_repo_git_config(repo_dir, false)?;
+        preflight_check_repo_git_config(worktree_dir, false)?;
+
+        let hardening_dir = self
+            .ipc_base_dir
+            .join(format!("wt-commit-{}", Uuid::new_v4().simple()));
+        let hardening = ManagedGitHardening::prepare(&hardening_dir, self.deny_binary.clone())?;
+        let res = (|| {
+            let wt_str = worktree_dir.to_string_lossy().into_owned();
+            let status = self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &wt_str,
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                ],
+            )?;
+            if !status.trim().is_empty() {
+                self.run_local_hardened_git(&hardening, &["-C", &wt_str, "add", "-A"])?;
+                let name_cfg = format!("user.name={author_name}");
+                let email_cfg = format!("user.email={author_email}");
+                self.run_local_hardened_git(
+                    &hardening,
+                    &[
+                        "-C",
+                        &wt_str,
+                        "-c",
+                        &name_cfg,
+                        "-c",
+                        &email_cfg,
+                        "commit",
+                        "-m",
+                        commit_message,
+                    ],
+                )?;
+            }
+
+            let head_commit_sha = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &["-C", &wt_str, "rev-parse", "--verify", "HEAD^{commit}"],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            let tree_hash = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &["-C", &wt_str, "rev-parse", "--verify", "HEAD^{tree}"],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            let diff_patch = self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &wt_str,
+                    "diff",
+                    "--no-ext-diff",
+                    "--binary",
+                    base_commit_sha,
+                    &head_commit_sha,
+                ],
+            )?;
+            let changed_raw = self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &wt_str,
+                    "diff",
+                    "--no-ext-diff",
+                    "--name-only",
+                    base_commit_sha,
+                    &head_commit_sha,
+                ],
+            )?;
+            let changed_files: Vec<String> = changed_raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let mut hasher = Sha256::new();
+            hasher.update(diff_patch.as_bytes());
+            let diff_sha256 = format!("{:x}", hasher.finalize());
+
+            Ok(WorktreeCheckpointCommit {
+                head_commit_sha,
+                tree_hash,
+                diff_patch,
+                diff_sha256,
+                changed_files,
+            })
+        })();
+        let _ = fs::remove_dir_all(&hardening_dir);
+
+        if let Ok(ref ckpt) = res {
+            self.record_audit(
+                ManagedGitAuditKind::CheckpointCommitted,
+                "local",
+                None,
+                Some(run_id),
+                None,
+                None,
+                format!(
+                    "checkpoint commit {} tree {} ({} files)",
+                    ckpt.head_commit_sha,
+                    ckpt.tree_hash,
+                    ckpt.changed_files.len()
+                ),
+            );
+        }
+        res
+    }
+
+    /// Reads the exact immutable diff & changed file list between `base_commit_sha` and
+    /// `head_commit_sha` from the shared repository object store (used for blind review).
+    pub fn read_checkpoint_diff(
+        &self,
+        repo_dir: &Path,
+        base_commit_sha: &str,
+        head_commit_sha: &str,
+    ) -> Result<(String, Vec<String>), ManagedGitError> {
+        verify_git_version(&self.git_binary)?;
+        preflight_check_repo_git_config(repo_dir, false)?;
+        let hardening_dir = self
+            .ipc_base_dir
+            .join(format!("ckpt-diff-{}", Uuid::new_v4().simple()));
+        let hardening = ManagedGitHardening::prepare(&hardening_dir, self.deny_binary.clone())?;
+        let res = (|| {
+            let repo_str = repo_dir.to_string_lossy().into_owned();
+            let patch = self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &repo_str,
+                    "diff",
+                    "--no-ext-diff",
+                    "--binary",
+                    base_commit_sha,
+                    head_commit_sha,
+                ],
+            )?;
+            let names_raw = self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &repo_str,
+                    "diff",
+                    "--no-ext-diff",
+                    "--name-only",
+                    base_commit_sha,
+                    head_commit_sha,
+                ],
+            )?;
+            let files = names_raw
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            Ok((patch, files))
+        })();
+        let _ = fs::remove_dir_all(&hardening_dir);
+        res
+    }
+
+    /// Removes an existing independent worktree under OS file lock so a subsequent test/review
+    /// round can materialize a clean worktree at the latest checkpoint commit & tree hash.
+    pub fn remove_worktree(
+        &self,
+        repo_dir: &Path,
+        lock_path: &Path,
+        task_id: &str,
+        run_id: &str,
+        worktree_dir: &Path,
+    ) -> Result<(), ManagedGitError> {
+        if !worktree_dir.exists() {
+            return Ok(());
+        }
+        verify_git_version(&self.git_binary)?;
+        let _lock = RepoFileLock::acquire(lock_path, task_id, run_id)?;
+        let hardening_dir = self
+            .ipc_base_dir
+            .join(format!("wt-rm-{}", Uuid::new_v4().simple()));
+        let hardening = ManagedGitHardening::prepare(&hardening_dir, self.deny_binary.clone())?;
+        let _ = self.run_local_hardened_git(
+            &hardening,
+            &[
+                "-C",
+                &repo_dir.to_string_lossy(),
+                "worktree",
+                "remove",
+                "--force",
+                &worktree_dir.to_string_lossy(),
+            ],
+        );
+        let _ = self.run_local_hardened_git(
+            &hardening,
+            &["-C", &repo_dir.to_string_lossy(), "worktree", "prune"],
+        );
+        let _ = fs::remove_dir_all(&hardening_dir);
+        if worktree_dir.exists() {
+            let _ = fs::remove_dir_all(worktree_dir);
+        }
+        Ok(())
+    }
+
+    /// Single integration entry point (01 §4, 03 §2): verifies `expected_commit_sha` and
+    /// `expected_tree_hash` under `RepoFileLock` and updates `refs/heads/<branch_name>`.
+    /// Callers MUST run `ControlledPointMonitor::recheck(..., PreIntegrate)` before invoking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_checkpoint_to_branch(
+        &self,
+        repo_dir: &Path,
+        lock_path: &Path,
+        task_id: &str,
+        run_id: &str,
+        branch_name: &str,
+        expected_commit_sha: &str,
+        expected_tree_hash: &str,
+    ) -> Result<String, ManagedGitError> {
+        verify_git_version(&self.git_binary)?;
+        let normalized_branch = normalize_and_validate_remote_branch(
+            branch_name,
+            &if branch_name.starts_with("refs/heads/") {
+                branch_name.to_string()
+            } else {
+                format!("refs/heads/{branch_name}")
+            },
+        )?;
+        let _lock = RepoFileLock::acquire(lock_path, task_id, run_id)?;
+        preflight_check_repo_git_config(repo_dir, false)?;
+        self.ensure_worktree_clean(repo_dir)?;
+
+        let hardening_dir = self
+            .ipc_base_dir
+            .join(format!("wt-int-{}", Uuid::new_v4().simple()));
+        let hardening = ManagedGitHardening::prepare(&hardening_dir, self.deny_binary.clone())?;
+        let res = (|| {
+            let repo_str = repo_dir.to_string_lossy().into_owned();
+            let resolved_commit = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &[
+                        "-C",
+                        &repo_str,
+                        "rev-parse",
+                        "--verify",
+                        &format!("{expected_commit_sha}^{{commit}}"),
+                    ],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            if resolved_commit != expected_commit_sha {
+                return Err(ManagedGitError::GitCommandFailed {
+                    code: Some(1),
+                    stderr: format!(
+                        "integration commit mismatch: '{resolved_commit}' != '{expected_commit_sha}'"
+                    ),
+                });
+            }
+            let resolved_tree = self
+                .run_local_hardened_git(
+                    &hardening,
+                    &[
+                        "-C",
+                        &repo_str,
+                        "rev-parse",
+                        "--verify",
+                        &format!("{expected_commit_sha}^{{tree}}"),
+                    ],
+                )?
+                .trim()
+                .to_ascii_lowercase();
+            if resolved_tree != expected_tree_hash {
+                return Err(ManagedGitError::GitCommandFailed {
+                    code: Some(1),
+                    stderr: format!(
+                        "integration tree hash mismatch: '{resolved_tree}' != '{expected_tree_hash}'"
+                    ),
+                });
+            }
+            self.run_local_hardened_git(
+                &hardening,
+                &[
+                    "-C",
+                    &repo_str,
+                    "update-ref",
+                    &normalized_branch,
+                    &resolved_commit,
+                ],
+            )?;
+            Ok(normalized_branch.clone())
+        })();
+        let _ = fs::remove_dir_all(&hardening_dir);
+
+        if let Ok(ref target_ref) = res {
+            self.record_audit(
+                ManagedGitAuditKind::CheckpointIntegrated,
+                "local",
+                None,
+                Some(run_id),
+                None,
+                None,
+                format!("integrated commit {expected_commit_sha} (tree {expected_tree_hash}) into {target_ref}"),
+            );
+        }
+        res
     }
 
     /// Pushes a branch using a `RepositoryAction::Write` grant and single-use human confirmation

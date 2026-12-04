@@ -592,4 +592,20 @@ impl LocalKnowledgeStore {
     pub fn latest_server_quota(&self) -> Result<Option<SnippetQuotaSnapshot>, KnowledgeError> {
         self.with_store_lock(|| Ok(self.load_cache()?.latest_server_quota))
     }
+
+    /// Clears a local suspension flag (e.g., when authoritative cloud ledger allows access).
+    pub fn clear_suspension(
+        &self,
+        account_id: &str,
+        project_id: &str,
+    ) -> Result<(), KnowledgeError> {
+        self.with_store_lock(|| {
+            let mut ledger = self.load_ledger()?;
+            let key = format!("{account_id}::{project_id}");
+            if ledger.suspended_accounts.remove(&key).is_some() {
+                self.save_ledger(&ledger)?;
+            }
+            Ok(())
+        })
+    }
 }

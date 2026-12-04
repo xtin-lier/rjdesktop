@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 
@@ -25,6 +26,8 @@ _ACCOUNT_PROJECTS: dict[str, list[dict[str, Any]]] = {
                 "knowledge.search",
                 "knowledge.source_snippet.read",
                 "repository.checkout",
+                "repository.write",
+                "environment.deploy",
             ],
             "approval_mode_ceiling": "auto",
             "external_network_enabled": True,
@@ -335,6 +338,12 @@ def put_mode_config(payload: dict[str, Any]) -> dict:
     return updated
 
 
+_WORKFLOW_TEMPLATE_VERSIONS: dict[str, str] = {
+    "wtv-bid-mutual-review-1.0.0": "published",
+    "wtv-market-parallel-synth-1.0.0": "published",
+}
+
+
 @app.post("/desktop/v1/runs/authorize")
 def authorize_run(payload: dict[str, Any]) -> dict:
     project_id = payload.get("project_id", "proj-demo-1")
@@ -345,11 +354,27 @@ def authorize_run(payload: dict[str, Any]) -> dict:
     approval_mode = str(payload.get("approval_mode", "manual")).lower()
     role_version_id = payload.get("role_version_id")
     local_role_hash = payload.get("local_role_hash")
+    workflow_template_version_id = payload.get("workflow_template_version_id")
     is_research_class = bool(payload.get("is_research_class", False))
     requested_caps = list(payload.get("requested_capabilities", []))
 
     if not mode_config_revision:
         raise HTTPException(status_code=400, detail="missing_mode_config_revision")
+
+    if workflow_template_version_id is not None:
+        tpl_ver = str(workflow_template_version_id).strip()
+        if not tpl_ver or _WORKFLOW_TEMPLATE_VERSIONS.get(tpl_ver) != "published":
+            raise HTTPException(
+                status_code=403,
+                detail=f"workflow_template_invalid_or_revoked: {workflow_template_version_id}",
+            )
+
+    # 06 §7.2: custom orchestration never opens environment.deploy.
+    if mode == "custom" and "environment.deploy" in requested_caps:
+        raise HTTPException(
+            status_code=403,
+            detail="custom_mode_deploy_forbidden: environment.deploy is not allowed in custom mode (06 §7.2)",
+        )
 
     # 06 §8 CLI layer: Hermes forbidden in ops mode or with deploy/repo_write.
     if cli == "hermes" and mode == "ops":
@@ -363,11 +388,16 @@ def authorize_run(payload: dict[str, Any]) -> dict:
             detail="dual_layer_rule_violation: Hermes cannot obtain deploy or repository.write (06 §8)",
         )
 
-    # 06 §8 Role layer: research_class cannot obtain deploy or repository.write.
+    # 06 §8 Role layer: research-class cannot enter ops mode or obtain deploy or repository.write.
     role_is_research = is_research_class or (
         isinstance(role_version_id, str)
         and any(role_version_id.startswith(f"rv-{r.removeprefix('r-')}") for r in _RESEARCH_CLASS_ROLES)
     )
+    if role_is_research and mode == "ops":
+        raise HTTPException(
+            status_code=403,
+            detail="dual_layer_rule_violation: research-class role is forbidden in ops mode (06 §8)",
+        )
     if role_is_research and any(c in {"environment.deploy", "repository.write"} for c in requested_caps):
         raise HTTPException(
             status_code=403,
@@ -392,11 +422,17 @@ def authorize_run(payload: dict[str, Any]) -> dict:
         raise HTTPException(status_code=400, detail="missing_role_version_id_or_local_role_hash")
 
     granted = list(proj["capabilities"]) if proj else ["knowledge.search"]
+    if cli == "hermes" or role_is_research:
+        granted = [c for c in granted if c not in {"environment.deploy", "repository.write"}]
+    if mode != "ops":
+        granted = [c for c in granted if c != "environment.deploy"]
+    if mode == "test":
+        granted = [c for c in granted if c != "repository.write"]
     if "model.invoke" not in granted:
         granted.append("model.invoke")
 
     return {
-        "run_id": f"run-{payload.get('task_id', '1')}",
+        "run_id": f"run-{payload.get('task_id', '1')}-{uuid4().hex[:8]}",
         "run_inference_token": "mock-run-inference-token",
         "expires_at": datetime.now(timezone.utc).isoformat(),
         "catalog_revision": "cat-rev-1",
@@ -456,11 +492,28 @@ def admin_mock_reset_knowledge() -> dict:
 
 
 @app.post("/desktop/v1/repositories/checkout-grants")
-def checkout_grants(payload: dict[str, Any]) -> dict:
+def checkout_grants(
+    payload: dict[str, Any],
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+) -> dict:
+    project_id = str(payload.get("project_id", ""))
+    action = str(payload.get("action", "checkout")).lower()
+    if action not in {"checkout", "write"}:
+        raise HTTPException(status_code=400, detail=f"invalid_repository_action: {action}")
+    proj = _find_project_for_account(account.account_id, project_id)
+    if proj is None:
+        raise HTTPException(status_code=403, detail=f"project_not_authorized: {project_id}")
+    required_cap = "repository.checkout" if action == "checkout" else "repository.write"
+    if required_cap not in proj.get("capabilities", []):
+        raise HTTPException(status_code=403, detail=f"missing_capability: {required_cap}")
+    if not proj.get("gitlab_instance_id") or not proj.get("canonical_repo_https_url"):
+        raise HTTPException(status_code=400, detail="project_has_no_registered_repository")
     return {
-        "grant_id": "grant-1",
-        "action": payload.get("action", "checkout"),
-        "expires_at": datetime.now(timezone.utc).isoformat(),
+        "grant_id": f"grant-{uuid4().hex[:10]}",
+        "action": action,
+        "gitlab_instance_id": proj["gitlab_instance_id"],
+        "canonical_repo_https_url": proj["canonical_repo_https_url"],
+        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(),
     }
 
 
@@ -539,7 +592,25 @@ def market_extensions(
             "latest_version": "1.0.0",
             "origin": "preset",
             "tags": ["research"],
-        }
+        },
+        {
+            "extension_id": "wt-bid-mutual-review",
+            "category": "workflow_template",
+            "name": "标书编写 + 独立审查互审交付",
+            "description": "标书编写师与标书审查师互审模板（仅引用角色 ID + 版本）",
+            "latest_version": "1.0.0",
+            "origin": "preset",
+            "tags": ["writing", "review"],
+        },
+        {
+            "extension_id": "wt-market-parallel-synth",
+            "category": "workflow_template",
+            "name": "市场调研 + 响应并行分析模板",
+            "description": "市场调研专家与技术响应并行分析模板",
+            "latest_version": "1.0.0",
+            "origin": "preset",
+            "tags": ["parallel", "research"],
+        },
     ]
     if category:
         items = [i for i in items if i["category"] == category]

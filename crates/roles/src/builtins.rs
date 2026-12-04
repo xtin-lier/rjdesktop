@@ -8,15 +8,107 @@ use uuid::Uuid;
 
 use crate::error::RoleError;
 use crate::types::{
-    canonical_sha256, CollaborationPolicy, CollaborationPosition, CompletionCriterion,
-    CrossTaskMemoryPolicy, ExportFormat, FileWriteScope, McpToolWhitelistEntry, ModeConfig,
-    ModeRoleAssignment, ModelCatalogEntry, ModelRequirements, NetworkPolicy, OutputDefinition,
-    RoleApprovalStatus, RoleBundle, RoleDefinition, RoleGuidanceLayer, RoleMetadataLayer,
-    RoleOrigin, RolePermissionLayer, RoleReviewChecklistItem, RoleShellPolicy, RoleSource,
-    RoleTestCase, RoleVersion, RoleVersionContent, RoleWorkStep, RoleWorkflowLayer, SkillRef,
-    TaskMode, CAP_ENVIRONMENT_DEPLOY, CAP_KNOWLEDGE_READ, CAP_KNOWLEDGE_SOURCE_SNIPPET_READ,
-    CAP_REPOSITORY_CHECKOUT, CAP_REPOSITORY_WRITE, CAP_WEB_SEARCH,
+    canonical_sha256, skill_content_sha256, CollaborationPolicy, CollaborationPosition,
+    CompletionCriterion, CrossTaskMemoryPolicy, ExportFormat, FileWriteScope, LockedSkillContent,
+    McpToolWhitelistEntry, ModeConfig, ModeRoleAssignment, ModelCatalogEntry, ModelRequirements,
+    NetworkPolicy, OutputDefinition, RoleApprovalStatus, RoleBundle, RoleDefinition,
+    RoleGuidanceLayer, RoleMetadataLayer, RoleOrigin, RolePermissionLayer, RoleReviewChecklistItem,
+    RoleShellPolicy, RoleSource, RoleTestCase, RoleVersion, RoleVersionContent, RoleWorkStep,
+    RoleWorkflowLayer, SkillRef, TaskMode, CAP_ENVIRONMENT_DEPLOY, CAP_KNOWLEDGE_READ,
+    CAP_KNOWLEDGE_SOURCE_SNIPPET_READ, CAP_REPOSITORY_CHECKOUT, CAP_REPOSITORY_WRITE,
+    CAP_WEB_SEARCH,
 };
+
+pub const BUILTIN_RESEARCH_SPEC_SKILL_MD: &str = "---\nname: research-report-spec\ndescription: Structured citation and evidence-gap rules.\n---\nEvery claim requires an inline source ID; list missing evidence explicitly.\n";
+
+/// Registry of verified locked Skill sources (builtins + workspace content-addressed extensions).
+#[derive(Debug, Clone, Default)]
+pub struct LockedSkillRegistry {
+    entries: BTreeMap<(String, String), LockedSkillContent>,
+}
+
+impl LockedSkillRegistry {
+    pub fn empty() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_builtins() -> Self {
+        let mut reg = Self::empty();
+        reg.insert(LockedSkillContent {
+            skill_id: "skill-research-spec".into(),
+            name: "research-report-spec".into(),
+            version: "2.1.0".into(),
+            content_sha256: skill_content_sha256(BUILTIN_RESEARCH_SPEC_SKILL_MD),
+            skill_md: BUILTIN_RESEARCH_SPEC_SKILL_MD.into(),
+        });
+        reg
+    }
+
+    /// Loads locked extension skills from `<workspace>/.rjdesktop/<account_id>/extensions/<id>@<ver>+<hash>/SKILL.md`.
+    pub fn with_workspace_extensions(
+        workspace_root: &Path,
+        account_id: &str,
+    ) -> Result<Self, RoleError> {
+        let mut reg = Self::with_builtins();
+        let ext_root = workspace_root
+            .join(".rjdesktop")
+            .join(account_id)
+            .join("extensions");
+        if !ext_root.is_dir() {
+            return Ok(reg);
+        }
+        for entry in fs::read_dir(&ext_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((id_ver, declared_hash)) = dir_name.split_once('+') else {
+                continue;
+            };
+            let Some((skill_id, version)) = id_ver.split_once('@') else {
+                continue;
+            };
+            let skill_md_path = path.join("SKILL.md");
+            if !skill_md_path.is_file() {
+                continue;
+            }
+            let skill_md = fs::read_to_string(&skill_md_path)?;
+            let name = skill_md
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("name:")
+                        .map(|rest| rest.trim().to_string())
+                })
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| skill_id.to_string());
+            reg.insert(LockedSkillContent {
+                skill_id: skill_id.to_string(),
+                name,
+                version: version.to_string(),
+                content_sha256: declared_hash.to_string(),
+                skill_md,
+            });
+        }
+        Ok(reg)
+    }
+
+    pub fn insert(&mut self, item: LockedSkillContent) {
+        self.entries
+            .insert((item.skill_id.clone(), item.version.clone()), item);
+    }
+
+    pub fn get(&self, skill_id: &str, version: &str) -> Option<&LockedSkillContent> {
+        self.entries
+            .get(&(skill_id.to_string(), version.to_string()))
+    }
+}
 
 fn build_version(
     role_id: &str,
@@ -107,8 +199,8 @@ fn make_researcher() -> RoleBundle {
                 skill_id: "skill-research-spec".into(),
                 name: "research-report-spec".into(),
                 version: "2.1.0".into(),
-                content_sha256: "sha256-research-report-spec-210".into(),
-                instruction_body: "---\nname: research-report-spec\ndescription: Structured citation and evidence-gap rules.\n---\nEvery claim requires an inline source ID; list missing evidence explicitly.\n".into(),
+                content_sha256: skill_content_sha256(BUILTIN_RESEARCH_SPEC_SKILL_MD),
+                instruction_body: BUILTIN_RESEARCH_SPEC_SKILL_MD.into(),
             }],
             default_knowledge_sources: vec!["项目知识库".into()],
         },

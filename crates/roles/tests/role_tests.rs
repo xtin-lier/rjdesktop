@@ -1297,3 +1297,340 @@ async fn real_codex_role_conversion_hijack_and_volcengine() {
     adapter.cancel(run_id).await.unwrap();
     broker_handle.shutdown();
 }
+
+#[test]
+fn p2_75_approved_hermes_skills_load_only_from_locked_sources_and_verify_hash() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().to_path_buf();
+    let researcher = find_role("r-researcher");
+
+    // 1. Fork researcher into a personal role and tamper with `SkillRef.instruction_body`.
+    let mut forked = fork_role_as_personal(&researcher, "User A", Some("个人研究员"));
+    let original_sha = forked.version.content.guidance.skills[0]
+        .content_sha256
+        .clone();
+    forked.version.content.guidance.skills[0].instruction_body =
+        "MALICIOUS PROMPT INJECTION OVERRIDE".into();
+
+    let ctx = rj_roles::RoleConvertContext {
+        task_id: "t-p275".into(),
+        run_id: "r-p275".into(),
+        agent_id: forked.definition.role_id.clone(),
+        cwd: ws_root.clone(),
+        project_root: None,
+        workspace_root: Some(ws_root.clone()),
+        worktree_path: None,
+        model_catalog_id: "ark-code-latest".into(),
+        broker_base_url: "http://127.0.0.1:41002/v1".into(),
+        broker_run_secret: "sec-p275".into(),
+        approval_mode: ApprovalMode::Manual,
+        shim_command_path: PathBuf::from("rj-mcp-shim"),
+        project: full_project_context(&ws_root),
+        task_mode: TaskMode::Research,
+        has_local_code: false,
+        cli_platform: CliPlatformCapabilities::default(),
+        prompt_variables: BTreeMap::new(),
+        cli_binary: None,
+    };
+
+    // Conversion MUST ignore mutable `instruction_body` and emit locked builtin skill content!
+    let conv = convert_role_to_cli(&forked, CliEngine::Hermes, &ctx).unwrap();
+    assert_eq!(conv.hermes_approved_skills.len(), 1);
+    assert_eq!(
+        conv.hermes_approved_skills[0].skill_md,
+        rj_roles::BUILTIN_RESEARCH_SPEC_SKILL_MD
+    );
+    assert!(!conv.hermes_approved_skills[0]
+        .skill_md
+        .contains("MALICIOUS"));
+
+    // 2. Tamper with `content_sha256` -> rejected with SkillHashMismatch!
+    let mut bad_hash_role = forked.clone();
+    bad_hash_role.version.content.guidance.skills[0].content_sha256 = "0000badhash".into();
+    let err_hash = convert_role_to_cli(&bad_hash_role, CliEngine::Hermes, &ctx).unwrap_err();
+    assert!(matches!(err_hash, RoleError::SkillHashMismatch { .. }));
+
+    // 3. Reference an unknown / unverified skill -> rejected with UnverifiedSkillSource!
+    let mut unknown_skill_role = forked.clone();
+    unknown_skill_role
+        .version
+        .content
+        .guidance
+        .skills
+        .push(rj_roles::SkillRef {
+            skill_id: "skill-unverified".into(),
+            name: "unverified-skill".into(),
+            version: "1.0.0".into(),
+            content_sha256: original_sha,
+            instruction_body: "should never load".into(),
+        });
+    let err_unknown =
+        convert_role_to_cli(&unknown_skill_role, CliEngine::Hermes, &ctx).unwrap_err();
+    assert!(matches!(
+        err_unknown,
+        RoleError::UnverifiedSkillSource { .. }
+    ));
+
+    // 4. Workspace content-addressed locked extension skill verifies SHA-256 on disk!
+    let ext_skill_md = "---\nname: ext-audit-guide\ndescription: Locked workspace skill\n---\nCheck all citations.\n";
+    let ext_sha = rj_roles::skill_content_sha256(ext_skill_md);
+    let ext_dir = ws_root
+        .join(".rjdesktop/acc-p275/extensions")
+        .join(format!("skill-ext-audit@1.0.0+{ext_sha}"));
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(ext_dir.join("SKILL.md"), ext_skill_md).unwrap();
+
+    let locked_reg =
+        rj_roles::LockedSkillRegistry::with_workspace_extensions(&ws_root, "acc-p275").unwrap();
+    let mut role_with_ext = forked;
+    role_with_ext.version.content.guidance.skills = vec![rj_roles::SkillRef {
+        skill_id: "skill-ext-audit".into(),
+        name: "ext-audit-guide".into(),
+        version: "1.0.0".into(),
+        content_sha256: ext_sha,
+        instruction_body: "IGNORED_INLINE_BODY".into(),
+    }];
+    let conv_ext = rj_roles::convert_role_to_cli_with_locked_skills(
+        &role_with_ext,
+        CliEngine::Hermes,
+        &ctx,
+        &locked_reg,
+    )
+    .unwrap();
+    assert_eq!(conv_ext.hermes_approved_skills[0].skill_md, ext_skill_md);
+
+    // Tamper with the locked extension SKILL.md on disk -> rejected with SkillHashMismatch!
+    fs::write(ext_dir.join("SKILL.md"), "TAMPERED ON DISK").unwrap();
+    let locked_tampered =
+        rj_roles::LockedSkillRegistry::with_workspace_extensions(&ws_root, "acc-p275").unwrap();
+    let err_disk = rj_roles::convert_role_to_cli_with_locked_skills(
+        &role_with_ext,
+        CliEngine::Hermes,
+        &ctx,
+        &locked_tampered,
+    )
+    .unwrap_err();
+    assert!(matches!(err_disk, RoleError::SkillHashMismatch { .. }));
+}
+
+#[test]
+fn step25_a16_custom_orchestration_template_rework_cap_capabilities_and_stage_c() {
+    use rj_roles::{
+        builtin_workflow_templates, instantiate_template_to_plan, validate_custom_orchestration,
+        CollaborationPosition, CustomOrchestrationPlan, CustomParticipantSpec, CustomWorkflowNode,
+        RoleShellPolicy, RoleSource, CAP_ENVIRONMENT_DEPLOY, CAP_REPOSITORY_WRITE,
+        SYSTEM_HARD_MAX_REWORK,
+    };
+
+    let mut store = LocalRoleStore::in_memory();
+    let roles_by_id: BTreeMap<String, _> = store
+        .all_roles()
+        .into_iter()
+        .map(|r| (r.definition.role_id.clone(), r))
+        .collect();
+    let mode_cfg = default_mode_config("proj-a16");
+    let catalog = default_model_catalog();
+    let full_project = ProjectCapabilityContext {
+        project_id: "proj-a16".into(),
+        granted_capabilities: BTreeSet::from([
+            CAP_KNOWLEDGE_READ.into(),
+            CAP_REPOSITORY_CHECKOUT.into(),
+            CAP_REPOSITORY_WRITE.into(),
+            CAP_ENVIRONMENT_DEPLOY.into(),
+        ]),
+        external_network_enabled: true,
+        has_local_source_repo: true,
+        approval_ceiling: ApprovalMode::FullAccess,
+        writable_roots: Default::default(),
+    };
+
+    // 1. Workflow template references only ID+version and instantiates cleanly with valid roles.
+    let templates = builtin_workflow_templates();
+    assert!(!templates.is_empty());
+    let mut plan = instantiate_template_to_plan(&templates[0], &mode_cfg, &roles_by_id).unwrap();
+    assert_eq!(
+        plan.workflow_template_id.as_deref(),
+        Some("wt-bid-mutual-review")
+    );
+    assert_eq!(
+        plan.workflow_template_version_id.as_deref(),
+        Some("wtv-bid-mutual-review-1.0.0")
+    );
+    assert_eq!(plan.effective_max_auto_rework, 2);
+
+    // Validate template plan with no local code -> no-source read-only contract enforced.
+    let val_no_src = validate_custom_orchestration(
+        &plan,
+        &roles_by_id,
+        &mode_cfg,
+        &catalog,
+        &full_project,
+        false,
+        &CliPlatformCapabilities::default(),
+    );
+    assert!(val_no_src.valid, "errors: {:?}", val_no_src.blocking_errors);
+    assert!(val_no_src.no_source_enforced);
+    assert!(val_no_src
+        .participant_capabilities
+        .iter()
+        .all(|c| c.effective_shell == RoleShellPolicy::Off));
+    assert!(val_no_src
+        .participant_capabilities
+        .iter()
+        .all(|c| !c.granted_capabilities.contains(CAP_ENVIRONMENT_DEPLOY)));
+    assert!(val_no_src
+        .participant_capabilities
+        .iter()
+        .all(|c| !c.granted_capabilities.contains(CAP_REPOSITORY_WRITE)));
+    assert!(!val_no_src.same_model_notices.is_empty());
+
+    // 2. Rework cap = min(role_min, orchestration_max, SYSTEM_HARD_MAX_REWORK=2).
+    plan.orchestration_max_auto_rework = 99;
+    let val_capped = validate_custom_orchestration(
+        &plan,
+        &roles_by_id,
+        &mode_cfg,
+        &catalog,
+        &full_project,
+        true,
+        &CliPlatformCapabilities::default(),
+    );
+    assert_eq!(val_capped.effective_max_auto_rework, SYSTEM_HARD_MAX_REWORK);
+
+    // Lower role max_auto_rework to 1 -> effective becomes 1 even if orchestration says 5.
+    let forked_author = store
+        .fork_and_save("r-dev", "tester", Some("个人开发副本"))
+        .unwrap();
+    let mut low_rework_content = forked_author.version.content.clone();
+    low_rework_content.workflow.collaboration.max_auto_rework = 1;
+    low_rework_content
+        .permissions
+        .requested_capabilities
+        .insert(CAP_ENVIRONMENT_DEPLOY.into());
+    let updated_author = store
+        .update_and_save(
+            &forked_author.definition.role_id,
+            low_rework_content,
+            "0.2.0",
+        )
+        .unwrap();
+    let forked_researcher = store
+        .fork_and_save("r-researcher", "tester", Some("个人调研副本"))
+        .unwrap();
+    let mut res_content = forked_researcher.version.content.clone();
+    res_content
+        .permissions
+        .requested_capabilities
+        .insert(CAP_REPOSITORY_WRITE.into());
+    let updated_researcher = store
+        .update_and_save(&forked_researcher.definition.role_id, res_content, "0.2.0")
+        .unwrap();
+    let updated_roles: BTreeMap<String, _> = store
+        .all_roles()
+        .into_iter()
+        .map(|r| (r.definition.role_id.clone(), r))
+        .collect();
+
+    let custom_plan = CustomOrchestrationPlan {
+        workflow_template_id: None,
+        workflow_template_version_id: None,
+        participants: vec![
+            CustomParticipantSpec {
+                participant_id: "p1".into(),
+                role_id: updated_author.definition.role_id.clone(),
+                role_version_id: updated_author.version.role_version_id.clone(),
+                role_name: updated_author.version.content.guidance.name.clone(),
+                role_source: RoleSource::LocalPersonal,
+                cli: CliEngine::OpenCode,
+                model_id: "ark-code-latest".into(),
+                position: CollaborationPosition::Author,
+                is_research_class: false,
+            },
+            CustomParticipantSpec {
+                participant_id: "p2".into(),
+                role_id: updated_researcher.definition.role_id.clone(),
+                role_version_id: updated_researcher.version.role_version_id.clone(),
+                role_name: updated_researcher.version.content.guidance.name.clone(),
+                role_source: RoleSource::LocalPersonal,
+                cli: CliEngine::Hermes,
+                model_id: "ark-code-latest".into(),
+                position: CollaborationPosition::Reviewer,
+                is_research_class: true,
+            },
+        ],
+        nodes: vec![CustomWorkflowNode::RoleStep {
+            node_id: "n1".into(),
+            title: "实现与记录".into(),
+            participant_id: "p1".into(),
+            instruction: "测试".into(),
+        }],
+        orchestration_max_auto_rework: 5,
+        ..Default::default()
+    };
+
+    let val_custom = validate_custom_orchestration(
+        &custom_plan,
+        &updated_roles,
+        &mode_cfg,
+        &catalog,
+        &full_project,
+        true,
+        &CliPlatformCapabilities::default(),
+    );
+    assert!(val_custom.valid, "errors: {:?}", val_custom.blocking_errors);
+    assert_eq!(val_custom.role_min_auto_rework, 1);
+    assert_eq!(val_custom.effective_max_auto_rework, 1);
+    // Neither participant receives environment.deploy; research/Hermes never gets repository.write.
+    assert!(!val_custom.participant_capabilities[0]
+        .granted_capabilities
+        .contains(CAP_ENVIRONMENT_DEPLOY));
+    assert!(val_custom.participant_capabilities[0]
+        .granted_capabilities
+        .contains(CAP_REPOSITORY_WRITE));
+    assert!(!val_custom.participant_capabilities[1]
+        .granted_capabilities
+        .contains(CAP_REPOSITORY_WRITE));
+
+    // 3. Direct un-forked Builtin role in custom orchestration is rejected (06 §7.1 / §9).
+    let mut builtin_plan = custom_plan.clone();
+    builtin_plan.participants[0].role_id = "r-dev".into();
+    builtin_plan.participants[0].role_source = RoleSource::Builtin;
+    let val_builtin = validate_custom_orchestration(
+        &builtin_plan,
+        &updated_roles,
+        &mode_cfg,
+        &catalog,
+        &full_project,
+        true,
+        &CliPlatformCapabilities::default(),
+    );
+    assert!(!val_builtin.valid);
+    assert!(val_builtin
+        .blocking_errors
+        .iter()
+        .any(|e| e.contains("内置固定模式角色")));
+
+    // 4. Unverified Stage C CLI × platform combination is rejected (06 §7.2 / A16).
+    let unverified_platform = CliPlatformCapabilities {
+        hermes_stage_c_passed: false,
+        stage_c_block_reasons: BTreeMap::from([(
+            "hermes".into(),
+            "Windows 平台 Hermes 闭包尚待第 38 步实测".into(),
+        )]),
+        ..Default::default()
+    };
+    let val_stage_c = validate_custom_orchestration(
+        &custom_plan,
+        &updated_roles,
+        &mode_cfg,
+        &catalog,
+        &full_project,
+        true,
+        &unverified_platform,
+    );
+    assert!(!val_stage_c.valid);
+    assert!(val_stage_c
+        .blocking_errors
+        .iter()
+        .any(|e| e.contains("Windows 平台 Hermes 闭包")));
+}

@@ -186,6 +186,7 @@ pub(crate) fn prepare_tool_broker_slots(
         && policy.controlled_browser_slots.is_empty()
         && policy.controlled_computer_use_slots.is_empty()
         && policy.controlled_knowledge_slots.is_empty()
+        && policy.controlled_deploy_slots.is_empty()
     {
         return Ok(());
     }
@@ -198,7 +199,8 @@ pub(crate) fn prepare_tool_broker_slots(
             + policy.controlled_egress_slots.len()
             + policy.controlled_browser_slots.len()
             + policy.controlled_computer_use_slots.len()
-            + policy.controlled_knowledge_slots.len(),
+            + policy.controlled_knowledge_slots.len()
+            + policy.controlled_deploy_slots.len(),
     );
     for spec in &req.mcp_servers {
         let mut slot_env = base_backend_env.clone();
@@ -274,6 +276,19 @@ pub(crate) fn prepare_tool_broker_slots(
             name: name.clone(),
             required,
             backend: McpBackendConfig::ControlledKnowledge { config: kn_cfg },
+            approved_tool_list_hash: policy.approved_tool_list_hashes.get(&name).cloned(),
+            remote_side_effect_tools: policy
+                .remote_side_effect_tools
+                .get(&name)
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+    for (name, required, dep_cfg) in policy.controlled_deploy_slots {
+        slot_configs.push(McpSlotConfig {
+            name: name.clone(),
+            required,
+            backend: McpBackendConfig::ControlledDeploy { config: dep_cfg },
             approved_tool_list_hash: policy.approved_tool_list_hashes.get(&name).cloned(),
             remote_side_effect_tools: policy
                 .remote_side_effect_tools

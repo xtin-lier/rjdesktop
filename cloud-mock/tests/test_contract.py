@@ -498,3 +498,158 @@ def test_knowledge_acl_graph_quotas_and_30d_ledger() -> None:
     assert stale_sr.json()["snapshot"]["knowledge_snapshot_id"] == "ks-proj-demo-1-b2d4f01"
 
     assert client.post("/admin/v1/knowledge/mock/reset").status_code == 200
+
+
+def test_repository_checkout_grants_auth_and_capabilities() -> None:
+    payload = {
+        "project_id": "proj-demo-1",
+        "run_id": "run-dev-1",
+        "gitlab_instance_id": "gitlab-corp",
+        "canonical_repo_https_url": "https://gitlab.example.internal/rj/demo.git",
+        "ref": "main",
+        "action": "checkout",
+    }
+    assert client.post("/desktop/v1/repositories/checkout-grants", json=payload).status_code == 401
+
+    h_ro = _login_as("acc-readonly-3")
+    assert (
+        client.post("/desktop/v1/repositories/checkout-grants", headers=h_ro, json=payload).status_code
+        == 403
+    )
+
+    h_demo = _login_as("acc-demo-1")
+    ok_co = client.post("/desktop/v1/repositories/checkout-grants", headers=h_demo, json=payload)
+    assert ok_co.status_code == 200
+    assert ok_co.json()["action"] == "checkout"
+    assert ok_co.json()["grant_id"].startswith("grant-")
+
+    ok_wr = client.post(
+        "/desktop/v1/repositories/checkout-grants",
+        headers=h_demo,
+        json={**payload, "action": "write", "ref": "refs/heads/rj-dev-1"},
+    )
+    assert ok_wr.status_code == 200
+    assert ok_wr.json()["action"] == "write"
+
+
+def test_test_and_ops_run_authorization_boundaries() -> None:
+    # 06 §8: research-class role is forbidden in ops mode even on non-Hermes CLI.
+    bad_ops_research = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-ops-res",
+            "mode": "ops",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-researcher-1.3.0",
+            "cli": "codex",
+            "model_id": "ark-code-latest",
+            "approval_mode": "manual",
+            "is_research_class": True,
+        },
+    )
+    assert bad_ops_research.status_code == 403
+
+    # A07: test mode never receives repository.write or environment.deploy from runs/authorize.
+    test_grant = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-test-1",
+            "mode": "test",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-tester-1.1.0",
+            "cli": "codex",
+            "model_id": "ark-code-latest",
+            "approval_mode": "auto",
+            "requested_capabilities": ["knowledge.read", "repository.checkout"],
+        },
+    )
+    assert test_grant.status_code == 200
+    caps_test = set(test_grant.json()["granted_capabilities"])
+    assert "repository.write" not in caps_test
+    assert "environment.deploy" not in caps_test
+
+    # A08: valid Codex ops role on proj-demo-1 receives environment.deploy.
+    ops_grant = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-ops-1",
+            "mode": "ops",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-ops-1.0.3",
+            "cli": "codex",
+            "model_id": "ark-code-latest",
+            "approval_mode": "manual",
+            "requested_capabilities": ["knowledge.read", "environment.deploy"],
+        },
+    )
+    assert ops_grant.status_code == 200
+    assert "environment.deploy" in ops_grant.json()["granted_capabilities"]
+
+
+def test_custom_orchestration_template_and_deploy_rejection() -> None:
+    tpl_resp = client.get("/desktop/v1/market/extensions", params={"category": "workflow_template"})
+    assert tpl_resp.status_code == 200
+    tpl_ids = {x["extension_id"] for x in tpl_resp.json()["extensions"]}
+    assert "wt-bid-mutual-review" in tpl_ids
+    assert "wt-market-parallel-synth" in tpl_ids
+
+    # A16: custom mode requesting environment.deploy must be rejected 403.
+    bad_custom_deploy = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-cust-1",
+            "mode": "custom",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-bid-1.0.0",
+            "cli": "opencode",
+            "model_id": "ark-code-latest",
+            "approval_mode": "manual",
+            "requested_capabilities": ["knowledge.read", "environment.deploy"],
+        },
+    )
+    assert bad_custom_deploy.status_code == 403
+    assert "custom_mode_deploy_forbidden" in bad_custom_deploy.json()["detail"]
+
+    # 06 §5.3: unknown or revoked workflow_template_version_id must be rejected 403.
+    bad_tpl = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-cust-2",
+            "mode": "custom",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-bid-1.0.0",
+            "workflow_template_version_id": "wtv-revoked-9.9.9",
+            "cli": "hermes",
+            "model_id": "ark-code-latest",
+            "approval_mode": "manual",
+            "requested_capabilities": ["knowledge.read"],
+        },
+    )
+    assert bad_tpl.status_code == 403
+    assert "workflow_template_invalid_or_revoked" in bad_tpl.json()["detail"]
+
+    # Valid published template passes and never includes environment.deploy.
+    ok_tpl = client.post(
+        "/desktop/v1/runs/authorize",
+        json={
+            "project_id": "proj-demo-1",
+            "task_id": "task-cust-3",
+            "mode": "custom",
+            "mode_config_revision": "mc-rev-1",
+            "role_version_id": "rv-bid-1.0.0",
+            "workflow_template_version_id": "wtv-bid-mutual-review-1.0.0",
+            "cli": "hermes",
+            "model_id": "ark-code-latest",
+            "approval_mode": "auto",
+            "requested_capabilities": ["knowledge.read"],
+        },
+    )
+    assert ok_tpl.status_code == 200
+    caps = set(ok_tpl.json()["granted_capabilities"])
+    assert "environment.deploy" not in caps
+    assert "repository.write" not in caps

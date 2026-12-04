@@ -35,6 +35,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::artifact_proxy::ArtifactProxyService;
+use crate::deploy::{
+    DeployExecutionResponse, DeployExecutionStatus, DeployLogResult, DeployMcpConfig,
+    DeployReleaseRequest, DeployStatusResponse, InMemoryDeployConnector, ManagedDeployConnector,
+};
 use crate::error::{RejectionReason, ToolBrokerError};
 use crate::hash::{hash_canonical_json, hash_tools_list_result};
 use crate::ipc::{
@@ -74,6 +78,7 @@ pub struct RunSlotPolicyOverride {
     pub controlled_browser_slots: Vec<(String, bool, BrowserBridgePolicy, BrowserApprovalMode)>,
     pub controlled_computer_use_slots: Vec<(String, bool, ComputerUsePolicy)>,
     pub controlled_knowledge_slots: Vec<(String, bool, KnowledgeMcpConfig)>,
+    pub controlled_deploy_slots: Vec<(String, bool, DeployMcpConfig)>,
     /// Optional per-tool approval semantics keyed by `"{slot_name}.{tool_name}"` or `"{tool_name}"`.
     pub tool_approval_metadata: BTreeMap<String, ToolApprovalMetadata>,
     /// Optional approved canonical hashes for `initialize.instructions` keyed by slot name (05 §2, P2-61).
@@ -209,6 +214,7 @@ pub struct ToolBrokerService {
     allow_without_approval_for_test: bool,
     artifact_proxy: Option<Arc<ArtifactProxyService>>,
     knowledge_client: Option<Arc<KnowledgeClient>>,
+    deploy_connector: Option<Arc<dyn ManagedDeployConnector>>,
 }
 
 impl ToolBroker for ToolBrokerService {
@@ -248,6 +254,7 @@ impl ToolBrokerService {
             allow_without_approval_for_test: false,
             artifact_proxy: None,
             knowledge_client: None,
+            deploy_connector: None,
         }
     }
 
@@ -267,6 +274,7 @@ impl ToolBrokerService {
             allow_without_approval_for_test: true,
             artifact_proxy: None,
             knowledge_client: None,
+            deploy_connector: None,
         }
     }
 
@@ -286,6 +294,7 @@ impl ToolBrokerService {
             allow_without_approval_for_test: false,
             artifact_proxy: None,
             knowledge_client: None,
+            deploy_connector: None,
         }
     }
 
@@ -342,6 +351,244 @@ impl ToolBrokerService {
 
     pub fn knowledge_client(&self) -> Option<&Arc<KnowledgeClient>> {
         self.knowledge_client.as_ref()
+    }
+
+    pub fn with_deploy_connector(mut self, connector: Arc<dyn ManagedDeployConnector>) -> Self {
+        self.deploy_connector = Some(connector);
+        self
+    }
+
+    pub fn deploy_connector(&self) -> Option<&Arc<dyn ManagedDeployConnector>> {
+        self.deploy_connector.as_ref()
+    }
+
+    fn validate_deploy_environment(
+        &self,
+        run_id: &str,
+        environment: &str,
+    ) -> Result<(), ToolBrokerError> {
+        let Ok(rt_arc) = self.get_run_arc(run_id) else {
+            return Ok(());
+        };
+        let Ok(rt) = rt_arc.lock() else {
+            return Err(ToolBrokerError::InvalidConfig(
+                "run runtime lock poisoned".into(),
+            ));
+        };
+        if let Some(slot) = rt.slots.get("rj-ci-deploy") {
+            if let McpBackendConfig::ControlledDeploy { ref config } = slot.backend {
+                if !config.allowed_environments.is_empty()
+                    && !config.allowed_environments.iter().any(|e| e == environment)
+                {
+                    return Err(ToolBrokerError::InvalidConfig(format!(
+                        "environment '{environment}' is not in allowed_environments ({})",
+                        config.allowed_environments.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes read-only log fetch via the managed deploy connector (`rj-ci-deploy.read_logs`),
+    /// enforcing Run registration + `ToolLease` + `ApprovalService` without requiring `environment.deploy`.
+    pub fn controlled_deploy_read_logs(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        environment: &str,
+        service: Option<&str>,
+        limit: usize,
+    ) -> Result<DeployLogResult, ToolBrokerError> {
+        if self.get_run_arc(run_id).is_ok() {
+            self.verify_lease_for_run(run_id)?;
+        }
+        self.validate_deploy_environment(run_id, environment)?;
+        let args = json!({
+            "environment": environment,
+            "service": service,
+            "limit": limit,
+        });
+        if let Err((_code, msg, _)) =
+            self.check_tool_call_authorization(run_id, "rj-ci-deploy", "read_logs", &args)
+        {
+            return Err(ToolBrokerError::InvalidConfig(msg));
+        }
+        let connector = self.deploy_connector.as_ref().ok_or_else(|| {
+            ToolBrokerError::InvalidConfig(
+                "ManagedDeployConnector not configured on ToolBrokerService".into(),
+            )
+        })?;
+        let res = connector
+            .read_logs(project_id, environment, service, limit)
+            .map_err(ToolBrokerError::InvalidConfig)?;
+        self.emit_event(ToolBrokerEvent::ToolCallAllowed {
+            run_id: run_id.to_string(),
+            slot_name: "rj-ci-deploy".to_string(),
+            tool_name: "read_logs".to_string(),
+        });
+        Ok(res)
+    }
+
+    /// Queries actual remote deployment state via `rj-ci-deploy.query_deploy_status` (read-only).
+    pub fn controlled_deploy_query_status(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        environment: &str,
+        release_version: &str,
+        idempotency_key: &str,
+    ) -> Result<DeployStatusResponse, ToolBrokerError> {
+        if self.get_run_arc(run_id).is_ok() {
+            self.verify_lease_for_run(run_id)?;
+        }
+        self.validate_deploy_environment(run_id, environment)?;
+        let args = json!({
+            "environment": environment,
+            "release_version": release_version,
+            "idempotency_key": idempotency_key,
+        });
+        if let Err((_code, msg, _)) =
+            self.check_tool_call_authorization(run_id, "rj-ci-deploy", "query_deploy_status", &args)
+        {
+            return Err(ToolBrokerError::InvalidConfig(msg));
+        }
+        let connector = self.deploy_connector.as_ref().ok_or_else(|| {
+            ToolBrokerError::InvalidConfig(
+                "ManagedDeployConnector not configured on ToolBrokerService".into(),
+            )
+        })?;
+        let res = connector
+            .query_deploy_status(project_id, environment, release_version, idempotency_key)
+            .map_err(ToolBrokerError::InvalidConfig)?;
+        self.emit_event(ToolBrokerEvent::ToolCallAllowed {
+            run_id: run_id.to_string(),
+            slot_name: "rj-ci-deploy".to_string(),
+            tool_name: "query_deploy_status".to_string(),
+        });
+        Ok(res)
+    }
+
+    /// Executes a human-approved deployment via `rj-ci-deploy.deploy_release`, enforcing
+    /// `environment.deploy`, §8 rules, single-use `HumanActionConfirmation`, and `RemoteSideEffectRecord`.
+    pub fn controlled_deploy_release(
+        &self,
+        req: &DeployReleaseRequest,
+        confirmation_id: Option<&str>,
+    ) -> Result<DeployExecutionResponse, ToolBrokerError> {
+        self.execute_deploy_mutation(req, false, confirmation_id)
+    }
+
+    /// Executes a human-approved rollback via `rj-ci-deploy.rollback_release`.
+    pub fn controlled_deploy_rollback(
+        &self,
+        req: &DeployReleaseRequest,
+        confirmation_id: Option<&str>,
+    ) -> Result<DeployExecutionResponse, ToolBrokerError> {
+        self.execute_deploy_mutation(req, true, confirmation_id)
+    }
+
+    fn execute_deploy_mutation(
+        &self,
+        req: &DeployReleaseRequest,
+        is_rollback: bool,
+        confirmation_id: Option<&str>,
+    ) -> Result<DeployExecutionResponse, ToolBrokerError> {
+        if self.get_run_arc(&req.run_id).is_ok() {
+            self.verify_lease_for_run(&req.run_id)?;
+        }
+        self.validate_deploy_environment(&req.run_id, &req.environment)?;
+        let tool_name = if is_rollback {
+            "rollback_release"
+        } else {
+            "deploy_release"
+        };
+        let mut args = json!({
+            "environment": req.environment,
+            "release_version": req.release_version,
+            "idempotency_key": req.idempotency_key,
+            "approval_ticket_id": req.approval_ticket_id,
+        });
+        if let Some(cid) = confirmation_id {
+            args["_rj_confirmation_id"] = json!(cid);
+        }
+        if let Err((_code, msg, _)) =
+            self.check_tool_call_authorization(&req.run_id, "rj-ci-deploy", tool_name, &args)
+        {
+            return Err(ToolBrokerError::InvalidConfig(msg));
+        }
+
+        let connector = self.deploy_connector.as_ref().ok_or_else(|| {
+            ToolBrokerError::InvalidConfig(
+                "ManagedDeployConnector not configured on ToolBrokerService".into(),
+            )
+        })?;
+        let call_id = format!("rse-dep-{}", Uuid::new_v4().simple());
+        if let Ok(rt_arc) = self.get_run_arc(&req.run_id) {
+            if let Ok(mut rt) = rt_arc.lock() {
+                rt.remote_side_effects.push(RemoteSideEffectRecord {
+                    call_id: call_id.clone(),
+                    run_id: req.run_id.clone(),
+                    slot_name: "rj-ci-deploy".to_string(),
+                    tool_name: tool_name.to_string(),
+                    status: RemoteSideEffectStatus::PendingVerification,
+                    detail: format!(
+                        "deploy {}@{} (ticket={}, idem={}) dispatched",
+                        req.environment,
+                        req.release_version,
+                        req.approval_ticket_id,
+                        req.idempotency_key
+                    ),
+                    recorded_at: Utc::now(),
+                });
+            }
+        }
+        self.emit_event(ToolBrokerEvent::RemoteSideEffectPending {
+            run_id: req.run_id.clone(),
+            call_id: call_id.clone(),
+            tool_name: tool_name.to_string(),
+        });
+
+        let exec_res = if is_rollback {
+            connector.rollback_release(req)
+        } else {
+            connector.deploy_release(req)
+        };
+        match exec_res {
+            Ok(resp) => {
+                let target_status = match resp.status {
+                    DeployExecutionStatus::Deployed => RemoteSideEffectStatus::ConfirmedCommitted,
+                    DeployExecutionStatus::RolledBack => RemoteSideEffectStatus::VerifiedRolledBack,
+                    DeployExecutionStatus::TimedOutUnknown => {
+                        RemoteSideEffectStatus::PendingVerification
+                    }
+                    DeployExecutionStatus::Failed => RemoteSideEffectStatus::VerifiedClean,
+                };
+                if self.get_run_arc(&req.run_id).is_ok() {
+                    let _ = self.verify_remote_side_effect(
+                        &req.run_id,
+                        &call_id,
+                        target_status,
+                        resp.detail.clone(),
+                    );
+                }
+                self.emit_event(ToolBrokerEvent::ToolCallAllowed {
+                    run_id: req.run_id.clone(),
+                    slot_name: "rj-ci-deploy".to_string(),
+                    tool_name: tool_name.to_string(),
+                });
+                Ok(resp)
+            }
+            Err(err) => {
+                self.emit_event(ToolBrokerEvent::ToolCallDenied {
+                    run_id: req.run_id.clone(),
+                    slot_name: "rj-ci-deploy".to_string(),
+                    tool_name: tool_name.to_string(),
+                    reason: err.clone(),
+                });
+                Err(ToolBrokerError::InvalidConfig(err))
+            }
+        }
     }
 
     pub fn approval_service(&self) -> Option<&Arc<ApprovalService>> {
@@ -1191,6 +1438,23 @@ impl ToolBrokerService {
                         config,
                         kn_read,
                         kn_write,
+                        cancel_token.clone(),
+                    );
+                    (Box::new(broker_write), Box::new(broker_read))
+                }
+                McpBackendConfig::ControlledDeploy { config } => {
+                    let connector = self
+                        .deploy_connector
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(InMemoryDeployConnector::new()));
+                    let (broker_write, dep_read) = tokio::io::duplex(64 * 1024);
+                    let (dep_write, broker_read) = tokio::io::duplex(64 * 1024);
+                    spawn_controlled_deploy_mcp_task(
+                        run_id.to_string(),
+                        connector,
+                        config,
+                        dep_read,
+                        dep_write,
                         cancel_token.clone(),
                     );
                     (Box::new(broker_write), Box::new(broker_read))
@@ -2607,6 +2871,22 @@ impl ToolBrokerService {
                     .unwrap_or("write")
                     .to_string(),
             },
+            "read_logs" | "query_deploy_status" => ApprovalAction::ManagedRead {
+                detail: format!("{slot_name}.{tool_name}"),
+            },
+            "deploy_release" | "rollback_release" => {
+                let env = args
+                    .get("environment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let ver = args
+                    .get("release_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                ApprovalAction::EnvironmentDeploy {
+                    target: format!("{env}:{ver}"),
+                }
+            }
             _ => {
                 let target_path = meta
                     .path_arg_key
@@ -3696,6 +3976,182 @@ fn spawn_controlled_knowledge_mcp_task(
                                     "jsonrpc": "2.0",
                                     "id": id_val,
                                     "error": { "code": -32601, "message": format!("unknown knowledge tool '{other}'") }
+                                }),
+                            }
+                        }
+                        other => json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": { "code": -32601, "message": format!("method '{other}' not found") }
+                        }),
+                    };
+                    if write_json_line(&mut out_write, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_controlled_deploy_mcp_task(
+    _run_id: String,
+    connector: Arc<dyn ManagedDeployConnector>,
+    config: DeployMcpConfig,
+    in_read: tokio::io::DuplexStream,
+    mut out_write: tokio::io::DuplexStream,
+    cancel_token: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(in_read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            tokio::select! {
+                _ = cancel_token.cancelled() => break,
+                res = reader.read_line(&mut line) => {
+                    let Ok(n) = res else { break; };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let Some(id_val) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": {
+                                    "name": "rj-ci-deploy",
+                                    "version": "1.4.2"
+                                }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "read_logs",
+                                        "description": "Read-only diagnostics log retrieval from managed CI/deploy connector.",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "environment": { "type": "string" },
+                                                "service": { "type": "string" },
+                                                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                                            },
+                                            "required": ["environment"]
+                                        }
+                                    },
+                                    {
+                                        "name": "query_deploy_status",
+                                        "description": "Query actual remote deployment status by environment, release_version, and idempotency_key.",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "environment": { "type": "string" },
+                                                "release_version": { "type": "string" },
+                                                "idempotency_key": { "type": "string" }
+                                            },
+                                            "required": ["environment", "release_version", "idempotency_key"]
+                                        }
+                                    }
+                                ]
+                            }
+                        }),
+                        "tools/call" => {
+                            let tool_name = msg.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                            let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+                            let check_allowed_env = |env: &str| -> Result<(), String> {
+                                if !config.allowed_environments.is_empty()
+                                    && !config.allowed_environments.iter().any(|e| e == env)
+                                {
+                                    Err(format!(
+                                        "environment '{env}' is not in allowed_environments ({})",
+                                        config.allowed_environments.join(", ")
+                                    ))
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            match tool_name {
+                                "read_logs" => {
+                                    let env = args.get("environment").and_then(|v| v.as_str()).unwrap_or("staging");
+                                    let svc = args.get("service").and_then(|v| v.as_str());
+                                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                                    let res = check_allowed_env(env).and_then(|()| {
+                                        connector.read_logs(&config.project_id, env, svc, limit)
+                                    });
+                                    match res {
+                                        Ok(res) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap_or_default() }],
+                                                "isError": false
+                                            }
+                                        }),
+                                        Err(err) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": err }],
+                                                "isError": true
+                                            }
+                                        }),
+                                    }
+                                }
+                                "query_deploy_status" => {
+                                    let env = args.get("environment").and_then(|v| v.as_str()).unwrap_or("");
+                                    let ver = args.get("release_version").and_then(|v| v.as_str()).unwrap_or("");
+                                    let idem = args.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("");
+                                    let res = check_allowed_env(env).and_then(|()| {
+                                        connector.query_deploy_status(&config.project_id, env, ver, idem)
+                                    });
+                                    match res {
+                                        Ok(res) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": serde_json::to_string(&res).unwrap_or_default() }],
+                                                "isError": false
+                                            }
+                                        }),
+                                        Err(err) => json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id_val,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": err }],
+                                                "isError": true
+                                            }
+                                        }),
+                                    }
+                                }
+                                "deploy_release" | "rollback_release" => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("tool '{tool_name}' is not exposed on agent MCP slot; deployment mutations must go through desktop approval ticket workflow")
+                                    }
+                                }),
+                                other => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id_val,
+                                    "error": { "code": -32601, "message": format!("unknown deploy tool '{other}'") }
                                 }),
                             }
                         }

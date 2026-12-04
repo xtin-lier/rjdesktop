@@ -715,6 +715,16 @@ impl AgentAdapter for HermesAdapter {
             self.recheck_monitor
                 .capture_baseline(&req.run_id, recheck_scope.clone())?;
 
+            // P2-69: Wire `$HERMES_HOME` protected directories (`skills`, `config.yaml`, `plugins`,
+            // `hooks`, `memories`, `SOUL.md`) into `ApprovalService::RunRoleGuards` once `HERMES_HOME`
+            // is materialized. (`ControlledPointMonitor` remains primary; string checks are defense-in-depth.)
+            if let Some(approval) = &self.approval_service {
+                let _ = approval.extend_run_forbidden_write_roots(
+                    &req.run_id,
+                    hermes_protected_write_roots(&layout.hermes_home),
+                );
+            }
+
             Ok(PreparedRun {
                 request: req,
                 layout,

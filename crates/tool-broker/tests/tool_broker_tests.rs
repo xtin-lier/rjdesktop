@@ -3373,3 +3373,375 @@ async fn controlled_knowledge_mcp_slot_enforces_snapshot_and_acl() {
     }));
     assert_eq!(snip_denied["data"]["error"]["code"].as_i64(), Some(-32003));
 }
+
+#[test]
+fn step24_controlled_deploy_connector_enforces_approval_confirmation_and_outcome_unknown() {
+    use rj_approval::{
+        ApprovalAction, ApprovalCliEngine, ApprovalMode, ApprovalService,
+        EffectiveCapabilityProfile, HumanActionConfirmation, ProjectApprovalPolicy, RunRoleGuards,
+    };
+    use rj_tool_broker::{
+        DeployExecutionStatus, DeployReleaseRequest, InMemoryDeployConnector, RemoteDeployState,
+    };
+
+    let approval = Arc::new(ApprovalService::new());
+    let connector = Arc::new(InMemoryDeployConnector::default());
+    let tb = ToolBrokerService::new(approval.clone()).with_deploy_connector(connector.clone());
+
+    // Register an Ops task even in FullAccess mode: EnvironmentDeploy is NEVER exempted.
+    approval
+        .register_task(
+            "t-ops-24",
+            ProjectApprovalPolicy {
+                project_id: "proj-ops-24".into(),
+                ceiling: ApprovalMode::FullAccess,
+                default_mode: ApprovalMode::FullAccess,
+                ..Default::default()
+            },
+            Some(ApprovalMode::FullAccess),
+            "ops",
+        )
+        .unwrap();
+
+    // Run 1: Ops agent without `environment.deploy` can still use read_logs,
+    // but is denied deploy_release.
+    approval
+        .attach_run_with_guards(
+            "t-ops-24",
+            "run-ops-ro",
+            ApprovalCliEngine::Codex,
+            EffectiveCapabilityProfile {
+                role_id: "r-ops".into(),
+                cli: ApprovalCliEngine::Codex,
+                granted_capabilities: BTreeSet::from(["knowledge.read".into()]),
+                allow_shell: false,
+                has_verified_os_sandbox: false,
+                sandbox_allows_write: false,
+                allow_network: false,
+                writable_roots: vec![],
+                role_declared_always_confirm_actions: BTreeSet::new(),
+            },
+            RunRoleGuards::default(),
+            false,
+            "ops",
+        )
+        .unwrap();
+
+    let logs = tb
+        .controlled_deploy_read_logs("run-ops-ro", "proj-ops-24", "staging", Some("api"), 10)
+        .expect("read_logs should work without environment.deploy");
+    assert!(!logs.lines.is_empty());
+
+    let deploy_req_ro = DeployReleaseRequest {
+        project_id: "proj-ops-24".into(),
+        task_id: "t-ops-24".into(),
+        run_id: "run-ops-ro".into(),
+        environment: "staging".into(),
+        release_version: "v2.0.0".into(),
+        idempotency_key: "idem-ro-1".into(),
+        rollback_plan: "rollback to v1.0.0".into(),
+        approval_ticket_id: "ticket-ro-1".into(),
+    };
+    let no_cap_err = tb
+        .controlled_deploy_release(&deploy_req_ro, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        no_cap_err.contains("environment.deploy"),
+        "expected missing capability error, got: {no_cap_err}"
+    );
+
+    // Run 2: Ops agent WITH `environment.deploy` in FullAccess STILL requires single-use HumanActionConfirmation.
+    approval
+        .attach_run_with_guards(
+            "t-ops-24",
+            "run-ops-rw",
+            ApprovalCliEngine::Codex,
+            EffectiveCapabilityProfile {
+                role_id: "r-ops".into(),
+                cli: ApprovalCliEngine::Codex,
+                granted_capabilities: BTreeSet::from([
+                    "knowledge.read".into(),
+                    "environment.deploy".into(),
+                ]),
+                allow_shell: false,
+                has_verified_os_sandbox: false,
+                sandbox_allows_write: false,
+                allow_network: false,
+                writable_roots: vec![],
+                role_declared_always_confirm_actions: BTreeSet::new(),
+            },
+            RunRoleGuards::default(),
+            false,
+            "ops",
+        )
+        .unwrap();
+
+    let deploy_req_rw = DeployReleaseRequest {
+        project_id: "proj-ops-24".into(),
+        task_id: "t-ops-24".into(),
+        run_id: "run-ops-rw".into(),
+        environment: "staging".into(),
+        release_version: "v2.0.1".into(),
+        idempotency_key: "idem-rw-timeout".into(),
+        rollback_plan: "rollback to v1.0.0".into(),
+        approval_ticket_id: "ticket-rw-1".into(),
+    };
+    let unconfirmed_err = tb
+        .controlled_deploy_release(&deploy_req_rw, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unconfirmed_err.contains("confirmation") || unconfirmed_err.contains("人类确认"),
+        "expected human confirmation gate in FullAccess mode, got: {unconfirmed_err}"
+    );
+
+    let action = ApprovalAction::EnvironmentDeploy {
+        target: "staging:v2.0.1".into(),
+    };
+    let eval = approval.evaluate_run_action("run-ops-rw", &action).unwrap();
+    let pending = approval
+        .request_human_confirmation("run-ops-rw", &action, &eval)
+        .unwrap();
+    approval
+        .grant_human_confirmation(HumanActionConfirmation {
+            confirmation_id: pending.confirmation_id.clone(),
+            run_id: "run-ops-rw".into(),
+            action_fingerprint: action.fingerprint(),
+            approved: true,
+            approved_by: "user".into(),
+        })
+        .unwrap();
+
+    // Simulate network timeout returning TimedOutUnknown + blocking direct retry on same idempotency_key.
+    connector.simulate_next_timeout("idem-rw-timeout", RemoteDeployState::DeployedActive);
+    let timeout_resp = tb
+        .controlled_deploy_release(&deploy_req_rw, Some(&pending.confirmation_id))
+        .unwrap();
+    assert_eq!(timeout_resp.status, DeployExecutionStatus::TimedOutUnknown);
+
+    // Querying deploy status reveals the remote side actually committed.
+    let status = tb
+        .controlled_deploy_query_status(
+            "run-ops-rw",
+            "proj-ops-24",
+            "staging",
+            "v2.0.1",
+            "idem-rw-timeout",
+        )
+        .unwrap();
+    assert_eq!(status.remote_state, RemoteDeployState::DeployedActive);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_81_ops_agent_deploy_mcp_slot_is_read_only_and_enforces_allowed_environments() {
+    use rj_approval::{
+        ApprovalAction, ApprovalCliEngine, ApprovalMode, ApprovalService,
+        EffectiveCapabilityProfile, HumanActionConfirmation, ProjectApprovalPolicy, RunRoleGuards,
+    };
+    use rj_tool_broker::{DeployMcpConfig, DeployReleaseRequest, InMemoryDeployConnector};
+
+    let root = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let base = root.path();
+    let (_backend_py, driver_py) = write_test_scripts(base);
+    let paths = AccountRuntimePaths::new(base, "acc-tb-ops-p281").unwrap();
+    let env_rt = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+    let run_id = "run-ops-mcp-p281";
+    let layout = env_rt
+        .prepare_run_layout(CliKind::Codex, run_id, None)
+        .unwrap();
+
+    let approval = Arc::new(ApprovalService::new());
+    approval
+        .register_task(
+            "t-ops-p281",
+            ProjectApprovalPolicy {
+                project_id: "proj-ops-p281".into(),
+                ceiling: ApprovalMode::FullAccess,
+                default_mode: ApprovalMode::FullAccess,
+                ..Default::default()
+            },
+            Some(ApprovalMode::FullAccess),
+            "ops",
+        )
+        .unwrap();
+    approval
+        .attach_run_with_guards(
+            "t-ops-p281",
+            run_id,
+            ApprovalCliEngine::Codex,
+            EffectiveCapabilityProfile {
+                role_id: "r-ops".into(),
+                cli: ApprovalCliEngine::Codex,
+                granted_capabilities: BTreeSet::from([
+                    "knowledge.read".into(),
+                    "environment.deploy".into(),
+                ]),
+                allow_shell: false,
+                has_verified_os_sandbox: false,
+                sandbox_allows_write: false,
+                allow_network: false,
+                writable_roots: vec![],
+                role_declared_always_confirm_actions: BTreeSet::new(),
+            },
+            RunRoleGuards::default(),
+            false,
+            "ops",
+        )
+        .unwrap();
+
+    let connector = Arc::new(InMemoryDeployConnector::default());
+    let sup = Arc::new(LocalRunSupervisor::new());
+    let tb = Arc::new(
+        ToolBrokerService::new(approval.clone())
+            .with_shim_binary(shim_bin())
+            .with_deploy_connector(connector),
+    );
+    let _g = RunCleanupGuard {
+        supervisor: sup.clone(),
+        tool_broker: tb.clone(),
+        env_runtime: env_rt.clone(),
+        run_id: run_id.into(),
+    };
+    let prep = tb
+        .prepare_run(
+            &layout,
+            ToolBrokerRunConfig {
+                run_id: run_id.into(),
+                shim_binary: shim_bin(),
+                slots: vec![McpSlotConfig {
+                    name: "rj-ci-deploy".into(),
+                    required: true,
+                    backend: McpBackendConfig::ControlledDeploy {
+                        config: DeployMcpConfig {
+                            project_id: "proj-ops-p281".into(),
+                            task_id: "t-ops-p281".into(),
+                            allowed_environments: vec!["staging".into(), "production".into()],
+                            allow_deploy: false,
+                        },
+                    },
+                    approved_tool_list_hash: None,
+                    remote_side_effect_tools: BTreeSet::new(),
+                }],
+                lease_ttl_secs: 300,
+            },
+        )
+        .unwrap();
+
+    let mut cli = CliDriverHandle::spawn_supervised(&sup, run_id, "t-ops-p281", &driver_py, layout);
+    tb.activate_run(run_id, sup.clone(), None, None).unwrap();
+
+    let slot = &prep.slots[0];
+    cli.call(json!({
+        "op": "spawn_shim",
+        "slot": "rj-ci-deploy",
+        "shim": shim_bin().to_string_lossy(),
+        "endpoint": slot.endpoint,
+        "nonce_file": slot.nonce_file_path.to_string_lossy(),
+    }));
+    let _ = cli.call(json!({"op": "send", "slot": "rj-ci-deploy", "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}}));
+    let list_resp = cli.call(json!({"op": "send", "slot": "rj-ci-deploy", "msg": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}}));
+    wait_for_slot_condition(&tb, run_id, |s| s.first_turn_released).await;
+
+    // 1. Agent-visible `tools/list` must ONLY expose `read_logs` and `query_deploy_status` (no deploy/rollback mutations).
+    let tools = list_resp["data"]["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return tools array");
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(tool_names, vec!["read_logs", "query_deploy_status"]);
+    assert!(!tool_names.contains(&"deploy_release"));
+    assert!(!tool_names.contains(&"rollback_release"));
+
+    // 2. Direct `tools/call` for `deploy_release` or `rollback_release` via Agent MCP slot is rejected.
+    let deploy_call = cli.call(json!({
+        "op": "send",
+        "slot": "rj-ci-deploy",
+        "msg": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "deploy_release",
+                "arguments": {
+                    "environment": "staging",
+                    "release_version": "v9.9.9",
+                    "idempotency_key": "idem-agent-bypass",
+                    "rollback_plan": "none",
+                    "approval_ticket_id": "forged-ticket"
+                }
+            }
+        }
+    }));
+    assert!(
+        deploy_call["data"]["error"].is_object(),
+        "agent MCP deploy_release must be rejected, got: {deploy_call}"
+    );
+
+    // 3. Allowed environment (`staging`) works for `read_logs`, while unlisted environment (`dev-unlisted`) is rejected.
+    let ok_logs = cli.call(json!({
+        "op": "send",
+        "slot": "rj-ci-deploy",
+        "msg": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "read_logs", "arguments": {"environment": "staging"}}
+        }
+    }));
+    assert_eq!(ok_logs["data"]["result"]["isError"].as_bool(), Some(false));
+
+    let bad_env_logs = cli.call(json!({
+        "op": "send",
+        "slot": "rj-ci-deploy",
+        "msg": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "read_logs", "arguments": {"environment": "dev-unlisted"}}
+        }
+    }));
+    assert_eq!(
+        bad_env_logs["data"]["result"]["isError"].as_bool(),
+        Some(true)
+    );
+    assert!(bad_env_logs["data"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("allowed_environments"));
+
+    // 4. `controlled_deploy_release` also rejects environments outside the run's `allowed_environments`.
+    let action = ApprovalAction::EnvironmentDeploy {
+        target: "dev-unlisted:v1.0.0".into(),
+    };
+    let eval = approval.evaluate_run_action(run_id, &action).unwrap();
+    let pending = approval
+        .request_human_confirmation(run_id, &action, &eval)
+        .unwrap();
+    approval
+        .grant_human_confirmation(HumanActionConfirmation {
+            confirmation_id: pending.confirmation_id.clone(),
+            run_id: run_id.into(),
+            action_fingerprint: action.fingerprint(),
+            approved: true,
+            approved_by: "user".into(),
+        })
+        .unwrap();
+    let bad_env_err = tb
+        .controlled_deploy_release(
+            &DeployReleaseRequest {
+                project_id: "proj-ops-p281".into(),
+                task_id: "t-ops-p281".into(),
+                run_id: run_id.into(),
+                environment: "dev-unlisted".into(),
+                release_version: "v1.0.0".into(),
+                idempotency_key: "idem-bad-env".into(),
+                rollback_plan: "rb".into(),
+                approval_ticket_id: "tkt-1".into(),
+            },
+            Some(&pending.confirmation_id),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bad_env_err.contains("allowed_environments"));
+}

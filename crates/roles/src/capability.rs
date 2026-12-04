@@ -36,6 +36,12 @@ pub fn compute_effective_capabilities(
         incompatibility_reasons.push(format!("角色未声明兼容 CLI '{}'", cli_label(cli)));
     }
 
+    // 06 §7.2 / A16: CLI × platform must pass Stage C verification.
+    if let Some(reason) = cli_platform.stage_c_block_reason(cli) {
+        compatible = false;
+        incompatibility_reasons.push(format!("06 §7.2 / A16：{reason}"));
+    }
+
     // 06 §8 CLI layer: Hermes cannot enter Ops mode.
     if cli == CliEngine::Hermes && mode == TaskMode::Ops {
         compatible = false;

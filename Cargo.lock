@@ -3325,13 +3325,21 @@ dependencies = [
 name = "rjdesktop-app"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes",
  "chrono",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "open",
  "reqwest 0.12.28",
  "rj-agent-adapter",
  "rj-approval",
  "rj-artifact-store",
  "rj-auth",
+ "rj-browser-bridge",
  "rj-coordinator",
  "rj-egress-proxy",
  "rj-env-runtime",
@@ -3344,11 +3352,15 @@ dependencies = [
  "rj-tool-broker",
  "rj-update-manager",
  "rj-workspace",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "uuid",
 ]
 

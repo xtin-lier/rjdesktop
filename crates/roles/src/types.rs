@@ -355,6 +355,15 @@ pub struct CliPlatformCapabilities {
     pub codex_writable_dev_ops_admitted: bool,
     pub opencode_writable_dev_ops_admitted: bool,
     pub hermes_writable_dev_ops_admitted: bool,
+    /// Stage C platform × CLI verification status (06 §7.2 / A16).
+    #[serde(default = "default_true")]
+    pub codex_stage_c_passed: bool,
+    #[serde(default = "default_true")]
+    pub opencode_stage_c_passed: bool,
+    #[serde(default = "default_true")]
+    pub hermes_stage_c_passed: bool,
+    #[serde(default)]
+    pub stage_c_block_reasons: BTreeMap<String, String>,
 }
 
 impl Default for CliPlatformCapabilities {
@@ -364,6 +373,10 @@ impl Default for CliPlatformCapabilities {
             codex_writable_dev_ops_admitted: true,
             opencode_writable_dev_ops_admitted: true,
             hermes_writable_dev_ops_admitted: false,
+            codex_stage_c_passed: true,
+            opencode_stage_c_passed: true,
+            hermes_stage_c_passed: true,
+            stage_c_block_reasons: BTreeMap::new(),
         }
     }
 }
@@ -383,6 +396,31 @@ impl CliPlatformCapabilities {
             CliEngine::OpenCode => self.opencode_writable_dev_ops_admitted,
             CliEngine::Hermes => self.hermes_writable_dev_ops_admitted,
         }
+    }
+
+    pub fn is_stage_c_passed(&self, cli: CliEngine) -> bool {
+        match cli {
+            CliEngine::Codex => self.codex_stage_c_passed,
+            CliEngine::OpenCode => self.opencode_stage_c_passed,
+            CliEngine::Hermes => self.hermes_stage_c_passed,
+        }
+    }
+
+    pub fn stage_c_block_reason(&self, cli: CliEngine) -> Option<String> {
+        if self.is_stage_c_passed(cli) {
+            return None;
+        }
+        let key = match cli {
+            CliEngine::Codex => "codex",
+            CliEngine::OpenCode => "opencode",
+            CliEngine::Hermes => "hermes",
+        };
+        Some(
+            self.stage_c_block_reasons
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| format!("CLI '{key}' 在当前平台尚未通过阶段 C 实测")),
+        )
     }
 }
 
@@ -592,4 +630,26 @@ pub fn canonical_sha256<T: Serialize>(value: &T) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// Exact SHA-256 hex digest of raw skill markdown content (P2-75).
+pub fn skill_content_sha256(content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Verified locked skill content from a trusted builtin or content-addressed extension store (P2-75).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedSkillContent {
+    pub skill_id: String,
+    pub name: String,
+    pub version: String,
+    pub content_sha256: String,
+    pub skill_md: String,
 }

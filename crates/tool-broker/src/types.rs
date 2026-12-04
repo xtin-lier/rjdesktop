@@ -62,6 +62,10 @@ pub enum McpBackendConfig {
     },
     /// Built-in enterprise knowledge search/graph/snippet MCP server backed by `KnowledgeClient`.
     ControlledKnowledge { config: KnowledgeMcpConfig },
+    /// Built-in managed CI/Deployment MCP connector (`rj-ci-deploy`) enforcing D10 & approvals.
+    ControlledDeploy {
+        config: crate::deploy::DeployMcpConfig,
+    },
 }
 
 /// Configuration for one MCP slot owned by a Run.

@@ -9,11 +9,12 @@ use rj_approval::ApprovalMode;
 use rj_tool_broker::RunSlotPolicyOverride;
 use serde::{Deserialize, Serialize};
 
+use crate::builtins::LockedSkillRegistry;
 use crate::capability::compute_effective_capabilities;
 use crate::error::RoleError;
 use crate::types::{
-    CliPlatformCapabilities, EffectiveRoleCapabilities, FileWriteScope, NetworkPolicy,
-    ProjectCapabilityContext, RoleBundle, RoleShellPolicy, TaskMode,
+    skill_content_sha256, CliPlatformCapabilities, EffectiveRoleCapabilities, FileWriteScope,
+    NetworkPolicy, ProjectCapabilityContext, RoleBundle, RoleShellPolicy, TaskMode,
 };
 
 #[derive(Debug, Clone)]
@@ -118,6 +119,19 @@ pub fn convert_role_to_cli(
     cli: CliEngine,
     ctx: &RoleConvertContext,
 ) -> Result<CliConversionResult, RoleError> {
+    let locked = LockedSkillRegistry::with_builtins();
+    convert_role_to_cli_with_locked_skills(role, cli, ctx, &locked)
+}
+
+/// Converts a `RoleBundle` using an explicit `LockedSkillRegistry` (P2-75: approved Hermes Skills
+/// are loaded exclusively from locked sources and verified against `content_sha256`, ignoring
+/// any mutable `SkillRef.instruction_body`).
+pub fn convert_role_to_cli_with_locked_skills(
+    role: &RoleBundle,
+    cli: CliEngine,
+    ctx: &RoleConvertContext,
+    locked_skills: &LockedSkillRegistry,
+) -> Result<CliConversionResult, RoleError> {
     let mut effective = compute_effective_capabilities(
         &role.version,
         &ctx.project,
@@ -200,23 +214,46 @@ pub fn convert_role_to_cli(
     };
 
     let hermes_approved_skills = if cli == CliEngine::Hermes {
-        role.version
-            .content
-            .guidance
-            .skills
-            .iter()
-            .map(|s| ApprovedHermesSkill {
-                name: s.name.clone(),
-                skill_md: if s.instruction_body.trim().is_empty() {
-                    format!(
-                        "---\nname: {}\ndescription: Approved skill {}\n---\n",
-                        s.name, s.version
-                    )
-                } else {
-                    s.instruction_body.clone()
-                },
-            })
-            .collect()
+        let mut resolved = Vec::with_capacity(role.version.content.guidance.skills.len());
+        for s in &role.version.content.guidance.skills {
+            let locked = locked_skills.get(&s.skill_id, &s.version).ok_or_else(|| {
+                RoleError::UnverifiedSkillSource {
+                    skill_id: s.skill_id.clone(),
+                    version: s.version.clone(),
+                }
+            })?;
+            if locked.name != s.name {
+                return Err(RoleError::SkillHashMismatch {
+                    skill_id: s.skill_id.clone(),
+                    version: s.version.clone(),
+                    expected: format!("name={}", locked.name),
+                    actual: format!("name={}", s.name),
+                });
+            }
+            if locked.content_sha256 != s.content_sha256 {
+                return Err(RoleError::SkillHashMismatch {
+                    skill_id: s.skill_id.clone(),
+                    version: s.version.clone(),
+                    expected: s.content_sha256.clone(),
+                    actual: locked.content_sha256.clone(),
+                });
+            }
+            let actual_sha = skill_content_sha256(&locked.skill_md);
+            if actual_sha != s.content_sha256 || actual_sha != locked.content_sha256 {
+                return Err(RoleError::SkillHashMismatch {
+                    skill_id: s.skill_id.clone(),
+                    version: s.version.clone(),
+                    expected: s.content_sha256.clone(),
+                    actual: actual_sha,
+                });
+            }
+            // P2-75: strictly take content from locked source; never read mutable `s.instruction_body`.
+            resolved.push(ApprovedHermesSkill {
+                name: locked.name.clone(),
+                skill_md: locked.skill_md.clone(),
+            });
+        }
+        resolved
     } else {
         Vec::new()
     };
