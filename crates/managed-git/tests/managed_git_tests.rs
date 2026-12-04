@@ -338,6 +338,7 @@ fn init_bare_repo_with_commit(dir: &Path) -> String {
     for args in [
         ["config", "user.name", "RJ Test"].as_slice(),
         ["config", "user.email", "test@rj.internal"].as_slice(),
+        ["config", "core.autocrlf", "false"].as_slice(),
     ] {
         assert!(Command::new("git")
             .arg("-C")
@@ -1465,7 +1466,7 @@ fn step23_checkpoint_commit_diff_integrate_and_tree_mismatch_rejection() {
     let init_sha = init_bare_repo_with_commit(work.path());
     let repo_dir = work.path().join("local-repo");
     assert!(Command::new("git")
-        .args(["clone", "--branch", "main"])
+        .args(["-c", "core.autocrlf=false", "clone", "--branch", "main"])
         .arg(work.path().join("remote.git"))
         .arg(&repo_dir)
         .status()
