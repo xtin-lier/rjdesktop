@@ -267,6 +267,22 @@ where
     );
 }
 
+async fn wait_for_run_event<F>(tb: &ToolBrokerService, run_id: &str, pred: F)
+where
+    F: Fn(&ToolBrokerEvent) -> bool,
+{
+    for _ in 0..100 {
+        if tb.events_for_run(run_id).iter().any(&pred) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "timed out waiting for ToolBroker event for run {run_id}; events={:?}",
+        tb.events_for_run(run_id)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_run_peer_wrong_exe_and_wrong_nonce_rejected_without_consuming_slot() {
     let root = TempDir::new().unwrap();
@@ -3109,19 +3125,25 @@ for raw in sys.stdin:
         assert!(mut_call["data"]["result"].is_object());
         wait_for_slot_condition(&tb, run_id, |s| !s.slots["s1"].handshaken).await;
 
-        assert!(tb.events_for_run(run_id).iter().any(|e| matches!(
-            e,
-            ToolBrokerEvent::UnapprovedPayloadBlocked { slot_name, target, .. }
-                if slot_name == "s1" && target == "notifications/tools/list_changed"
-        )));
+        wait_for_run_event(&tb, run_id, |e| {
+            matches!(
+                e,
+                ToolBrokerEvent::UnapprovedPayloadBlocked { slot_name, target, .. }
+                    if slot_name == "s1" && target == "notifications/tools/list_changed"
+            )
+        })
+        .await;
 
         let denied_call = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rj_ping", "arguments": {}}}}));
         assert_eq!(denied_call["data"]["error"]["code"].as_i64(), Some(-32002));
-        assert!(tb.events_for_run(run_id).iter().any(|e| matches!(
-            e,
-            ToolBrokerEvent::ToolCallDenied { slot_name, tool_name, .. }
-                if slot_name == "s1" && tool_name == "rj_ping"
-        )));
+        wait_for_run_event(&tb, run_id, |e| {
+            matches!(
+                e,
+                ToolBrokerEvent::ToolCallDenied { slot_name, tool_name, .. }
+                    if slot_name == "s1" && tool_name == "rj_ping"
+            )
+        })
+        .await;
     }
 }
 
