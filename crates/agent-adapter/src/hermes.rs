@@ -649,6 +649,7 @@ impl AgentAdapter for HermesAdapter {
                 if let Some(ep) = &self.egress_proxy {
                     ep.stop_run_proxy(&req.run_id);
                 }
+                let _ = self.env_runtime.cleanup_run(&layout, true);
                 return Err(e);
             }
 

@@ -722,6 +722,7 @@ impl AgentAdapter for OpenCodeAdapter {
                 if let Some(ap) = self.effective_artifact_proxy() {
                     ap.stop_run_proxy(&req.run_id);
                 }
+                let _ = self.env_runtime.cleanup_run(&layout, true);
                 return Err(e);
             }
 

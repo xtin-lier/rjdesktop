@@ -685,19 +685,57 @@ pub async fn prepare_managed_cli_runtime(
             if let Some(bin) = &cli_binary_override {
                 adapter = adapter.with_binary(bin);
             }
-            let prepare_res = adapter.prepare(conv.adapter_request.clone()).await;
-            let prepared = match prepare_res {
-                Ok(p) => p,
-                Err(err) if cli_binary_override.is_none() => {
-                    let mut fallback_req = conv.adapter_request.clone();
-                    fallback_req.mcp_servers.clear();
-                    tool_broker.take_run_policy_override(&grant.run_id);
-                    adapter
-                        .prepare(fallback_req)
-                        .await
-                        .map_err(|e| format!("{err}; fallback prepare failed: {e}"))?
+            let prepare_without_prewarm_fallback = |prior_err: Option<String>| {
+                let adapter = &adapter;
+                let req = conv.adapter_request.clone();
+                async move {
+                    let res = if prior_err.is_none() {
+                        adapter.prepare_without_prewarm(req.clone()).await
+                    } else {
+                        Err(rj_agent_adapter::AdapterError::ProbeFailed(
+                            prior_err.clone().unwrap_or_default(),
+                        ))
+                    };
+                    match res {
+                        Ok(l) => Ok(l.codex_home),
+                        Err(err) => {
+                            let mut fallback_req = req;
+                            fallback_req.mcp_servers.clear();
+                            tool_broker.take_run_policy_override(&grant.run_id);
+                            adapter
+                                .prepare_without_prewarm(fallback_req)
+                                .await
+                                .map(|l| l.codex_home)
+                                .map_err(|e| {
+                                    let prefix = prior_err.unwrap_or_else(|| err.to_string());
+                                    format!("{prefix}; fallback prepare failed: {e}")
+                                })
+                        }
+                    }
                 }
-                Err(err) => return Err(err.to_string()),
+            };
+
+            let use_live_codex = cli_binary_override.is_some()
+                || rj_agent_adapter::codex::is_codex_binary_available(Path::new("codex"));
+            let (codex_home, prepared_run, codex_adapter) = if use_live_codex {
+                match adapter.prepare(conv.adapter_request.clone()).await {
+                    Ok(p) => (
+                        p.layout.codex_home.clone(),
+                        Some(p),
+                        Some(Arc::new(adapter)),
+                    ),
+                    Err(err) if cli_binary_override.is_none() => {
+                        let home = prepare_without_prewarm_fallback(Some(err.to_string())).await?;
+                        (home, None, None)
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            } else {
+                // `cli_binary_override` is `None` (`managed_tool_broker_workflow` mode) and no
+                // external `codex` binary is available on host/CI: prepare `CODEX_HOME`, `ToolBroker`
+                // slots, and controlled-point baseline without requiring `codex app-server` prewarm.
+                let home = prepare_without_prewarm_fallback(None).await?;
+                (home, None, None)
             };
 
             let count = approval
@@ -713,14 +751,14 @@ pub async fn prepare_managed_cli_runtime(
                 run_id: grant.run_id.clone(),
                 hermes_home: None,
                 opencode_cwd: None,
-                codex_home: Some(prepared.layout.codex_home.clone()),
+                codex_home: Some(codex_home),
                 worktree_path,
                 protected_roots_count: count,
                 execution_mode: exec_mode,
-                prepared_run: Some(prepared),
+                prepared_run,
                 hermes_adapter: None,
                 opencode_adapter: None,
-                codex_adapter: Some(Arc::new(adapter)),
+                codex_adapter,
             })
         }
     }

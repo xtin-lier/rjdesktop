@@ -301,6 +301,174 @@ impl CodexAdapter {
         Ok((turn_id, rx))
     }
 
+    /// Prepares `layout`, `ToolBroker` slots, `config.toml`, `AGENTS.md`, `skills/`, and `.tmp/`
+    /// without invoking external `codex` prewarm; shared by `AgentAdapter::prepare` and
+    /// `prepare_without_prewarm`.
+    async fn prepare_codex_layout_and_slots(
+        &self,
+        mut req: AdapterPrepareRequest,
+    ) -> Result<
+        (
+            AdapterPrepareRequest,
+            RunIsolationLayout,
+            BTreeMap<String, String>,
+            PathBuf,
+            PathBuf,
+            PathBuf,
+        ),
+        AdapterError,
+    > {
+        let run_id = req.run_id.clone();
+        let layout = self
+            .env_runtime
+            .prepare_run_layout(CliKind::Codex, &run_id, None)?;
+
+        let inner = async {
+            fs::create_dir_all(&layout.codex_home)?;
+
+            let mut extra_env = BTreeMap::new();
+            extra_env.insert("RJ_BROKER_TOKEN".into(), req.broker_run_secret.clone());
+
+            let mut bundled_bin_dirs = Vec::new();
+            let resolved_bin = resolve_binary_path(
+                req.cli_binary
+                    .as_deref()
+                    .unwrap_or(self.default_binary.as_path()),
+            );
+            if let Some(parent) = resolved_bin.parent() {
+                if !parent.as_os_str().is_empty() {
+                    bundled_bin_dirs.push(parent.to_path_buf());
+                }
+            }
+            let node_bin = resolve_binary_path(Path::new("node"));
+            if let Some(parent) = node_bin.parent() {
+                if !parent.as_os_str().is_empty()
+                    && !bundled_bin_dirs.contains(&parent.to_path_buf())
+                {
+                    bundled_bin_dirs.push(parent.to_path_buf());
+                }
+            }
+
+            #[cfg(unix)]
+            let system_bin_dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+            #[cfg(windows)]
+            let system_bin_dirs = vec![PathBuf::from(r"C:\Windows\System32")];
+
+            let egress_proxy_url = if let Some(ep) = &self.egress_proxy {
+                Some(ep.ensure_run_proxy(&req.run_id).await?)
+            } else {
+                None
+            };
+
+            let managed_git_env =
+                build_managed_git_env_for_run(self.managed_git.as_ref(), &layout)?;
+
+            let isolated_env = build_isolated_env(
+                &layout,
+                &EnvBuildConfig {
+                    bundled_bin_dirs,
+                    system_bin_dirs,
+                    model_endpoint_vars: extra_env,
+                    egress_proxy_url,
+                    managed_git_env,
+                    ..EnvBuildConfig::default()
+                },
+            )?;
+
+            if let Err(e) = prepare_tool_broker_slots(
+                self.tool_broker.as_ref(),
+                &mut req,
+                &layout,
+                &isolated_env,
+            ) {
+                if let Some(ep) = &self.egress_proxy {
+                    ep.stop_run_proxy(&req.run_id);
+                }
+                return Err(e);
+            }
+
+            let config_path = layout.codex_home.join("config.toml");
+            let config_toml = Self::render_managed_config_toml(&req);
+            fs::write(&config_path, config_toml)?;
+
+            let instructions_path = layout.codex_home.join("AGENTS.md");
+            fs::write(&instructions_path, &req.managed_instructions)?;
+
+            // Pre-create `skills/` and `.tmp/` and pre-warm bundled `skills/.system/` into
+            // `CODEX_HOME` BEFORE capturing the baseline so built-in system skills are
+            // included in the baseline and monitored for any Run-time mutation (P1-05).
+            // Note: do NOT pre-create `tmp/` here so `approve_codex_tmp_and_recheck` can compare
+            // `codex_home` (excluding `tmp/`) directly against the `prepare` baseline (P1-07).
+            fs::create_dir_all(layout.codex_home.join("skills"))?;
+            fs::create_dir_all(layout.codex_home.join(".tmp"))?;
+
+            Ok((
+                req,
+                isolated_env,
+                resolved_bin,
+                config_path,
+                instructions_path,
+            ))
+        }
+        .await;
+
+        match inner {
+            Ok((req, isolated_env, resolved_bin, config_path, instructions_path)) => Ok((
+                req,
+                layout,
+                isolated_env,
+                resolved_bin,
+                config_path,
+                instructions_path,
+            )),
+            Err(e) => {
+                if let Some(tb) = &self.tool_broker {
+                    tb.stop_run(&run_id);
+                }
+                if let Some(ep) = &self.egress_proxy {
+                    ep.stop_run_proxy(&run_id);
+                }
+                let _ = self.env_runtime.cleanup_run(&layout, true);
+                Err(e)
+            }
+        }
+    }
+
+    fn capture_codex_recheck_baseline(
+        &self,
+        req: &AdapterPrepareRequest,
+        layout: &RunIsolationLayout,
+    ) -> Result<ControlledPointScope, AdapterError> {
+        let allowlist = codex_runtime_allowlist(&layout.codex_home);
+        let recheck_scope = ControlledPointScope {
+            worktree_path: req.worktree_path.clone(),
+            cwd: req.cwd.clone(),
+            project_root: req.project_root.clone(),
+            workspace_root: req.workspace_root.clone(),
+            isolated_home: layout.run_home.clone(),
+            xdg_config_home: Some(layout.xdg_config_home.clone()),
+            cli_home: Some(layout.codex_home.clone()),
+            managed_allowlist_paths: allowlist,
+        };
+        self.recheck_monitor
+            .capture_baseline(&req.run_id, recheck_scope.clone())?;
+        self.recheck_monitor.set_host_turn_gating(&req.run_id, true);
+        Ok(recheck_scope)
+    }
+
+    /// Prepares the isolated `CODEX_HOME`, `ToolBroker` slots, and controlled-point baseline
+    /// without invoking `codex app-server` prewarm. Returns only `RunIsolationLayout` so
+    /// `AgentAdapter::start` cannot be called without a prewarmed `PreparedRun`.
+    pub async fn prepare_without_prewarm(
+        &self,
+        req: AdapterPrepareRequest,
+    ) -> Result<RunIsolationLayout, AdapterError> {
+        let (req, layout, _isolated_env, _resolved_bin, _config_path, _instructions_path) =
+            self.prepare_codex_layout_and_slots(req).await?;
+        self.capture_codex_recheck_baseline(&req, &layout)?;
+        Ok(layout)
+    }
+
     /// Cleans up the Run's virtual Home via `RunSupervisor` after `waitpid` reap.
     pub fn cleanup_run_home(&self, run_id: &str) -> Result<(), AdapterError> {
         self.supervisor
@@ -604,90 +772,12 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
-    fn prepare(&self, mut req: AdapterPrepareRequest) -> AdapterFuture<'_, PreparedRun> {
+    fn prepare(&self, req: AdapterPrepareRequest) -> AdapterFuture<'_, PreparedRun> {
         Box::pin(async move {
-            let layout = self
-                .env_runtime
-                .prepare_run_layout(CliKind::Codex, &req.run_id, None)?;
+            let (req, layout, isolated_env, resolved_bin, config_path, instructions_path) =
+                self.prepare_codex_layout_and_slots(req).await?;
 
-            fs::create_dir_all(&layout.codex_home)?;
-
-            let mut extra_env = BTreeMap::new();
-            extra_env.insert("RJ_BROKER_TOKEN".into(), req.broker_run_secret.clone());
-
-            let mut bundled_bin_dirs = Vec::new();
-            let resolved_bin = resolve_binary_path(
-                req.cli_binary
-                    .as_deref()
-                    .unwrap_or(self.default_binary.as_path()),
-            );
-            if let Some(parent) = resolved_bin.parent() {
-                if !parent.as_os_str().is_empty() {
-                    bundled_bin_dirs.push(parent.to_path_buf());
-                }
-            }
-            let node_bin = resolve_binary_path(Path::new("node"));
-            if let Some(parent) = node_bin.parent() {
-                if !parent.as_os_str().is_empty()
-                    && !bundled_bin_dirs.contains(&parent.to_path_buf())
-                {
-                    bundled_bin_dirs.push(parent.to_path_buf());
-                }
-            }
-
-            #[cfg(unix)]
-            let system_bin_dirs = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
-            #[cfg(windows)]
-            let system_bin_dirs = vec![PathBuf::from(r"C:\Windows\System32")];
-
-            let egress_proxy_url = if let Some(ep) = &self.egress_proxy {
-                Some(ep.ensure_run_proxy(&req.run_id).await?)
-            } else {
-                None
-            };
-
-            let managed_git_env =
-                build_managed_git_env_for_run(self.managed_git.as_ref(), &layout)?;
-
-            let isolated_env = build_isolated_env(
-                &layout,
-                &EnvBuildConfig {
-                    bundled_bin_dirs,
-                    system_bin_dirs,
-                    model_endpoint_vars: extra_env,
-                    egress_proxy_url,
-                    managed_git_env,
-                    ..EnvBuildConfig::default()
-                },
-            )?;
-
-            if let Err(e) = prepare_tool_broker_slots(
-                self.tool_broker.as_ref(),
-                &mut req,
-                &layout,
-                &isolated_env,
-            ) {
-                if let Some(ep) = &self.egress_proxy {
-                    ep.stop_run_proxy(&req.run_id);
-                }
-                return Err(e);
-            }
-
-            let config_path = layout.codex_home.join("config.toml");
-            let config_toml = Self::render_managed_config_toml(&req);
-            fs::write(&config_path, config_toml)?;
-
-            let instructions_path = layout.codex_home.join("AGENTS.md");
-            fs::write(&instructions_path, &req.managed_instructions)?;
-
-            // Pre-create `skills/` and `.tmp/` and pre-warm bundled `skills/.system/` into
-            // `CODEX_HOME` BEFORE capturing the baseline so built-in system skills are
-            // included in the baseline and monitored for any Run-time mutation (P1-05).
-            // Note: do NOT pre-create `tmp/` here so `approve_codex_tmp_and_recheck` can compare
-            // `codex_home` (excluding `tmp/`) directly against the `prepare` baseline (P1-07).
             let resource_key = req.effective_resource_key();
-            fs::create_dir_all(layout.codex_home.join("skills"))?;
-            fs::create_dir_all(layout.codex_home.join(".tmp"))?;
             if let Err(e) = prewarm_codex_system_skills(
                 Arc::clone(&self.supervisor),
                 &req.run_id,
@@ -706,24 +796,14 @@ impl AgentAdapter for CodexAdapter {
                 if let Some(ep) = &self.egress_proxy {
                     ep.stop_run_proxy(&req.run_id);
                 }
+                // Preserve `layout` when an unconfirmed prewarm stop holds a write lock (M-18b);
+                // clean up otherwise so callers (e.g. missing binary) do not leak an empty dir.
+                if !self.supervisor.is_write_lock_held(&req.run_id) {
+                    let _ = self.env_runtime.cleanup_run(&layout, true);
+                }
                 return Err(e);
             }
-            let allowlist = codex_runtime_allowlist(&layout.codex_home);
-
-            let recheck_scope = ControlledPointScope {
-                worktree_path: req.worktree_path.clone(),
-                cwd: req.cwd.clone(),
-                project_root: req.project_root.clone(),
-                workspace_root: req.workspace_root.clone(),
-                isolated_home: layout.run_home.clone(),
-                xdg_config_home: Some(layout.xdg_config_home.clone()),
-                cli_home: Some(layout.codex_home.clone()),
-                managed_allowlist_paths: allowlist,
-            };
-
-            self.recheck_monitor
-                .capture_baseline(&req.run_id, recheck_scope.clone())?;
-            self.recheck_monitor.set_host_turn_gating(&req.run_id, true);
+            let recheck_scope = self.capture_codex_recheck_baseline(&req, &layout)?;
 
             Ok(PreparedRun {
                 request: req,
