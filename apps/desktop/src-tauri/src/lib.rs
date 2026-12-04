@@ -7455,11 +7455,10 @@ mod tests {
         assert_eq!(outcome.session.state, "waiting_user");
         assert_eq!(outcome.design.max_auto_rework, 2);
         assert_eq!(outcome.design.rework_round, 2);
-        assert!(outcome
-            .design
-            .no_source_contract
-            .opencode_cwd
-            .ends_with("design/opencode"));
+        assert!(
+            std::path::Path::new(&outcome.design.no_source_contract.opencode_cwd)
+                .ends_with(std::path::Path::new("design").join("opencode"))
+        );
         assert!(outcome.design.no_source_contract.shell_disabled);
         assert!(outcome.design.no_source_contract.repos_read_only);
         assert!(outcome.design.no_source_contract.read_only_summary_only);
@@ -8121,6 +8120,7 @@ signal.pause()
         for args in [
             ["config", "user.name", "RJ Seed"].as_slice(),
             ["config", "user.email", "seed@rj.internal"].as_slice(),
+            ["config", "core.autocrlf", "false"].as_slice(),
         ] {
             assert!(std::process::Command::new("git")
                 .arg("-C")

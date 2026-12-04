@@ -231,6 +231,23 @@ impl WorkspaceManager for LocalWorkspaceManager {
     }
 }
 
+fn strip_windows_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            let bytes = s.as_bytes();
+            if bytes.starts_with(br"\\?\")
+                && bytes.len() >= 6
+                && bytes[4].is_ascii_alphabetic()
+                && bytes[5] == b':'
+            {
+                return PathBuf::from(&s[4..]);
+            }
+        }
+    }
+    path
+}
+
 fn is_network_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     raw.starts_with(r"\\?\UNC\") || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
@@ -261,6 +278,7 @@ fn normalize_and_check_writable(root: &Path) -> Result<PathBuf, WorkspaceError> 
             canonical.display().to_string(),
         ));
     }
+    let canonical = strip_windows_verbatim_drive_prefix(canonical);
 
     // Probe write permission
     let probe = canonical.join(format!(".rjdesktop-probe-{}", Uuid::new_v4()));
