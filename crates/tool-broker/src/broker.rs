@@ -37,7 +37,7 @@ use uuid::Uuid;
 use crate::artifact_proxy::ArtifactProxyService;
 use crate::deploy::{
     DeployExecutionResponse, DeployExecutionStatus, DeployLogResult, DeployMcpConfig,
-    DeployReleaseRequest, DeployStatusResponse, InMemoryDeployConnector, ManagedDeployConnector,
+    DeployReleaseRequest, DeployStatusResponse, ManagedDeployConnector,
 };
 use crate::error::{RejectionReason, ToolBrokerError};
 use crate::hash::{hash_canonical_json, hash_tools_list_result};
@@ -360,6 +360,10 @@ impl ToolBrokerService {
 
     pub fn deploy_connector(&self) -> Option<&Arc<dyn ManagedDeployConnector>> {
         self.deploy_connector.as_ref()
+    }
+
+    pub fn has_deploy_connector(&self) -> bool {
+        self.deploy_connector.is_some()
     }
 
     fn validate_deploy_environment(
@@ -1443,10 +1447,7 @@ impl ToolBrokerService {
                     (Box::new(broker_write), Box::new(broker_read))
                 }
                 McpBackendConfig::ControlledDeploy { config } => {
-                    let connector = self
-                        .deploy_connector
-                        .clone()
-                        .unwrap_or_else(|| Arc::new(InMemoryDeployConnector::new()));
+                    let connector = self.deploy_connector.clone();
                     let (broker_write, dep_read) = tokio::io::duplex(64 * 1024);
                     let (dep_write, broker_read) = tokio::io::duplex(64 * 1024);
                     spawn_controlled_deploy_mcp_task(
@@ -3996,7 +3997,7 @@ fn spawn_controlled_knowledge_mcp_task(
 
 fn spawn_controlled_deploy_mcp_task(
     _run_id: String,
-    connector: Arc<dyn ManagedDeployConnector>,
+    connector: Option<Arc<dyn ManagedDeployConnector>>,
     config: DeployMcpConfig,
     in_read: tokio::io::DuplexStream,
     mut out_write: tokio::io::DuplexStream,
@@ -4093,7 +4094,10 @@ fn spawn_controlled_deploy_mcp_task(
                                     let svc = args.get("service").and_then(|v| v.as_str());
                                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                                     let res = check_allowed_env(env).and_then(|()| {
-                                        connector.read_logs(&config.project_id, env, svc, limit)
+                                        let conn = connector.as_ref().ok_or_else(|| {
+                                            "受管部署连接器未配置（请先接入真实 CI/CD 部署连接器）".to_string()
+                                        })?;
+                                        conn.read_logs(&config.project_id, env, svc, limit)
                                     });
                                     match res {
                                         Ok(res) => json!({
@@ -4119,7 +4123,10 @@ fn spawn_controlled_deploy_mcp_task(
                                     let ver = args.get("release_version").and_then(|v| v.as_str()).unwrap_or("");
                                     let idem = args.get("idempotency_key").and_then(|v| v.as_str()).unwrap_or("");
                                     let res = check_allowed_env(env).and_then(|()| {
-                                        connector.query_deploy_status(&config.project_id, env, ver, idem)
+                                        let conn = connector.as_ref().ok_or_else(|| {
+                                            "受管部署连接器未配置（请先接入真实 CI/CD 部署连接器）".to_string()
+                                        })?;
+                                        conn.query_deploy_status(&config.project_id, env, ver, idem)
                                     });
                                     match res {
                                         Ok(res) => json!({

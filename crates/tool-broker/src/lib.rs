@@ -18,10 +18,11 @@ pub use artifact_proxy::{
 pub use broker::{
     resolve_default_shim_binary, RunSlotPolicyOverride, ToolBroker, ToolBrokerService,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use deploy::InMemoryDeployConnector;
 pub use deploy::{
     DeployExecutionResponse, DeployExecutionStatus, DeployLogResult, DeployMcpConfig,
-    DeployReleaseRequest, DeployStatusResponse, InMemoryDeployConnector, ManagedDeployConnector,
-    RemoteDeployState,
+    DeployReleaseRequest, DeployStatusResponse, ManagedDeployConnector, RemoteDeployState,
 };
 pub use error::{RejectionReason, ToolBrokerError};
 pub use hash::{canonicalize_json, hash_canonical_json, hash_tools_list_result};

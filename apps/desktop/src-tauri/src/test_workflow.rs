@@ -11,7 +11,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -55,9 +54,13 @@ use crate::task_session::{
     StoredTaskSession, TaskWorkflowState, TestExecutionRecord, TestWorkflowState, TimelineEvent,
     WorkflowRunTrace,
 };
-use crate::workflows::{authorize_run_with_cloud, prepare_managed_cli_runtime};
+use crate::workflows::{
+    authorize_run_with_cloud, cli_engine_display_name, prepare_managed_cli_runtime,
+    run_prepared_cli_turn, CliBinaryRegistry,
+};
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunTestWorkflowRequest {
     pub task_id: String,
     /// `"blackbox" | "whitebox"` (defaults to `"blackbox"`).
@@ -92,8 +95,6 @@ pub struct RunTestWorkflowRequest {
     pub test_program_and_args: Option<Vec<String>>,
     #[serde(default)]
     pub uncovered_items: Option<Vec<String>>,
-    #[serde(default)]
-    pub cli_binary_override: Option<String>,
 }
 
 fn validate_blackbox_target_url(
@@ -204,6 +205,7 @@ pub async fn execute_test_workflow(
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: &Arc<ManagedGitService>,
+    cli_registry: &CliBinaryRegistry,
     session: &mut StoredTaskSession,
     req: RunTestWorkflowRequest,
 ) -> Result<(Vec<ArtifactBundleView>, TestWorkflowState), String> {
@@ -265,6 +267,10 @@ pub async fn execute_test_workflow(
     } else {
         assignments.push(tester_assign.clone());
     }
+
+    // Resolve the real CLI binary upfront before probing external targets, switching modes,
+    // cloning repositories, creating runs, or writing test reports.
+    let cli_binary = cli_registry.resolve(tester_assign.cli)?;
 
     // Validate blackbox URL target against explicit Testing whitelist when provided.
     let target_str = req
@@ -664,7 +670,9 @@ pub async fn execute_test_workflow(
         browser_bridge,
         Some(managed_git),
         worktree_override_opt,
-        req.cli_binary_override.as_deref().map(PathBuf::from),
+        cli_binary,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
     .await?;
 
@@ -750,6 +758,30 @@ pub async fn execute_test_workflow(
         .filter(|s| !s.is_empty())
         .unwrap_or("执行测试验证并输出真实退出码与未覆盖项");
 
+    let tester_cli_prompt = format!(
+        "【测试执行与结论归纳 · {test_kind}】\n\
+         任务：{}\n\
+         测试指令：{task_prompt}\n\
+         测试范围：{executed_scope}\n\
+         D05 取码切换：{d05_switched_to_dev}\n\
+         真实命令：`{cmd_display}`\n\
+         退出码：`{exit_code:?}`\n\
+         是否通过：{passed}\n\
+         未覆盖项：{}\n\n\
+         命令输出节选：\n```\n{output_excerpt}\n```\n\
+         请结合命令真实退出码与输出撰写正式测试结论与风险说明。",
+        session.title,
+        uncovered.join("；")
+    );
+    let (live_test_body, upstream_resolved_model) = run_prepared_cli_turn(
+        tester_part.cli,
+        &test_runtime,
+        &test_run_id,
+        &tester_cli_prompt,
+        model_broker,
+    )
+    .await?;
+
     let test_artifact = artifacts
         .create_version(
             &dir.artifacts_dir,
@@ -782,7 +814,8 @@ pub async fn execute_test_workflow(
                      - 退出码：`{exit_code:?}`\n\
                      - 结论：{}\n\n\
                      ## 未覆盖项\n- {}\n\n\
-                     ## 命令输出\n```\n{output_excerpt}\n```\n",
+                     ## 命令输出\n```\n{output_excerpt}\n```\n\n\
+                     ## 测试 Agent 分析与结论\n{live_test_body}\n",
                     test_kind,
                     if d05_switched_to_dev {
                         format!(
@@ -818,13 +851,13 @@ pub async fn execute_test_workflow(
                     actor_type: "agent".into(),
                     role_id: tester_part.role_id.clone(),
                     role_name: tester_part.role_name.clone(),
-                    cli: Some(match tester_part.cli {
-                        CliEngine::Codex => "codex".into(),
-                        CliEngine::OpenCode => "opencode".into(),
-                        CliEngine::Hermes => "hermes".into(),
-                    }),
+                    cli: Some(cli_engine_display_name(tester_part.cli).into()),
                     model_id: Some(tester_part.model_id.clone()),
-                    upstream_resolved_model: Some("workflow_synthesized_without_live_cli".into()),
+                    upstream_resolved_model: Some(
+                        upstream_resolved_model
+                            .clone()
+                            .unwrap_or_else(|| "upstream_undisclosed".into()),
+                    ),
                     run_id: Some(test_run_id.clone()),
                 },
             },
@@ -857,7 +890,7 @@ pub async fn execute_test_workflow(
         role_name: tester_part.role_name.clone(),
         cli: tester_part.cli,
         model_id: tester_part.model_id.clone(),
-        upstream_resolved_model: None,
+        upstream_resolved_model,
         catalog_revision: test_grant.catalog_revision,
         policy_revision: test_grant.policy_revision,
         execution_mode: test_runtime.execution_mode,

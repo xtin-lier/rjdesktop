@@ -459,6 +459,7 @@ impl CodexAdapter {
     /// Prepares the isolated `CODEX_HOME`, `ToolBroker` slots, and controlled-point baseline
     /// without invoking `codex app-server` prewarm. Returns only `RunIsolationLayout` so
     /// `AgentAdapter::start` cannot be called without a prewarmed `PreparedRun`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn prepare_without_prewarm(
         &self,
         req: AdapterPrepareRequest,
@@ -467,6 +468,26 @@ impl CodexAdapter {
             self.prepare_codex_layout_and_slots(req).await?;
         self.capture_codex_recheck_baseline(&req, &layout)?;
         Ok(layout)
+    }
+
+    /// Prepares a `PreparedRun` without invoking external `codex` `.system` extraction,
+    /// strictly for fake-CLI tests under `#[cfg(any(test, feature = "test-utils"))]`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn prepare_prepared_run_without_prewarm_for_test(
+        &self,
+        req: AdapterPrepareRequest,
+    ) -> Result<PreparedRun, AdapterError> {
+        let (req, layout, isolated_env, _resolved_bin, config_path, instructions_path) =
+            self.prepare_codex_layout_and_slots(req).await?;
+        let recheck_scope = self.capture_codex_recheck_baseline(&req, &layout)?;
+        Ok(PreparedRun {
+            request: req,
+            layout,
+            isolated_env,
+            recheck_scope,
+            config_path,
+            instructions_path: Some(instructions_path),
+        })
     }
 
     /// Cleans up the Run's virtual Home via `RunSupervisor` after `waitpid` reap.

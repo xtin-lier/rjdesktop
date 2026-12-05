@@ -499,7 +499,7 @@ pub fn validate_custom_orchestration(
         // 06 §7.2: Custom mode NEVER opens environment.deploy.
         if eff.granted_capabilities.contains(CAP_ENVIRONMENT_DEPLOY) {
             blocking_errors.push(format!(
-                "06 §7.2Violation：自定义模式严禁开放 environment.deploy（参与者「{}」）",
+                "06 §7.2 Violation：自定义模式严禁开放 environment.deploy（参与者「{}」）",
                 bundle.version.content.guidance.name
             ));
         }

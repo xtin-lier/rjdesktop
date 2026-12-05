@@ -470,8 +470,6 @@ export function CustomOrchestrationPanel({
         request: {
           task_id: session.task_id,
           prompt: draftText.trim() || null,
-          simulate_review_reject_rounds: null,
-          cli_binary_overrides: {},
         },
       });
       onSessionUpdated(res.session);

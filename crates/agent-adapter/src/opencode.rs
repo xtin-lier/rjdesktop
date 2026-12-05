@@ -483,6 +483,9 @@ impl OpenCodeAdapter {
             }
         }
 
+        if let Ok(mut text_guard) = collected_text.lock() {
+            text_guard.clear();
+        }
         is_idle.store(false, Ordering::SeqCst);
         if let Ok(mut err_guard) = last_error.lock() {
             *err_guard = None;
@@ -558,7 +561,15 @@ impl OpenCodeAdapter {
         run_id: &str,
         prompt: &str,
     ) -> Result<(), AdapterError> {
-        let (base_url, session_id, http, is_idle, expected_mcp, needs_first_mcp_check) = {
+        let (
+            base_url,
+            session_id,
+            http,
+            is_idle,
+            collected_text,
+            expected_mcp,
+            needs_first_mcp_check,
+        ) = {
             let runs = self
                 .runs
                 .lock()
@@ -571,6 +582,7 @@ impl OpenCodeAdapter {
                 run.session_id.clone(),
                 run.http.clone(),
                 run.is_idle.clone(),
+                run.collected_text.clone(),
                 run.request.mcp_servers.clone(),
                 !run.first_prompt_submitted,
             )
@@ -598,6 +610,9 @@ impl OpenCodeAdapter {
             }
         }
 
+        if let Ok(mut text_guard) = collected_text.lock() {
+            text_guard.clear();
+        }
         is_idle.store(false, Ordering::SeqCst);
         let resp = http
             .post(format!("{base_url}/session/{session_id}/prompt_async"))

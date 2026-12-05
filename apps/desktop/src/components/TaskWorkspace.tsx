@@ -920,7 +920,6 @@ export function TaskWorkspace({
           task_id: activeSession.task_id,
           prompt: draftText.trim() || null,
           search_query: null,
-          cli_binary_override: null,
         },
       });
       upsertSessionInList(res.session);
@@ -948,10 +947,7 @@ export function TaskWorkspace({
         request: {
           task_id: activeSession.task_id,
           prompt: draftText.trim() || null,
-          simulate_divergence: null,
           rework_rounds: null,
-          hermes_binary_override: null,
-          opencode_binary_override: null,
         },
       });
       upsertSessionInList(res.session);
@@ -1249,6 +1245,7 @@ export function TaskWorkspace({
       }
     } catch (err) {
       setErrorMsg(String(err));
+      void loadSessions();
     } finally {
       setBusy(false);
     }

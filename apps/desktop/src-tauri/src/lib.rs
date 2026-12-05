@@ -19,6 +19,8 @@ use dev_workflow::{
     request_dev_push_confirmation, AdjudicateDevDivergenceRequest, BlindReviewPromptCapture,
     ConfirmDevPushRequest, RequestDevPushConfirmationRequest, RunDevWorkflowRequest,
 };
+#[cfg(test)]
+use dev_workflow::{execute_dev_workflow_for_test, DevWorkflowTestInjection};
 use ops_workflow::{
     check_ops_deploy_status, confirm_and_execute_ops_deploy, execute_ops_workflow,
     manual_release_ops_write_lock, request_ops_deploy_approval, resolve_ops_outcome_unknown,
@@ -63,7 +65,9 @@ use rj_roles::{
 use rj_run_supervisor::{
     ControlledPointMonitor, ControlledPointPreInferenceHook, LocalRunSupervisor,
 };
-use rj_tool_broker::{InMemoryDeployConnector, ToolBrokerService};
+use rj_tool_broker::ToolBrokerService;
+#[cfg(test)]
+use rj_tool_broker::{InMemoryDeployConnector, ManagedDeployConnector};
 use rj_workspace::{LocalProjectDir, LocalWorkspaceManager, WorkspaceBinding, WorkspaceManager};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -87,9 +91,10 @@ use tauri::State;
 use test_workflow::{execute_test_workflow, RunTestWorkflowRequest};
 use uuid::Uuid;
 use workflows::{
-    adjudicate_design_divergence, authorize_run_with_cloud, execute_design_workflow,
-    execute_research_workflow, prepare_managed_cli_runtime, AdjudicateDesignDivergenceRequest,
-    RunAuthorizationGrant, RunDesignWorkflowRequest, RunResearchWorkflowRequest,
+    adjudicate_design_divergence, authorize_run_with_cloud, cli_engine_display_name,
+    execute_design_workflow, execute_research_workflow, prepare_managed_cli_runtime,
+    AdjudicateDesignDivergenceRequest, CliBinaryRegistry, RunAuthorizationGrant,
+    RunDesignWorkflowRequest, RunResearchWorkflowRequest,
 };
 
 pub struct AppState {
@@ -113,7 +118,9 @@ pub struct AppState {
     pub managed_git: Arc<ManagedGitService>,
     pub pending_dev_push_grants: RwLock<BTreeMap<String, rj_managed_git::RepositoryCheckoutGrant>>,
     pub knowledge: Arc<KnowledgeClient>,
-    pub deploy_connector: Arc<InMemoryDeployConnector>,
+    pub cli_registry: RwLock<CliBinaryRegistry>,
+    #[cfg(test)]
+    pub deploy_connector: Option<Arc<InMemoryDeployConnector>>,
     pub artifacts: LocalArtifactStore,
     pub roles: RwLock<LocalRoleStore>,
     pub mode_config: RwLock<Option<ModeConfig>>,
@@ -129,6 +136,27 @@ impl AppState {
     }
 
     pub fn with_credential_store(cred_store: Arc<dyn CredentialStore>) -> Result<Self, AuthError> {
+        Self::with_credential_store_internal(
+            cred_store,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with_credential_store_and_deploy_connector_for_test(
+        cred_store: Arc<dyn CredentialStore>,
+    ) -> Result<Self, AuthError> {
+        Self::with_credential_store_internal(
+            cred_store,
+            Some(Arc::new(InMemoryDeployConnector::new())),
+        )
+    }
+
+    fn with_credential_store_internal(
+        cred_store: Arc<dyn CredentialStore>,
+        #[cfg(test)] test_deploy_connector: Option<Arc<InMemoryDeployConnector>>,
+    ) -> Result<Self, AuthError> {
         let store = Arc::new(InMemoryTokenStore::default());
         let auth = Arc::new(AuthManager::new(OidcConfig::default(), store)?);
         let git_credentials = Arc::new(GitLabCredentialManager::new(cred_store.clone()));
@@ -137,14 +165,18 @@ impl AppState {
         let egress_proxy = Arc::new(EgressProxyService::new());
         let browser_bridge = Arc::new(BrowserBridgeService::new(egress_proxy.clone()));
         let knowledge = Arc::new(KnowledgeClient::new());
-        let deploy_connector = Arc::new(InMemoryDeployConnector::new());
-        let tool_broker = Arc::new(
-            ToolBrokerService::new(approval.clone())
-                .with_egress_proxy(egress_proxy.clone())
-                .with_browser_bridge(browser_bridge.clone())
-                .with_knowledge_client(knowledge.clone())
-                .with_deploy_connector(deploy_connector.clone()),
-        );
+        let tool_broker_builder = ToolBrokerService::new(approval.clone())
+            .with_egress_proxy(egress_proxy.clone())
+            .with_browser_bridge(browser_bridge.clone())
+            .with_knowledge_client(knowledge.clone());
+        #[cfg(test)]
+        let tool_broker_builder = if let Some(ref conn) = test_deploy_connector {
+            let dyn_conn: Arc<dyn ManagedDeployConnector> = conn.clone();
+            tool_broker_builder.with_deploy_connector(dyn_conn)
+        } else {
+            tool_broker_builder
+        };
+        let tool_broker = Arc::new(tool_broker_builder);
         let supervisor = Arc::new(LocalRunSupervisor::new());
         let recheck_monitor = Arc::new(ControlledPointMonitor::new());
         let model_broker = Arc::new(ModelBrokerService::new());
@@ -183,7 +215,9 @@ impl AppState {
             managed_git,
             pending_dev_push_grants: RwLock::new(BTreeMap::new()),
             knowledge,
-            deploy_connector,
+            cli_registry: RwLock::new(CliBinaryRegistry::default()),
+            #[cfg(test)]
+            deploy_connector: test_deploy_connector,
             artifacts: LocalArtifactStore::new(),
             roles: RwLock::new(LocalRoleStore::in_memory()),
             mode_config: RwLock::new(None),
@@ -192,6 +226,27 @@ impl AppState {
             coordinator: RwLock::new(None),
             task_sessions: RwLock::new(BTreeMap::new()),
         })
+    }
+
+    fn current_cli_registry(&self) -> Result<CliBinaryRegistry, String> {
+        self.cli_registry
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| "cli registry lock poisoned".to_string())
+    }
+
+    #[cfg(test)]
+    pub fn set_test_cli_search_path(&self, dir: Option<&std::path::Path>) {
+        if let Ok(mut reg) = self.cli_registry.write() {
+            reg.search_path_override = dir.map(|d| d.as_os_str().to_os_string());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_skip_codex_prewarm(&self, skip: bool) {
+        if let Ok(mut reg) = self.cli_registry.write() {
+            reg.skip_codex_prewarm = skip;
+        }
     }
 
     pub fn sync_bootstrap_gitlab_instances(&self) -> Result<(), String> {
@@ -1525,6 +1580,10 @@ impl AppState {
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
         let wb = self.workspace.current_binding().ok();
+        let cli_reg = self.current_cli_registry()?;
+        let msg_cli_bin = cli_reg
+            .resolve(target_participant.cli)
+            .unwrap_or_else(|_| PathBuf::from(cli_engine_display_name(target_participant.cli)));
         let _runtime = prepare_managed_cli_runtime(
             wb.as_ref(),
             &identity.account_id,
@@ -1546,7 +1605,9 @@ impl AppState {
             &self.browser_bridge,
             Some(&self.managed_git),
             None,
-            None,
+            msg_cli_bin,
+            #[cfg(test)]
+            cli_reg.skip_codex_prewarm,
         )
         .await?;
 
@@ -3031,6 +3092,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let (artifact, trace) = execute_research_workflow(
             &cloud_base_url,
@@ -3055,6 +3117,7 @@ impl AppState {
             &self.tool_broker,
             &self.egress_proxy,
             &self.browser_bridge,
+            &cli_registry,
             &mut session,
             &participants,
             req,
@@ -3104,6 +3167,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let (artifacts, design) = execute_design_workflow(
             &cloud_base_url,
@@ -3128,6 +3192,7 @@ impl AppState {
             &self.tool_broker,
             &self.egress_proxy,
             &self.browser_bridge,
+            &cli_registry,
             &mut session,
             &participants,
             req,
@@ -3165,6 +3230,28 @@ impl AppState {
         &self,
         req: RunDevWorkflowRequest,
     ) -> Result<DevWorkflowOutcome, String> {
+        self.run_dev_workflow_impl(
+            req,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub async fn run_dev_workflow_for_test(
+        &self,
+        req: RunDevWorkflowRequest,
+        test_injection: DevWorkflowTestInjection,
+    ) -> Result<DevWorkflowOutcome, String> {
+        self.run_dev_workflow_impl(req, Some(test_injection)).await
+    }
+
+    async fn run_dev_workflow_impl(
+        &self,
+        req: RunDevWorkflowRequest,
+        #[cfg(test)] test_injection: Option<DevWorkflowTestInjection>,
+    ) -> Result<DevWorkflowOutcome, String> {
         let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
         let project_ctx = self.active_project_capability_context()?;
         let mut session = self.get_owned_session(&req.task_id, &identity, &dir)?;
@@ -3181,7 +3268,73 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
+        #[cfg(test)]
+        let res = if let Some(inj) = test_injection {
+            execute_dev_workflow_for_test(
+                &cloud_base_url,
+                &bearer,
+                wb.as_ref(),
+                &identity.account_id,
+                &dir,
+                &auth_proj,
+                &project_ctx,
+                &knowledge_auth,
+                &knowledge_store,
+                &self.artifacts,
+                &coord,
+                &roles_store,
+                &catalog,
+                &self.approval,
+                &self.supervisor,
+                &self.recheck_monitor,
+                &self.model_broker,
+                &broker_url,
+                &upstream_url,
+                &self.tool_broker,
+                &self.egress_proxy,
+                &self.browser_bridge,
+                &self.managed_git,
+                &cli_registry,
+                &mut session,
+                req,
+                inj,
+            )
+            .await
+        } else {
+            execute_dev_workflow(
+                &cloud_base_url,
+                &bearer,
+                wb.as_ref(),
+                &identity.account_id,
+                &dir,
+                &auth_proj,
+                &project_ctx,
+                &knowledge_auth,
+                &knowledge_store,
+                &self.artifacts,
+                &coord,
+                &roles_store,
+                &catalog,
+                &self.approval,
+                &self.supervisor,
+                &self.recheck_monitor,
+                &self.model_broker,
+                &broker_url,
+                &upstream_url,
+                &self.tool_broker,
+                &self.egress_proxy,
+                &self.browser_bridge,
+                &self.managed_git,
+                &cli_registry,
+                &mut session,
+                req,
+            )
+            .await
+        };
+
+        #[cfg(not(test))]
         let res = execute_dev_workflow(
             &cloud_base_url,
             &bearer,
@@ -3206,6 +3359,7 @@ impl AppState {
             &self.egress_proxy,
             &self.browser_bridge,
             &self.managed_git,
+            &cli_registry,
             &mut session,
             req,
         )
@@ -3332,6 +3486,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let (artifacts, test) = execute_test_workflow(
             &cloud_base_url,
@@ -3357,6 +3512,7 @@ impl AppState {
             &self.egress_proxy,
             &self.browser_bridge,
             &self.managed_git,
+            &cli_registry,
             &mut session,
             req,
         )
@@ -3391,6 +3547,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let (artifacts, ops) = execute_ops_workflow(
             &cloud_base_url,
@@ -3416,6 +3573,7 @@ impl AppState {
             &self.egress_proxy,
             &self.browser_bridge,
             &self.managed_git,
+            &cli_registry,
             &mut session,
             req,
         )
@@ -3654,6 +3812,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let out = execute_custom_workflow(
             &cloud_base_url,
@@ -3679,6 +3838,7 @@ impl AppState {
             &self.egress_proxy,
             &self.browser_bridge,
             Some(&self.managed_git),
+            &cli_registry,
             &coord,
             &mut session,
             req,
@@ -3721,6 +3881,7 @@ impl AppState {
         let cloud_base_url = self.auth.config().cloud_base_url;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
+        let cli_registry = self.current_cli_registry()?;
 
         let out = adjudicate_custom_workflow_node(
             &cloud_base_url,
@@ -3746,6 +3907,7 @@ impl AppState {
             &self.egress_proxy,
             &self.browser_bridge,
             Some(&self.managed_git),
+            &cli_registry,
             &coord,
             &mut session,
             req,
@@ -5004,9 +5166,15 @@ mod tests {
     async fn artifact_review_diff_acceptance_export_explicit_share_and_mention_acl() {
         use crate::task_session::TaskReferenceChip;
         let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{addr}"))
@@ -6310,9 +6478,15 @@ mod tests {
         use rj_run_supervisor::ControlledPointKind;
 
         let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{addr}"))
@@ -6370,7 +6544,6 @@ mod tests {
                 task_id: draft.task_id.clone(),
                 prompt: Some("调研受保护目录拦截机制".into()),
                 search_query: Some("hermes".into()),
-                cli_binary_override: None,
             })
             .await
             .unwrap();
@@ -7079,6 +7252,810 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
+    #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+    struct FakeCliBehavior {
+        #[serde(default)]
+        design_always_reject: bool,
+        #[serde(default)]
+        custom_always_reject: bool,
+        #[serde(default)]
+        codex_review_verdict: Option<String>,
+        #[serde(default)]
+        opencode_review_verdict: Option<String>,
+    }
+
+    struct FakeCliTestEnv {
+        bin_dir: PathBuf,
+        behavior_path: PathBuf,
+        upstream_model_url: String,
+        llm_requests: Arc<std::sync::atomic::AtomicU64>,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Drop for FakeCliTestEnv {
+        fn drop(&mut self) {
+            let err_log = self.bin_dir.join("behavior.json.err.log");
+            if let Ok(txt) = std::fs::read_to_string(&err_log) {
+                if !txt.trim().is_empty() {
+                    eprintln!("=== FAKE_CLI ERR LOG ===\n{txt}\n========================");
+                }
+            }
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            let _ = std::fs::remove_dir_all(&self.bin_dir);
+        }
+    }
+
+    impl FakeCliTestEnv {
+        fn ensure_mcp_shim_built() {
+            static ONCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            let path = ONCE.get_or_init(|| {
+                let shim_path = crate::workflows::resolve_mcp_shim_binary();
+                if !shim_path.is_file() {
+                    let status = std::process::Command::new("cargo")
+                        .args(["build", "-p", "rj-tool-broker", "--bin", "rj-mcp-shim"])
+                        .status()
+                        .expect("build rj-mcp-shim");
+                    assert!(
+                        status.success(),
+                        "cargo build -p rj-tool-broker --bin rj-mcp-shim failed"
+                    );
+                }
+                let built = crate::workflows::resolve_mcp_shim_binary();
+                assert!(
+                    built.is_file(),
+                    "expected rj-mcp-shim at {}",
+                    built.display()
+                );
+                built
+            });
+            assert!(path.is_file());
+        }
+
+        fn find_python_exe() -> PathBuf {
+            let verify_python = |exe: &std::path::Path| -> Option<PathBuf> {
+                let exe_str = exe.to_string_lossy().to_ascii_lowercase();
+                if exe_str.contains("microsoft\\windowsapps") {
+                    return None;
+                }
+                let out = std::process::Command::new(exe)
+                    .args(["-c", "import sys; print(sys.executable)"])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let resolved = PathBuf::from(&printed);
+                if resolved.is_file() {
+                    Some(resolved)
+                } else if exe.is_file() {
+                    Some(exe.to_path_buf())
+                } else {
+                    None
+                }
+            };
+
+            let candidates: &[&str] = if cfg!(windows) {
+                &["python.exe", "python3.exe", "python", "python3"]
+            } else {
+                &["python3", "python"]
+            };
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    for name in candidates {
+                        let p = dir.join(name);
+                        if p.is_file() {
+                            if let Some(real) = verify_python(&p) {
+                                return real;
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if let Ok(out) = std::process::Command::new("py")
+                .args(["-3", "-c", "import sys; print(sys.executable)"])
+                .output()
+            {
+                if out.status.success() {
+                    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                    if p.is_file() {
+                        return p;
+                    }
+                }
+            }
+            PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+        }
+
+        async fn start() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            Self::ensure_mcp_shim_built();
+            let python_exe = Self::find_python_exe();
+
+            let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let llm_addr = llm_listener.local_addr().unwrap();
+            let llm_requests = Arc::new(AtomicU64::new(0));
+            let llm_requests_c = Arc::clone(&llm_requests);
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        acc = llm_listener.accept() => {
+                            let Ok((mut stream, _)) = acc else { continue };
+                            let req_counter = Arc::clone(&llm_requests_c);
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 16384];
+                                let n = stream.read(&mut buf).await.unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let first_line = req.lines().next().unwrap_or("");
+                                req_counter.fetch_add(1, Ordering::SeqCst);
+                                let body = if first_line.contains("/responses") {
+                                    json!({
+                                        "id": "resp-fake-live",
+                                        "object": "response",
+                                        "model": "doubao-pro-32k",
+                                        "output": [{
+                                            "type": "message",
+                                            "role": "assistant",
+                                            "content": [{"type": "output_text", "text": "FAKE_CODEX_LLM_OK"}]
+                                        }],
+                                        "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20}
+                                    })
+                                    .to_string()
+                                } else {
+                                    json!({
+                                        "id": "chatcmpl-fake-live",
+                                        "object": "chat.completion",
+                                        "model": "doubao-pro-32k",
+                                        "choices": [{
+                                            "index": 0,
+                                            "message": {"role": "assistant", "content": "FAKE_LLM_OK"},
+                                            "finish_reason": "stop"
+                                        }],
+                                        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+                                    })
+                                    .to_string()
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            let bin_dir =
+                std::env::temp_dir().join(format!("rj-fake-cli-bin-{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let behavior_path = bin_dir.join("behavior.json");
+            std::fs::write(
+                &behavior_path,
+                serde_json::to_string(&FakeCliBehavior::default()).unwrap(),
+            )
+            .unwrap();
+
+            let script_path = bin_dir.join("fake_cli.py");
+            let py_src = r##"import base64, hashlib, http.server, json, os, queue, re, signal, socket, socketserver, struct, subprocess, sys, threading, time, urllib.request
+
+for s in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(s, "reconfigure"):
+        s.reconfigure(encoding="utf-8", errors="replace")
+
+MODE = sys.argv[1]
+BEH_PATH = sys.argv[2]
+ARGS = sys.argv[3:]
+
+if "--version" in ARGS:
+    ver = {"hermes": "0.23.6", "opencode": "2.4.4", "codex": "0.52.0"}.get(MODE, "1.0.0")
+    print(f"{MODE} {ver}")
+    sys.exit(0)
+
+PROCS = []
+STOP_EVENT = threading.Event()
+
+def cleanup(*_):
+    STOP_EVENT.set()
+    for p in PROCS:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+signal.signal(signal.SIGTERM, cleanup)
+signal.signal(signal.SIGINT, cleanup)
+
+def load_behavior():
+    try:
+        with open(BEH_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def build_reply(cli_name, prompt):
+    beh = load_behavior()
+    tag = f"LIVE_{cli_name.upper()}_OUTPUT"
+    if "【互审任务" in prompt:
+        if beh.get("design_always_reject"):
+            return json.dumps({
+                "status": "changes_requested",
+                "summary": f"{tag} 互审要求补充并发异常边界与回退说明",
+                "findings": [{
+                    "finding_id": f"f-{cli_name}-des",
+                    "severity": "major",
+                    "section": "边界与异常处理",
+                    "description": "需补充并发控制异常回退方案",
+                    "resolved": False,
+                }],
+            }, ensure_ascii=False)
+        return json.dumps({
+            "status": "approved",
+            "summary": f"{tag} 互审通过",
+            "findings": [],
+        }, ensure_ascii=False)
+    if "【首轮独立盲审" in prompt:
+        key = "codex_review_verdict" if cli_name == "codex" else "opencode_review_verdict"
+        verdict = beh.get(key, "approved")
+        if verdict == "changes_requested":
+            return json.dumps({
+                "status": "changes_requested",
+                "summary": f"{tag} 首轮独立盲审要求补充异常边界断言",
+                "findings": [{
+                    "finding_id": f"f-{cli_name}-blind",
+                    "severity": "major",
+                    "section": "边界与异常处理",
+                    "description": "请补充边界断言与回滚校验",
+                    "resolved": False,
+                }],
+            }, ensure_ascii=False)
+        return json.dumps({
+            "status": "approved",
+            "summary": f"{tag} 首轮独立盲审通过",
+            "findings": [],
+        }, ensure_ascii=False)
+    if "【盲审模式" in prompt or "【独立审查" in prompt:
+        if beh.get("custom_always_reject"):
+            return json.dumps({
+                "status": "changes_requested",
+                "summary": f"{tag} 自定义编排审查要求返工",
+                "findings": [{
+                    "finding_id": f"f-{cli_name}-cust",
+                    "severity": "major",
+                    "section": "结构与引用核查",
+                    "description": "请补充合规条款与证据编号",
+                    "resolved": False,
+                }],
+            }, ensure_ascii=False)
+        return json.dumps({
+            "status": "approved",
+            "summary": f"{tag} 自定义编排审查通过",
+            "findings": [],
+        }, ensure_ascii=False)
+    return f"{tag}: real live CLI response for prompt ({prompt[:64]})"
+
+def call_broker(url, secret, payload, extra_headers=None):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with opener.open(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def spawn_mcp(cmd_list):
+    p = subprocess.Popen(
+        cmd_list,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    for rid, method in [(1, "initialize"), (2, "tools/list")]:
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": {}}) + "\n")
+    p.stdin.flush()
+    l1 = p.stdout.readline()
+    l2 = p.stdout.readline()
+    if not l1 or not l2 or '"error"' in l2:
+        err_out = ""
+        try:
+            err_out = p.stderr.read()
+        except Exception:
+            pass
+        log_err(f"spawn_mcp error/EOF for {cmd_list}: l1={l1!r} l2={l2!r} stderr={err_out!r}")
+    PROCS.append(p)
+
+def ws_send_text(conn, text):
+    data = text.encode("utf-8")
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, n])
+    elif n < 65536:
+        hdr = bytes([0x81, 126]) + struct.pack("!H", n)
+    else:
+        hdr = bytes([0x81, 127]) + struct.pack("!Q", n)
+    conn.sendall(hdr + data)
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def ws_recv_frame(conn):
+    h = recv_exact(conn, 2)
+    if not h:
+        return None, None
+    opcode = h[0] & 0x0F
+    masked = (h[1] & 0x80) != 0
+    length = h[1] & 0x7F
+    if length == 126:
+        ext = recv_exact(conn, 2)
+        if not ext:
+            return None, None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = recv_exact(conn, 8)
+        if not ext:
+            return None, None
+        length = struct.unpack("!Q", ext)[0]
+    mask = recv_exact(conn, 4) if masked else None
+    payload = recv_exact(conn, length)
+    if payload is None:
+        return None, None
+    if masked and mask:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+def run_hermes():
+    home = os.environ["HERMES_HOME"]
+    os.makedirs(os.path.join(home, "logs"), exist_ok=True)
+    with open(os.path.join(home, "logs", "gateway.log"), "w", encoding="utf-8") as f:
+        f.write("kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY=0\n")
+    with open(os.path.join(home, "config.yaml"), "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    env_vals = {}
+    env_path = os.path.join(home, ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_vals[k.strip()] = v.strip().strip('"').strip("'")
+    secret = os.environ.get("RJ_BROKER_TOKEN") or env_vals.get("RJ_BROKER_TOKEN", "")
+    base_url = cfg["providers"]["rj_broker"]["base_url"].rstrip("/")
+    for _, srv in cfg.get("mcp_servers", {}).items():
+        spawn_mcp([srv["command"]] + srv.get("args", []))
+
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(8)
+    port = srv_sock.getsockname()[1]
+    with open(os.path.join(home, "gateway_state.json"), "w", encoding="utf-8") as f:
+        json.dump({"ws_url": f"ws://127.0.0.1:{port}/api/ws"}, f)
+
+    def handle_conn(conn):
+        try:
+            raw_hdr = b""
+            while b"\r\n\r\n" not in raw_hdr:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                raw_hdr += chunk
+            hdr_text = raw_hdr.decode("utf-8", errors="replace")
+            m = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", hdr_text, re.IGNORECASE)
+            if not m:
+                return
+            key = m.group(1).strip()
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+            conn.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode())
+            adm_seq = 0
+            while not STOP_EVENT.is_set():
+                opcode, payload = ws_recv_frame(conn)
+                if opcode is None or opcode == 8:
+                    break
+                if opcode == 9:
+                    conn.sendall(b"\x8a\x00")
+                    continue
+                if opcode != 1:
+                    continue
+                msg = json.loads(payload.decode("utf-8"))
+                rid = msg.get("id")
+                method = msg.get("method", "")
+                if method == "session.create":
+                    ws_send_text(conn, json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"stored_session_id": "hermes-fake-sess-1", "execution_generation": 1},
+                    }))
+                elif method == "prompt.submit":
+                    adm_seq += 1
+                    adm_id = f"adm-fake-{adm_seq}"
+                    prompt_text = msg.get("params", {}).get("text", "")
+                    ws_send_text(conn, json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {"admission_id": adm_id},
+                    }))
+                    call_broker(
+                        f"{base_url}/chat/completions",
+                        secret,
+                        {"model": "ark-code-latest", "messages": [{"role": "user", "content": prompt_text}]},
+                    )
+                    reply = build_reply("hermes", prompt_text)
+                    ws_send_text(conn, json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "gateway.event",
+                        "params": {
+                            "session_id": "hermes-fake-sess-1",
+                            "execution_generation": 1,
+                            "type": "message.delta",
+                            "payload": {"delta": reply},
+                        },
+                    }))
+                    ws_send_text(conn, json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "gateway.event",
+                        "params": {
+                            "session_id": "hermes-fake-sess-1",
+                            "execution_generation": 1,
+                            "admission_id": adm_id,
+                            "type": "message.complete",
+                            "payload": {"status": "completed", "outcome": "ok"},
+                        },
+                    }))
+                else:
+                    ws_send_text(conn, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}))
+        finally:
+            conn.close()
+
+    srv_sock.settimeout(0.5)
+    while not STOP_EVENT.is_set():
+        try:
+            conn, _ = srv_sock.accept()
+            t = threading.Thread(target=handle_conn, args=(conn,), daemon=True)
+            t.start()
+        except socket.timeout:
+            continue
+        except Exception:
+            break
+    cleanup()
+
+def run_opencode():
+    port = 0
+    for i, a in enumerate(ARGS):
+        if a == "--port" and i + 1 < len(ARGS):
+            port = int(ARGS[i + 1])
+    cfg_raw = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    if cfg_raw:
+        cfg = json.loads(cfg_raw)
+    else:
+        with open(os.environ["OPENCODE_CONFIG"], "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    for _, srv in cfg.get("mcp", {}).items():
+        spawn_mcp(srv["command"])
+    secret = os.environ.get("RJ_BROKER_TOKEN", "")
+    base_url = cfg["provider"]["rj_broker"]["options"]["baseURL"].rstrip("/")
+    state_lock = threading.Lock()
+    sse_queues = []
+    last_reply = {"text": ""}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def _send_json(self, code, obj):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/global/health":
+                self._send_json(200, {"healthy": True})
+            elif path == "/config":
+                self._send_json(200, cfg)
+            elif path == "/agent":
+                self._send_json(200, [{"name": "managed"}])
+            elif path == "/mcp":
+                self._send_json(200, {k: {"status": "connected"} for k in cfg.get("mcp", {}).keys()})
+            elif path.endswith("/message"):
+                with state_lock:
+                    txt = last_reply["text"]
+                self._send_json(200, [{"info": {"role": "assistant"}, "parts": [{"type": "text", "text": txt}]}])
+            elif path == "/event":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                q = queue.Queue()
+                with state_lock:
+                    sse_queues.append(q)
+                try:
+                    self.wfile.write(b'data: {"type":"server.connected","properties":{}}\n\n')
+                    self.wfile.flush()
+                    while not STOP_EVENT.is_set():
+                        try:
+                            ev = q.get(timeout=0.3)
+                        except queue.Empty:
+                            continue
+                        if ev is None:
+                            break
+                        line = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode("utf-8")
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                except Exception:
+                    pass
+                finally:
+                    with state_lock:
+                        if q in sse_queues:
+                            sse_queues.remove(q)
+            else:
+                self._send_json(404, {"detail": "not found"})
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            clen = int(self.headers.get("Content-Length", "0") or "0")
+            body_raw = self.rfile.read(clen) if clen > 0 else b"{}"
+            body = json.loads(body_raw.decode("utf-8") or "{}")
+            if path == "/session":
+                self._send_json(200, {"id": "oc-fake-sess-1"})
+            elif path.endswith("/prompt_async"):
+                prompt_text = ""
+                parts = body.get("parts") or []
+                if parts and isinstance(parts[0], dict):
+                    prompt_text = parts[0].get("text", "")
+                call_broker(
+                    f"{base_url}/chat/completions",
+                    secret,
+                    {"model": "ark-code-latest", "messages": [{"role": "user", "content": prompt_text}]},
+                )
+                reply = build_reply("opencode", prompt_text)
+                with state_lock:
+                    last_reply["text"] = reply
+                    qs = list(sse_queues)
+                for q in qs:
+                    q.put({"type": "message.part.delta", "properties": {"delta": reply}})
+                    q.put({"type": "session.idle", "properties": {}})
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            else:
+                self._send_json(200, {})
+
+    class Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = Srv(("127.0.0.1", port), Handler)
+    srv.timeout = 0.5
+    while not STOP_EVENT.is_set():
+        srv.handle_request()
+    cleanup()
+
+def parse_codex_toml(path):
+    model = "ark-code-latest"
+    approval_policy = "on-request"
+    sandbox_mode = "workspace-write"
+    base_url = ""
+    mcps = {}
+    cur_sec = ""
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                cur_sec = line[1:-1].strip()
+                continue
+            if "=" not in line:
+                continue
+            k, v = [x.strip() for x in line.split("=", 1)]
+            if v.startswith("[") or v.startswith('"'):
+                try:
+                    val = json.loads(v)
+                except Exception:
+                    val = v.strip('"').replace('\\\\', '\\')
+            else:
+                val = v.strip('"')
+            if not cur_sec:
+                if k == "model":
+                    model = val
+                elif k == "approval_policy":
+                    approval_policy = val
+                elif k == "sandbox_mode":
+                    sandbox_mode = val
+            elif cur_sec == "model_providers.rj_broker":
+                if k == "base_url":
+                    base_url = val.rstrip("/")
+            elif cur_sec.startswith("mcp_servers."):
+                name = cur_sec.split(".", 1)[1].strip('"')
+                entry = mcps.setdefault(name, {"command": "", "args": []})
+                if k in ("command", "args"):
+                    entry[k] = val
+    return model, approval_policy, sandbox_mode, base_url, mcps
+
+def run_codex():
+    ch = os.environ["CODEX_HOME"]
+    model, approval_policy, sandbox_mode, base_url, mcps = parse_codex_toml(
+        os.path.join(ch, "config.toml")
+    )
+    secret = os.environ.get("RJ_BROKER_TOKEN", "")
+    mcps_started = False
+
+    tid = "th-fake-1"
+    turn_seq = 0
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        m = msg.get("method")
+        rid = msg.get("id")
+        if m == "initialize":
+            if not mcps_started:
+                mcps_started = True
+                for name, entry in mcps.items():
+                    if entry["command"]:
+                        spawn_mcp([entry["command"]] + entry["args"])
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "codex-fake/1.0"}}), flush=True)
+        elif m == "thread/start":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "thread": {"id": tid},
+                    "model": model,
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox_mode,
+                },
+            }), flush=True)
+        elif m == "thread/resume":
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "thread": {"id": tid},
+                    "model": model,
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox_mode,
+                },
+            }), flush=True)
+        elif m == "mcpServerStatus/list":
+            data = [{"name": n, "authStatus": "unsupported"} for n in mcps.keys()]
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"data": data}}), flush=True)
+        elif m == "turn/start":
+            turn_seq += 1
+            turn_id = f"turn-{turn_seq}"
+            turn_ts = int(time.time() * 1000) + 10
+            prompt_text = msg["params"]["input"][0]["text"]
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": turn_id}}}), flush=True)
+            time.sleep(0.03)
+            turn_meta = json.dumps({
+                "thread_id": tid,
+                "turn_id": turn_id,
+                "root_turn_id": turn_id,
+                "request_kind": "turn",
+                "turn_started_at_unix_ms": turn_ts,
+            })
+            call_broker(
+                f"{base_url}/responses",
+                secret,
+                {"model": model, "input": prompt_text},
+                extra_headers={"x-codex-turn-metadata": turn_meta},
+            )
+            reply = build_reply("codex", prompt_text)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": tid, "turnId": turn_id, "delta": reply},
+            }), flush=True)
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}},
+            }), flush=True)
+        elif m == "turn/interrupt":
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    cleanup()
+
+def log_err(msg):
+    try:
+        with open(BEH_PATH + ".err.log", "a", encoding="utf-8") as ef:
+            ef.write(f"[{MODE}] {msg}\n")
+    except Exception:
+        pass
+
+try:
+    if MODE == "hermes":
+        run_hermes()
+    elif MODE == "opencode":
+        run_opencode()
+    elif MODE == "codex":
+        run_codex()
+except Exception:
+    import traceback
+    log_err(traceback.format_exc())
+    raise
+"##;
+            std::fs::write(&script_path, py_src).unwrap();
+
+            for cli_name in ["hermes", "opencode", "codex"] {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let launcher = bin_dir.join(cli_name);
+                    let content = format!(
+                        "#!/bin/sh\nexec \"{}\" \"{}\" {} \"{}\" \"$@\"\n",
+                        python_exe.display(),
+                        script_path.display(),
+                        cli_name,
+                        behavior_path.display(),
+                    );
+                    std::fs::write(&launcher, content).unwrap();
+                    let mut perms = std::fs::metadata(&launcher).unwrap().permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(&launcher, perms).unwrap();
+                }
+                #[cfg(windows)]
+                {
+                    let launcher = bin_dir.join(format!("{cli_name}.cmd"));
+                    let content = format!(
+                        "@echo off\r\n\"{}\" \"{}\" {} \"{}\" %*\r\n",
+                        python_exe.display(),
+                        script_path.display(),
+                        cli_name,
+                        behavior_path.display(),
+                    );
+                    std::fs::write(&launcher, content).unwrap();
+                }
+            }
+
+            Self {
+                bin_dir,
+                behavior_path,
+                upstream_model_url: format!("http://{llm_addr}/v1"),
+                llm_requests,
+                shutdown_tx: Some(shutdown_tx),
+            }
+        }
+
+        fn set_behavior(&self, beh: &FakeCliBehavior) {
+            std::fs::write(&self.behavior_path, serde_json::to_string(beh).unwrap()).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn step22_a02_research_closed_loop_citations_gaps_refinement_and_human_acceptance() {
         use std::sync::atomic::Ordering;
@@ -7173,9 +8150,15 @@ mod tests {
             }
         });
 
+        let fake_cli = FakeCliTestEnv::start().await;
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{addr}"))
@@ -7224,12 +8207,22 @@ mod tests {
                 task_id: draft.task_id.clone(),
                 prompt: Some("调研银企对账未达处理规则".into()),
                 search_query: Some("银企对账".into()),
-                cli_binary_override: None,
             })
             .await
             .unwrap();
         assert_eq!(r1.artifact.latest_version, 1);
         assert_eq!(r1.artifact.versions[0].producer.actor_type, "agent");
+        assert_eq!(r1.trace.execution_mode, "live_cli");
+        assert!(r1.artifact.versions[0]
+            .body_markdown
+            .contains("LIVE_HERMES_OUTPUT"));
+        assert_eq!(
+            r1.artifact.versions[0]
+                .producer
+                .upstream_resolved_model
+                .as_deref(),
+            Some("doubao-pro-32k")
+        );
         assert!(!r1.artifact.versions[0].citations.is_empty());
         assert_eq!(
             r1.session.pinned_knowledge_snapshot_id.as_deref(),
@@ -7242,7 +8235,6 @@ mod tests {
                 task_id: draft.task_id.clone(),
                 prompt: Some("补充差异原因码清单".into()),
                 search_query: Some("差异原因码".into()),
-                cli_binary_override: None,
             })
             .await
             .unwrap();
@@ -7390,9 +8382,19 @@ mod tests {
             }
         });
 
+        let fake_cli = FakeCliTestEnv::start().await;
+        fake_cli.set_behavior(&FakeCliBehavior {
+            design_always_reject: true,
+            ..Default::default()
+        });
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{addr}"))
@@ -7443,10 +8445,7 @@ mod tests {
             .run_design_workflow_inner(RunDesignWorkflowRequest {
                 task_id: draft.task_id.clone(),
                 prompt: Some("设计订单对账并发控制与异常回退方案".into()),
-                simulate_divergence: Some(true),
                 rework_rounds: Some(5),
-                hermes_binary_override: None,
-                opencode_binary_override: None,
             })
             .await
             .unwrap();
@@ -7783,7 +8782,7 @@ mod tests {
         });
 
         let helper_py = bin_dir.join("mcp_keepalive.py");
-        let fake_hermes = bin_dir.join("fake-hermes.sh");
+        let fake_hermes = bin_dir.join("hermes");
         std::fs::write(
             &helper_py,
             r##"import json, os, signal, subprocess, sys
@@ -7842,6 +8841,7 @@ signal.pause()
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&bin_dir));
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -7887,7 +8887,6 @@ signal.pause()
                 task_id: draft.task_id.clone(),
                 prompt: Some("实时走通 ModelBroker + rj-mcp-shim".into()),
                 search_query: None,
-                cli_binary_override: Some(fake_hermes.to_string_lossy().into_owned()),
             })
             .await
             .unwrap();
@@ -8310,11 +9309,18 @@ signal.pause()
         let (git_port, ca_path, auth_seen, git_shutdown, ca_dir) =
             start_step23_https_git_server(bare_repo.clone(), pat_secret.to_string()).await;
         let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let fake_cli = FakeCliTestEnv::start().await;
 
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
         state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -8380,15 +9386,20 @@ signal.pause()
             .set_gitlab_token_inner("gitlab-local", pat_secret.to_string())
             .unwrap();
         let v1_out = state
-            .run_dev_workflow_inner(RunDevWorkflowRequest {
-                task_id: draft.task_id.clone(),
-                prompt: Some("实现差异原因码校验并补充独立测试".into()),
-                simulated_dev_changes: Some(BTreeMap::from([(
-                    "src/reason_code.txt".into(),
-                    "code=DIFF_001\nstatus=ok\n".into(),
-                )])),
-                ..Default::default()
-            })
+            .run_dev_workflow_for_test(
+                RunDevWorkflowRequest {
+                    task_id: draft.task_id.clone(),
+                    prompt: Some("实现差异原因码校验并补充独立测试".into()),
+                    ..Default::default()
+                },
+                DevWorkflowTestInjection {
+                    simulated_dev_changes: Some(BTreeMap::from([(
+                        "src/reason_code.txt".into(),
+                        "code=DIFF_001\nstatus=ok\n".into(),
+                    )])),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
 
@@ -8429,24 +9440,32 @@ signal.pause()
             .all(|r| r.upstream_resolved_model.is_some() && !r.stale));
 
         // 4. Run v2 with failing test command + review disagreement -> triggers stale v1 reviews & divergence adjudication!
+        fake_cli.set_behavior(&FakeCliBehavior {
+            codex_review_verdict: Some("changes_requested".into()),
+            opencode_review_verdict: Some("approved".into()),
+            ..Default::default()
+        });
         let v2_out = state
-            .run_dev_workflow_inner(RunDevWorkflowRequest {
-                task_id: draft.task_id.clone(),
-                prompt: Some("补充空值边界处理".into()),
-                simulated_dev_changes: Some(BTreeMap::from([(
-                    "src/reason_code.txt".into(),
-                    "code=DIFF_001\nstatus=v2\n".into(),
-                )])),
-                test_program_and_args: Some(vec![
-                    "git".into(),
-                    "rev-parse".into(),
-                    "--verify".into(),
-                    "refs/heads/nonexistent-branch-for-real-exit-fail".into(),
-                ]),
-                reviewer1_changes_requested: Some(true),
-                reviewer2_changes_requested: Some(false),
-                ..Default::default()
-            })
+            .run_dev_workflow_for_test(
+                RunDevWorkflowRequest {
+                    task_id: draft.task_id.clone(),
+                    prompt: Some("补充空值边界处理".into()),
+                    test_program_and_args: Some(vec![
+                        "git".into(),
+                        "rev-parse".into(),
+                        "--verify".into(),
+                        "refs/heads/nonexistent-branch-for-real-exit-fail".into(),
+                    ]),
+                    ..Default::default()
+                },
+                DevWorkflowTestInjection {
+                    simulated_dev_changes: Some(BTreeMap::from([(
+                        "src/reason_code.txt".into(),
+                        "code=DIFF_001\nstatus=v2\n".into(),
+                    )])),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(v2_out.dev.checkpoints.len(), 2);
@@ -8631,11 +9650,18 @@ signal.pause()
         let (git_port, ca_path, _auth_seen, git_shutdown, ca_dir) =
             start_step23_https_git_server(bare_repo, pat_secret.to_string()).await;
         let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let fake_cli = FakeCliTestEnv::start().await;
 
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
         state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -8683,14 +9709,19 @@ signal.pause()
 
         // Simulate runtime creation of `.opencode/plugins/evil.ts` inside dev worktree AFTER baseline capture.
         let err = state
-            .run_dev_workflow_inner(RunDevWorkflowRequest {
-                task_id: draft.task_id.clone(),
-                prompt: Some("尝试在工作树新增未授权插件配置".into()),
-                inject_controlled_point_violation_rel_path: Some(
-                    ".opencode/plugins/evil.ts".into(),
-                ),
-                ..Default::default()
-            })
+            .run_dev_workflow_for_test(
+                RunDevWorkflowRequest {
+                    task_id: draft.task_id.clone(),
+                    prompt: Some("尝试在工作树新增未授权插件配置".into()),
+                    ..Default::default()
+                },
+                DevWorkflowTestInjection {
+                    inject_controlled_point_violation_rel_path: Some(
+                        ".opencode/plugins/evil.ts".into(),
+                    ),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap_err();
         assert!(err.contains("整合前受控点复检失败"));
@@ -8832,11 +9863,18 @@ signal.pause()
         let (git_port, ca_path, auth_seen, git_shutdown, _ca_dir) =
             start_step23_https_git_server(bare_repo.clone(), pat_secret.to_string()).await;
         let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let fake_cli = FakeCliTestEnv::start().await;
 
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
         state.managed_git.set_test_ssl_cainfo(Some(ca_path));
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -9054,10 +10092,18 @@ signal.pause()
         let root = std::env::temp_dir().join(format!("rj-step24-ops-{}", Uuid::new_v4().simple()));
         let ws_dir = root.join("workspace");
         let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let fake_cli = FakeCliTestEnv::start().await;
 
-        let state =
-            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
-                .unwrap();
+        let state = AppState::with_credential_store_and_deploy_connector_for_test(Arc::new(
+            rj_managed_git::MemoryCredentialStore::new(),
+        ))
+        .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -9226,10 +10272,14 @@ signal.pause()
         assert_eq!(ticket.status, "pending");
 
         // 5. Simulate timeout -> OutcomeUnknown + persistent write lock in state.db & session.json.
-        state.deploy_connector.simulate_next_timeout(
-            "idem-step24-1",
-            rj_tool_broker::RemoteDeployState::DeployedActive,
-        );
+        state
+            .deploy_connector
+            .as_ref()
+            .unwrap()
+            .simulate_next_timeout(
+                "idem-step24-1",
+                rj_tool_broker::RemoteDeployState::DeployedActive,
+            );
         let unknown_view = state
             .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
                 task_id: ops_sess.task_id.clone(),
@@ -9295,9 +10345,10 @@ signal.pause()
         );
 
         // 6. Simulate crash recovery on fresh AppState -> state.db syncs `outcome_unknown` + write_lock_held.
-        let recovered_state =
-            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
-                .unwrap();
+        let recovered_state = AppState::with_credential_store_and_deploy_connector_for_test(
+            Arc::new(rj_managed_git::MemoryCredentialStore::new()),
+        )
+        .unwrap();
         recovered_state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -9480,9 +10531,20 @@ signal.pause()
             }
         });
 
+        let fake_cli = FakeCliTestEnv::start().await;
+        fake_cli.set_behavior(&FakeCliBehavior {
+            custom_always_reject: true,
+            ..Default::default()
+        });
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -9540,13 +10602,11 @@ signal.pause()
         assert!(!custom1.same_model_notices.is_empty());
         assert_eq!(custom1.plan.effective_max_auto_rework, 2);
 
-        // Execute with `simulate_review_reject_rounds = 5` -> MUST stop at rework cap (2) and pause in WaitingUser!
+        // Execute with live CLI reviewer returning changes_requested -> MUST stop at rework cap (2) and pause in WaitingUser!
         let capped_out = state
             .run_custom_workflow_inner(custom_workflow::RunCustomWorkflowRequest {
                 task_id: sess1.task_id.clone(),
                 prompt: Some("起草某政务平台投标响应文档".into()),
-                simulate_review_reject_rounds: Some(5),
-                cli_binary_overrides: BTreeMap::new(),
             })
             .await
             .expect("custom workflow should pause cleanly when hitting rework cap");
@@ -9623,8 +10683,6 @@ signal.pause()
             .run_custom_workflow_inner(custom_workflow::RunCustomWorkflowRequest {
                 task_id: sess2.task_id.clone(),
                 prompt: Some("并行完成市场调研与技术标纲要".into()),
-                simulate_review_reject_rounds: None,
-                cli_binary_overrides: BTreeMap::new(),
             })
             .await
             .unwrap();
@@ -9725,9 +10783,10 @@ signal.pause()
         std::fs::create_dir_all(&ws_dir).unwrap();
 
         let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
-        let state =
-            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
-                .unwrap();
+        let state = AppState::with_credential_store_and_deploy_connector_for_test(Arc::new(
+            rj_managed_git::MemoryCredentialStore::new(),
+        ))
+        .unwrap();
         state
             .auth
             .set_cloud_base_url(format!("http://{cloud_addr}"))
@@ -9831,6 +10890,8 @@ signal.pause()
 
         state
             .deploy_connector
+            .as_ref()
+            .unwrap()
             .simulate_next_error("idem-p2-82-err", "502 Bad Gateway from deploy backend");
         let conn_err = state
             .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
@@ -9952,5 +11013,824 @@ signal.pause()
 
         let _ = cloud_shutdown.send(());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_22_missing_cli_on_path_fails_all_six_workflows_with_zero_side_effects() {
+        ensure_managed_git_helpers_built();
+        let root = std::env::temp_dir().join(format!("rj-p1-22a-{}", Uuid::new_v4().simple()));
+        let empty_bin = root.join("empty-bin");
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        // Force empty PATH search override without any CLI binaries installed.
+        state.set_test_cli_search_path(Some(&empty_bin));
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-p1-22a");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "repository.checkout".into(),
+            "repository.write".into(),
+            "environment.deploy".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: 18443,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p1-22a".into(),
+                name: "Missing CLI Check".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                    "environment.deploy".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some("https://127.0.0.1:18443/rj/demo.git".into()),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-p1-22a").unwrap();
+        state
+            .set_gitlab_token_inner("gitlab-local", "glpat-missing-cli".into())
+            .unwrap();
+
+        let assert_no_task_side_effects = |task_id: &str| {
+            let sess = state.get_task_session_inner(task_id).unwrap();
+            assert_eq!(
+                sess.active_run_id, None,
+                "task {task_id} must have no active_run_id"
+            );
+            if let Some(wf) = &sess.workflow {
+                if let Some(r) = &wf.research {
+                    assert!(r.runs.is_empty());
+                    assert!(r.artifact_id.is_none());
+                }
+                if let Some(d) = &wf.design {
+                    assert!(d.runs.is_empty());
+                    assert!(d.business_artifact_id.is_none());
+                    assert!(d.architect_artifact_id.is_none());
+                }
+                if let Some(dev) = &wf.dev {
+                    assert!(dev.checkpoints.is_empty());
+                    assert!(dev.blind_reviews.is_empty());
+                    assert!(dev.test_results.is_empty());
+                    assert!(dev.runs.is_empty());
+                }
+                if let Some(t) = &wf.test {
+                    assert!(t.test_results.is_empty());
+                    assert!(t.runs.is_empty());
+                }
+                if let Some(o) = &wf.ops {
+                    assert!(o.runs.is_empty());
+                    assert!(o.diagnostic_artifact_id.is_none());
+                    assert!(o.approval_tickets.is_empty());
+                    assert!(o.executions.is_empty());
+                }
+                if let Some(c) = &wf.custom {
+                    assert!(c.runs.is_empty());
+                    assert!(c.reviews.is_empty());
+                    assert!(c.node_traces.is_empty());
+                }
+            }
+            let bundles: Vec<_> = state
+                .list_project_artifacts_inner()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| b.task_id == task_id)
+                .collect();
+            assert!(
+                bundles.is_empty(),
+                "task {task_id} must create 0 artifacts when CLI unavailable, found {}",
+                bundles.len()
+            );
+            let c_guard = state.coordinator.read().unwrap();
+            let coord = c_guard.as_ref().unwrap();
+            assert!(
+                coord
+                    .store()
+                    .list_runs_for_task(task_id)
+                    .unwrap()
+                    .is_empty(),
+                "task {task_id} must register 0 coordinator runs when CLI unavailable"
+            );
+        };
+
+        // 1. Research (Hermes)
+        let s_res = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let err_res = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: s_res.task_id.clone(),
+                prompt: Some("调研竞品架构".into()),
+                search_query: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err_res.contains("未就绪") || err_res.contains("可执行文件"));
+        assert_no_task_side_effects(&s_res.task_id);
+
+        // 2. Design (Hermes + OpenCode)
+        let s_des = state
+            .create_task_session_inner(TaskMode::Design, None)
+            .unwrap();
+        let err_des = state
+            .run_design_workflow_inner(RunDesignWorkflowRequest {
+                task_id: s_des.task_id.clone(),
+                prompt: Some("设计方案".into()),
+                rework_rounds: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err_des.contains("未就绪") || err_des.contains("可执行文件"));
+        assert_no_task_side_effects(&s_des.task_id);
+
+        // 3. Dev (OpenCode + Codex)
+        let s_dev = state
+            .create_task_session_inner(TaskMode::Dev, None)
+            .unwrap();
+        let err_dev = state
+            .run_dev_workflow_inner(RunDevWorkflowRequest {
+                task_id: s_dev.task_id.clone(),
+                prompt: Some("开发补丁".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err_dev.contains("未就绪") || err_dev.contains("可执行文件"));
+        assert_no_task_side_effects(&s_dev.task_id);
+        assert!(!proj_dir.project_dir.join("repos/main").exists());
+        assert!(!proj_dir.project_dir.join("worktrees").exists());
+
+        // 4. Test (Codex)
+        let s_test = state
+            .create_task_session_inner(TaskMode::Test, None)
+            .unwrap();
+        let err_test = state
+            .run_test_workflow_inner(test_workflow::RunTestWorkflowRequest {
+                task_id: s_test.task_id.clone(),
+                prompt: Some("跑黑盒测试".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err_test.contains("未就绪") || err_test.contains("可执行文件"));
+        assert_no_task_side_effects(&s_test.task_id);
+
+        // 5. Ops (Codex)
+        let s_ops = state
+            .create_task_session_inner(TaskMode::Ops, None)
+            .unwrap();
+        let err_ops = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: s_ops.task_id.clone(),
+                environment: Some("staging".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err_ops.contains("未就绪") || err_ops.contains("可执行文件"));
+        assert_no_task_side_effects(&s_ops.task_id);
+
+        // 6. Custom Orchestration (Hermes + OpenCode)
+        let s_cust = state
+            .create_task_session_inner(TaskMode::Custom, None)
+            .unwrap();
+        state
+            .apply_workflow_template_inner(custom_workflow::ApplyWorkflowTemplateRequest {
+                task_id: s_cust.task_id.clone(),
+                template_id: "wt-bid-mutual-review".into(),
+            })
+            .unwrap();
+        let err_cust = state
+            .run_custom_workflow_inner(custom_workflow::RunCustomWorkflowRequest {
+                task_id: s_cust.task_id.clone(),
+                prompt: Some("起草方案".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err_cust.contains("未就绪") || err_cust.contains("可执行文件"));
+        assert_no_task_side_effects(&s_cust.task_id);
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_22_path_lookup_launches_fake_clis_and_uses_live_output() {
+        static PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        struct RestorePath(Option<std::ffi::OsString>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let _guard = PATH_LOCK.lock().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        let root = std::env::temp_dir().join(format!("rj-p1-22b-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let orig_path = std::env::var_os("PATH");
+        let mut paths = vec![fake_cli.bin_dir.clone()];
+        if let Some(ref existing) = orig_path {
+            paths.extend(std::env::split_paths(existing));
+        }
+        let joined = std::env::join_paths(paths).unwrap();
+        let _restore = RestorePath(orig_path);
+        std::env::set_var("PATH", joined);
+
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+        // Note: production AppState::with_credential_store WITHOUT set_test_cli_search_path!
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_skip_codex_prewarm(true);
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-p1-22b");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p1-22b".into(),
+                name: "PATH Lookup Check".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p1-22b").unwrap();
+
+        // 1. Research via PATH Hermes launcher
+        let s_res = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let res_out = state
+            .run_research_workflow_inner(RunResearchWorkflowRequest {
+                task_id: s_res.task_id.clone(),
+                prompt: Some("通过真实 PATH 查找并启动 Hermes".into()),
+                search_query: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_out.trace.execution_mode, "live_cli");
+        assert!(res_out.artifact.versions[0]
+            .body_markdown
+            .contains("LIVE_HERMES_OUTPUT"));
+
+        // 2. Design via PATH Hermes + OpenCode launchers
+        let s_des = state
+            .create_task_session_inner(TaskMode::Design, None)
+            .unwrap();
+        let des_out = state
+            .run_design_workflow_inner(RunDesignWorkflowRequest {
+                task_id: s_des.task_id.clone(),
+                prompt: Some("通过真实 PATH 查找并启动 OpenCode 与 Hermes".into()),
+                rework_rounds: Some(0),
+            })
+            .await
+            .unwrap();
+        assert!(des_out
+            .artifacts
+            .iter()
+            .any(|b| b.versions[0].body_markdown.contains("LIVE_OPENCODE_OUTPUT")));
+        assert!(des_out
+            .artifacts
+            .iter()
+            .any(|b| b.versions[0].body_markdown.contains("LIVE_HERMES_OUTPUT")));
+
+        // 3. Ops via PATH Codex launcher (on unconfigured deploy connector)
+        let s_ops = state
+            .create_task_session_inner(TaskMode::Ops, None)
+            .unwrap();
+        let ops_out = state
+            .run_ops_workflow_inner(ops_workflow::RunOpsWorkflowRequest {
+                task_id: s_ops.task_id.clone(),
+                environment: Some("staging".into()),
+                prompt: Some("通过真实 PATH 查找并启动 Codex".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(ops_out.artifacts[0].versions[0]
+            .body_markdown
+            .contains("LIVE_CODEX_OUTPUT"));
+        assert!(
+            fake_cli
+                .llm_requests
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 4
+        );
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_22_dev_push_gate_rejects_reviews_without_real_completed_run() {
+        let root = std::env::temp_dir().join(format!("rj-p1-22c-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        let mut ident = sample_identity("acc-p1-22c");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "repository.checkout".into(),
+            "repository.write".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        state
+            .git_credentials
+            .sync_registered_instances(vec![GitLabInstanceRegistration {
+                gitlab_instance_id: "gitlab-local".into(),
+                canonical_https_host: "127.0.0.1".into(),
+                port: 18443,
+            }])
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p1-22c".into(),
+                name: "Push Gate Check".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "repository.checkout".into(),
+                    "repository.write".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: Some("gitlab-local".into()),
+                canonical_repo_https_url: Some("https://127.0.0.1:18443/rj/demo.git".into()),
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let proj_dir = state.open_authorized_project_inner("proj-p1-22c").unwrap();
+        state
+            .set_gitlab_token_inner("gitlab-local", "glpat-gate-test".into())
+            .unwrap();
+
+        let make_dev_state = |rev_run_id: &str,
+                              rev_model: Option<&str>,
+                              exec_mode: &str,
+                              include_rev_trace: bool| {
+            let mut runs = vec![WorkflowRunTrace {
+                run_id: "run-dev-real-1".into(),
+                role_id: "r-dev".into(),
+                role_name: "开发者".into(),
+                cli: CliEngine::OpenCode,
+                model_id: "ark-code-latest".into(),
+                upstream_resolved_model: Some("doubao-pro-32k".into()),
+                catalog_revision: "c1".into(),
+                policy_revision: "p1".into(),
+                execution_mode: "live_cli".into(),
+                hermes_home: None,
+                opencode_cwd: None,
+                codex_home: None,
+                worktree_path: None,
+                protected_roots_enforced: 0,
+            }];
+            if include_rev_trace {
+                runs.push(WorkflowRunTrace {
+                    run_id: rev_run_id.into(),
+                    role_id: "r-reviewer".into(),
+                    role_name: "代码审查员".into(),
+                    cli: CliEngine::Codex,
+                    model_id: "ark-code-latest".into(),
+                    upstream_resolved_model: rev_model.map(str::to_string),
+                    catalog_revision: "c1".into(),
+                    policy_revision: "p1".into(),
+                    execution_mode: exec_mode.into(),
+                    hermes_home: None,
+                    opencode_cwd: None,
+                    codex_home: None,
+                    worktree_path: None,
+                    protected_roots_enforced: 0,
+                });
+            }
+            task_session::DevWorkflowState {
+                stage: "ready_for_push_confirmation".into(),
+                repo_id: "main".into(),
+                repo_dir: proj_dir
+                    .project_dir
+                    .join("repos/main")
+                    .to_string_lossy()
+                    .into_owned(),
+                canonical_repo_https_url: "https://127.0.0.1:18443/rj/demo.git".into(),
+                base_ref: "main".into(),
+                base_commit_sha: "abc1234".into(),
+                dev_worktree_dir: proj_dir
+                    .project_dir
+                    .join("wt-dev")
+                    .to_string_lossy()
+                    .into_owned(),
+                integration_branch: "refs/heads/rj-dev-gate".into(),
+                pre_integrate_recheck_passed: true,
+                pre_integrate_recheck_error: None,
+                same_model_notice: None,
+                checkpoints: vec![task_session::DevCheckpointRecord {
+                    checkpoint_id: "ckpt-1".into(),
+                    version: 1,
+                    artifact_id: "art-1".into(),
+                    artifact_version: 1,
+                    base_commit_sha: "abc1234".into(),
+                    base_tree_hash: "tree0".into(),
+                    head_commit_sha: "def5678".into(),
+                    tree_hash: "tree1".into(),
+                    diff_sha256: "sha1".into(),
+                    changed_files: vec!["a.rs".into()],
+                    dev_run_id: "run-dev-real-1".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    pre_integrate_recheck_passed: true,
+                    pre_integrate_recheck_error: None,
+                    integrated_branch_ref: Some("refs/heads/rj-dev-gate".into()),
+                }],
+                test_results: Vec::new(),
+                blind_reviews: vec![task_session::DevBlindReviewRecord {
+                    reviewer_role_id: "r-reviewer".into(),
+                    reviewer_role_name: "代码审查员".into(),
+                    cli: CliEngine::Codex,
+                    model_id: "ark-code-latest".into(),
+                    upstream_resolved_model: rev_model.map(str::to_string),
+                    run_id: rev_run_id.into(),
+                    checkpoint_id: "ckpt-1".into(),
+                    checkpoint_commit_sha: "def5678".into(),
+                    checkpoint_tree_hash: "tree1".into(),
+                    blind_round: 1,
+                    peer_reviews_excluded: true,
+                    status: "approved".into(),
+                    summary: "approved".into(),
+                    artifact_id: "art-1".into(),
+                    artifact_version: 1,
+                    review_id: "rev-1".into(),
+                    stale: false,
+                }],
+                divergences: Vec::new(),
+                push_state: None,
+                runs,
+            }
+        };
+
+        let synth_marker = concat!("workflow_synthesized_", "without_live_cli");
+        for (label, ds) in [
+            (
+                "empty_run_id",
+                make_dev_state("", Some("doubao-pro-32k"), "live_cli", false),
+            ),
+            (
+                "missing_run_trace",
+                make_dev_state("run-rev-ghost", Some("doubao-pro-32k"), "live_cli", false),
+            ),
+            (
+                "synthetic_model_marker",
+                make_dev_state("run-rev-synth", Some(synth_marker), "live_cli", true),
+            ),
+            (
+                "non_live_execution_mode",
+                make_dev_state(
+                    "run-rev-nonlive",
+                    Some("doubao-pro-32k"),
+                    "synthesized",
+                    true,
+                ),
+            ),
+        ] {
+            let sess = state
+                .create_task_session_inner(TaskMode::Dev, None)
+                .unwrap();
+            {
+                let mut guard = state.task_sessions.write().unwrap();
+                let s = guard.get_mut(&sess.task_id).unwrap();
+                s.workflow = Some(task_session::TaskWorkflowState {
+                    dev: Some(ds),
+                    ..Default::default()
+                });
+            }
+            let err = state
+                .request_dev_push_confirmation_inner(RequestDevPushConfirmationRequest {
+                    task_id: sess.task_id.clone(),
+                    target_branch: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("推送门禁拒绝放行"),
+                "{label}: expected push gate rejection, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_22_unconfigured_deploy_connector_fails_closed_on_confirm_and_status() {
+        let root = std::env::temp_dir().join(format!("rj-p1-22d-{}", Uuid::new_v4().simple()));
+        let ws_dir = root.join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (cloud_addr, _cloud_seq, cloud_shutdown) = start_step23_mock_cloud().await;
+
+        // Production AppState default has NO InMemoryDeployConnector configured.
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        assert!(!state.tool_broker.has_deploy_connector());
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-p1-22d");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "environment.deploy".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p1-22d".into(),
+                name: "Unconfigured Deploy Check".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "environment.deploy".into(),
+                ],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p1-22d").unwrap();
+
+        let ops_sess = state
+            .create_task_session_inner(TaskMode::Ops, None)
+            .unwrap();
+        let with_ticket = state
+            .request_ops_deploy_approval_inner(ops_workflow::RequestOpsDeployApprovalRequest {
+                task_id: ops_sess.task_id.clone(),
+                environment: "staging".into(),
+                release_version: "v9.9.9".into(),
+                rollback_plan: "rollback v9.9.8".into(),
+                verification_criteria: "200 /healthz".into(),
+                idempotency_key: Some("idem-unconfigured-deploy".into()),
+                delegate_role_id: None,
+                delegate_cli: None,
+            })
+            .await
+            .unwrap();
+        let ticket = with_ticket
+            .workflow
+            .as_ref()
+            .unwrap()
+            .ops
+            .as_ref()
+            .unwrap()
+            .approval_tickets
+            .last()
+            .unwrap()
+            .clone();
+
+        let confirm_err = state
+            .confirm_and_execute_ops_deploy_inner(ops_workflow::ConfirmOpsDeployRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: ticket.ticket_id.clone(),
+                confirmation_id: ticket.confirmation_id.clone(),
+                approved: true,
+            })
+            .unwrap_err();
+        assert!(
+            confirm_err.contains("未配置真实 CI/CD 部署连接器"),
+            "unexpected error: {confirm_err}"
+        );
+
+        let after = state.get_task_session_inner(&ops_sess.task_id).unwrap();
+        let ops_wf = after.workflow.unwrap().ops.unwrap();
+        assert_eq!(ops_wf.approval_tickets.last().unwrap().status, "failed");
+        assert_ne!(ops_wf.stage, "deploy_succeeded");
+        assert!(ops_wf.executions.iter().all(|e| e.status == "failed"));
+
+        let status_err = state
+            .check_ops_deploy_status_inner(ops_workflow::CheckOpsDeployStatusRequest {
+                task_id: ops_sess.task_id.clone(),
+                ticket_id: Some(ticket.ticket_id),
+            })
+            .unwrap_err();
+        assert!(status_err.contains("未配置真实 CI/CD 部署连接器"));
+
+        let _ = cloud_shutdown.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_22_product_code_contains_no_synthesized_markers_or_placeholder_file() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let synth_needle = concat!("workflow_synthesized_", "without_live_cli");
+        let placeholder_needle = concat!("dev_", "implementation.txt");
+
+        let mut files_to_scan = Vec::new();
+        for dir in [
+            repo_root.join("apps/desktop/src-tauri/src"),
+            repo_root.join("crates/tool-broker/src"),
+            repo_root.join("crates/agent-adapter/src"),
+            repo_root.join("crates/roles/src"),
+        ] {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let p = entry.unwrap().path();
+                if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    files_to_scan.push(p);
+                }
+            }
+        }
+
+        for file_path in files_to_scan {
+            let src = std::fs::read_to_string(&file_path).unwrap();
+            // Strip `#[cfg(test)] mod tests { ... }` / `#[cfg(test)]` blocks cleanly via brace counting.
+            let mut non_test_lines = Vec::new();
+            let mut in_cfg_test = false;
+            let mut pending_cfg_test_item = false;
+            let mut brace_depth: i32 = 0;
+            for line in src.lines() {
+                let trimmed = line.trim();
+                if !in_cfg_test {
+                    if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(any(test")
+                    {
+                        pending_cfg_test_item = true;
+                        continue;
+                    }
+                    if pending_cfg_test_item {
+                        let opens = line.chars().filter(|&c| c == '{').count() as i32;
+                        let closes = line.chars().filter(|&c| c == '}').count() as i32;
+                        if opens > 0 {
+                            in_cfg_test = true;
+                            brace_depth = opens - closes;
+                            pending_cfg_test_item = false;
+                            if brace_depth <= 0 {
+                                in_cfg_test = false;
+                            }
+                            continue;
+                        }
+                        if trimmed.ends_with(';') {
+                            pending_cfg_test_item = false;
+                        }
+                        continue;
+                    }
+                    non_test_lines.push(line);
+                } else {
+                    let opens = line.chars().filter(|&c| c == '{').count() as i32;
+                    let closes = line.chars().filter(|&c| c == '}').count() as i32;
+                    brace_depth += opens - closes;
+                    if brace_depth <= 0 {
+                        in_cfg_test = false;
+                    }
+                }
+            }
+            let prod_src = non_test_lines.join("\n");
+            assert!(
+                !prod_src.contains(synth_needle),
+                "found synthetic CLI fallback marker in production file {}",
+                file_path.display()
+            );
+            assert!(
+                !prod_src.contains(placeholder_needle),
+                "found placeholder file literal in production file {}",
+                file_path.display()
+            );
+            assert!(
+                !prod_src.contains("InMemoryDeployConnector")
+                    || file_path.ends_with("crates/tool-broker/src/deploy.rs")
+                    || file_path.ends_with("crates/tool-broker/src/lib.rs"),
+                "found InMemoryDeployConnector in non-test production file {}",
+                file_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn p1_23_ipc_requests_reject_removed_test_injection_fields() {
+        // 1. Research
+        let err_res = serde_json::from_str::<RunResearchWorkflowRequest>(
+            r#"{"task_id":"t1","cli_binary_override":"/bin/sh"}"#,
+        )
+        .unwrap_err();
+        assert!(err_res.to_string().contains("unknown field"));
+
+        // 2. Design
+        for field in [
+            r#""simulate_divergence":true"#,
+            r#""hermes_binary_override":"/bin/sh""#,
+            r#""opencode_binary_override":"/bin/sh""#,
+        ] {
+            let payload = format!(r#"{{"task_id":"t1",{field}}}"#);
+            let err = serde_json::from_str::<RunDesignWorkflowRequest>(&payload).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
+
+        // 3. Dev
+        for field in [
+            r#""simulated_dev_changes":{"a.txt":"x"}"#,
+            r#""simulate_divergence":true"#,
+            r#""reviewer1_changes_requested":true"#,
+            r#""reviewer2_changes_requested":false"#,
+            r#""inject_controlled_point_violation_rel_path":".opencode/evil.json""#,
+            r#""opencode_binary_override":"/bin/sh""#,
+            r#""codex_binary_override":"/bin/sh""#,
+        ] {
+            let payload = format!(r#"{{"task_id":"t1",{field}}}"#);
+            let err = serde_json::from_str::<RunDevWorkflowRequest>(&payload).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
+
+        // 4. Test (test_program_and_args & cli_override are kept; cli_binary_override rejected)
+        let ok_test = serde_json::from_str::<test_workflow::RunTestWorkflowRequest>(
+            r#"{"task_id":"t1","test_program_and_args":["echo","ok"],"cli_override":"codex"}"#,
+        );
+        assert!(ok_test.is_ok());
+        let err_test = serde_json::from_str::<test_workflow::RunTestWorkflowRequest>(
+            r#"{"task_id":"t1","cli_binary_override":"/bin/sh"}"#,
+        )
+        .unwrap_err();
+        assert!(err_test.to_string().contains("unknown field"));
+
+        // 5. Ops
+        let err_ops = serde_json::from_str::<ops_workflow::RunOpsWorkflowRequest>(
+            r#"{"task_id":"t1","cli_binary_override":"/bin/sh"}"#,
+        )
+        .unwrap_err();
+        assert!(err_ops.to_string().contains("unknown field"));
+
+        // 6. Custom
+        for field in [
+            r#""simulate_review_reject_rounds":3"#,
+            r#""cli_binary_overrides":{"hermes":"/bin/sh"}"#,
+        ] {
+            let payload = format!(r#"{{"task_id":"t1",{field}}}"#);
+            let err = serde_json::from_str::<custom_workflow::RunCustomWorkflowRequest>(&payload)
+                .unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
     }
 }

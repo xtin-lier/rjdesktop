@@ -1,8 +1,12 @@
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-utils"))]
 use std::sync::{Arc, RwLock};
 
+#[cfg(any(test, feature = "test-utils"))]
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-utils"))]
 use uuid::Uuid;
 
 /// Per-run backend configuration for the built-in managed CI/Deploy MCP connector (`rj-ci-deploy`).
@@ -101,6 +105,7 @@ pub trait ManagedDeployConnector: Send + Sync {
     ) -> Result<DeployExecutionResponse, String>;
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone)]
 struct StoredDeployment {
     deployment_id: String,
@@ -112,6 +117,7 @@ struct StoredDeployment {
     detail: String,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 struct InMemoryDeployInner {
     deployments_by_idem: BTreeMap<String, StoredDeployment>,
@@ -121,13 +127,15 @@ struct InMemoryDeployInner {
     extra_logs: BTreeMap<String, Vec<String>>,
 }
 
-/// Thread-safe managed CI/Deploy connector with idempotency tracking, rollback support,
-/// and deterministic timeout simulation for `outcome_unknown` verification.
+/// Thread-safe in-memory CI/Deploy connector for tests (idempotency tracking, rollback support,
+/// and deterministic timeout simulation for `outcome_unknown` verification).
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]
 pub struct InMemoryDeployConnector {
     inner: Arc<RwLock<InMemoryDeployInner>>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryDeployConnector {
     pub fn new() -> Self {
         Self::default()
@@ -168,6 +176,7 @@ impl InMemoryDeployConnector {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl ManagedDeployConnector for InMemoryDeployConnector {
     fn read_logs(
         &self,

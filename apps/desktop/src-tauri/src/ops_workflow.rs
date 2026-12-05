@@ -9,7 +9,6 @@
 //!   blocks direct retry, requires `query_deploy_status` check before resolution, and supports `01 §8`
 //!   manual write-lock release preserving `"停止未确认（已手动释放）"`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -51,7 +50,10 @@ use crate::task_session::{
     OpsDeployStatusCheck, OpsWorkflowState, StoredTaskSession, TaskWorkflowState, TimelineEvent,
     WorkflowRunTrace,
 };
-use crate::workflows::{authorize_run_with_cloud, prepare_managed_cli_runtime};
+use crate::workflows::{
+    authorize_run_with_cloud, cli_engine_display_name, prepare_managed_cli_runtime,
+    run_prepared_cli_turn, CliBinaryRegistry,
+};
 
 pub const D10_BOUNDARY_NOTICE: &str = "D10 边界：首版运维仅限受管部署/CI MCP 连接器（rj-ci-deploy），不开放本机 Shell 排障例外；云端 RBAC 不宣称阻断同 OS 用户在本机终端直连 SSH/kubectl。";
 pub const DEFAULT_ALLOWED_DEPLOY_ENVIRONMENTS: &[&str] = &["staging", "production"];
@@ -67,6 +69,7 @@ fn validate_allowed_deploy_environment(env_name: &str) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunOpsWorkflowRequest {
     pub task_id: String,
     #[serde(default)]
@@ -90,11 +93,10 @@ pub struct RunOpsWorkflowRequest {
     pub delegate_role_id: Option<String>,
     #[serde(default)]
     pub delegate_cli: Option<CliEngine>,
-    #[serde(default)]
-    pub cli_binary_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestOpsDeployApprovalRequest {
     pub task_id: String,
     pub environment: String,
@@ -110,6 +112,7 @@ pub struct RequestOpsDeployApprovalRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfirmOpsDeployRequest {
     pub task_id: String,
     pub ticket_id: String,
@@ -118,6 +121,7 @@ pub struct ConfirmOpsDeployRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckOpsDeployStatusRequest {
     pub task_id: String,
     #[serde(default)]
@@ -125,6 +129,7 @@ pub struct CheckOpsDeployStatusRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolveOpsOutcomeUnknownRequest {
     pub task_id: String,
     /// `"confirm_deployed" | "confirm_not_deployed_or_rolled_back"`
@@ -133,6 +138,7 @@ pub struct ResolveOpsOutcomeUnknownRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManualReleaseOpsWriteLockRequest {
     pub task_id: String,
     pub reason: String,
@@ -222,6 +228,7 @@ pub async fn execute_ops_workflow(
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: &Arc<ManagedGitService>,
+    cli_registry: &CliBinaryRegistry,
     session: &mut StoredTaskSession,
     req: RunOpsWorkflowRequest,
 ) -> Result<(Vec<ArtifactBundleView>, OpsWorkflowState), String> {
@@ -313,6 +320,8 @@ pub async fn execute_ops_workflow(
         req.delegate_cli,
         roles_store,
     )?;
+    // Resolve real CLI binary upfront before authorizing Runs, checking out code, or writing artifacts.
+    let cli_binary = cli_registry.resolve(ops_assign.cli)?;
 
     let repos_dir = dir.project_dir.join("repos");
     let repo_dir = repos_dir.join("main");
@@ -471,20 +480,44 @@ pub async fn execute_ops_workflow(
         browser_bridge,
         Some(managed_git),
         has_local_repo.then_some(ops_worktree_dir.as_path()),
-        req.cli_binary_override.as_deref().map(PathBuf::from),
+        cli_binary,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
     .await?;
 
-    // Read-only logs via managed connector `rj-ci-deploy.read_logs` (works even without `environment.deploy`).
-    let logs = tool_broker
-        .controlled_deploy_read_logs(
-            &ops_run_id,
-            &dir.project_id,
-            env_name,
-            req.service.as_deref(),
-            50,
+    // Read-only logs via managed connector `rj-ci-deploy.read_logs` when configured;
+    // when unconfigured in production, honestly record unconfigured status instead of fabricating logs.
+    let (service_name, diagnostic_logs, connector_status_note) = if tool_broker
+        .has_deploy_connector()
+    {
+        let logs = tool_broker
+            .controlled_deploy_read_logs(
+                &ops_run_id,
+                &dir.project_id,
+                env_name,
+                req.service.as_deref(),
+                50,
+            )
+            .map_err(|e| format!("受管连接器读取日志失败：{e}"))?;
+        (
+            logs.service,
+            logs.lines,
+            "受管连接器 `rj-ci-deploy.read_logs`（已连接，只读诊断）".to_string(),
         )
-        .map_err(|e| format!("受管连接器读取日志失败：{e}"))?;
+    } else {
+        let svc = req
+            .service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let unconfigured_note =
+            "未配置真实 CI/CD 部署连接器（rj-ci-deploy）：仅执行只读本地分析，无法获取远端日志或执行远端部署"
+                .to_string();
+        (svc, vec![unconfigured_note.clone()], unconfigured_note)
+    };
 
     let task_prompt = req
         .prompt
@@ -492,6 +525,29 @@ pub async fn execute_ops_workflow(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("经受管连接器进行只读日志诊断并拟定变更验证计划");
+
+    let ops_cli_prompt = format!(
+        "【运维诊断与发布准备 · {env_name}】\n\
+         任务：{}\n\
+         运维诉求：{task_prompt}\n\
+         目标环境：`{env_name}`\n\
+         目标服务：`{service_name}`\n\
+         连接器状态：{connector_status_note}\n\
+         边界约束：{D10_BOUNDARY_NOTICE}\n\n\
+         受管连接器日志摘要：\n```\n{}\n```\n\
+         请给出诊断结论、回滚预案检查要点与风险提示（禁止任何本地 Shell 越权建议）。",
+        session.title,
+        diagnostic_logs.join("\n")
+    );
+    let (live_diag_body, upstream_resolved_model) = run_prepared_cli_turn(
+        ops_part.cli,
+        &ops_runtime,
+        &ops_run_id,
+        &ops_cli_prompt,
+        model_broker,
+    )
+    .await?;
+
     let existing_diag_id = session
         .workflow
         .as_ref()
@@ -510,28 +566,31 @@ pub async fn execute_ops_workflow(
                 format: "markdown".into(),
                 title: format!("{} · 运维诊断报告", session.title),
                 summary: format!(
-                    "受管连接器只读诊断（环境：{env_name}，服务：{}，日志 {} 条）",
-                    logs.service,
-                    logs.lines.len()
+                    "运维诊断（环境：{env_name}，服务：{service_name}，日志 {} 条）",
+                    diagnostic_logs.len()
                 ),
                 body_markdown: format!(
                     "# 运维诊断与发布准备（{env_name}）\n\n\
                      - 目标环境：`{env_name}`\n\
-                     - 目标服务：`{}`\n\
+                     - 目标服务：`{service_name}`\n\
                      - 任务诉求：{task_prompt}\n\
-                     - 连接器：`rj-ci-deploy.read_logs`（只读，不自动执行变更）\n\
+                     - 连接器状态：{connector_status_note}\n\
                      - {D10_BOUNDARY_NOTICE}\n\n\
-                     ## 日志摘要\n```\n{}\n```\n",
-                    logs.service,
-                    logs.lines.join("\n")
+                     ## 日志摘要\n```\n{}\n```\n\n\
+                     ## 运维 Agent 诊断分析\n{live_diag_body}\n",
+                    diagnostic_logs.join("\n")
                 ),
                 tables: vec![ArtifactTable {
                     title: "运维诊断元数据".into(),
                     headers: vec!["字段".into(), "值".into()],
                     rows: vec![
                         vec!["environment".into(), env_name.to_string()],
-                        vec!["service".into(), logs.service.clone()],
+                        vec!["service".into(), service_name.clone()],
                         vec!["connector".into(), "rj-ci-deploy".into()],
+                        vec![
+                            "connector_configured".into(),
+                            tool_broker.has_deploy_connector().to_string(),
+                        ],
                         vec![
                             "has_deploy_capability".into(),
                             base_project_ctx
@@ -548,9 +607,13 @@ pub async fn execute_ops_workflow(
                     actor_type: "agent".into(),
                     role_id: ops_part.role_id.clone(),
                     role_name: ops_part.role_name.clone(),
-                    cli: Some("codex".into()),
+                    cli: Some(cli_engine_display_name(ops_part.cli).into()),
                     model_id: Some(ops_part.model_id.clone()),
-                    upstream_resolved_model: Some("workflow_synthesized_without_live_cli".into()),
+                    upstream_resolved_model: Some(
+                        upstream_resolved_model
+                            .clone()
+                            .unwrap_or_else(|| "upstream_undisclosed".into()),
+                    ),
                     run_id: Some(ops_run_id.clone()),
                 },
             },
@@ -563,7 +626,7 @@ pub async fn execute_ops_workflow(
         role_name: ops_part.role_name.clone(),
         cli: ops_part.cli,
         model_id: ops_part.model_id.clone(),
-        upstream_resolved_model: None,
+        upstream_resolved_model,
         catalog_revision: ops_grant.catalog_revision,
         policy_revision: ops_grant.policy_revision,
         execution_mode: ops_runtime.execution_mode,
@@ -583,7 +646,7 @@ pub async fn execute_ops_workflow(
     let ops_state = {
         let ops = ensure_ops_state_mut(session);
         ops.stage = "diagnostics_ready".into();
-        ops.diagnostic_logs = logs.lines.clone();
+        ops.diagnostic_logs = diagnostic_logs;
         ops.diagnostic_artifact_id = Some(diag_art.artifact_id.clone());
         ops.diagnostic_artifact_version = Some(diag_art.version);
         ops.runs.push(trace);
@@ -605,9 +668,8 @@ pub async fn execute_ops_workflow(
         actor_role_name: Some(ops_part.role_name),
         actor_cli: Some(ops_part.cli),
         text: format!(
-            "已完成受管连接器只读日志诊断（{env_name}/{}，{} 条日志），生成运维诊断报告 v{}。",
-            logs.service,
-            logs.lines.len(),
+            "已完成受管连接器只读日志诊断（{env_name}/{service_name}，{} 条日志），生成运维诊断报告 v{}。",
+            ops_state.diagnostic_logs.len(),
             diag_art.version
         ),
         attachments: Vec::new(),
@@ -622,7 +684,7 @@ pub async fn execute_ops_workflow(
         "ops_diagnostics_completed",
         json!({
             "environment": env_name,
-            "service": logs.service,
+            "service": service_name,
             "artifact_id": diag_art.artifact_id,
             "artifact_version": diag_art.version,
         }),
@@ -937,6 +999,14 @@ pub fn confirm_and_execute_ops_deploy(
         .contains(CAP_ENVIRONMENT_DEPLOY)
     {
         return Err("缺少 environment.deploy 权限，拒绝执行部署".to_string());
+    }
+
+    if !tool_broker.has_deploy_connector() {
+        let err_msg =
+            "未配置真实 CI/CD 部署连接器（rj-ci-deploy）：产品默认不预装模拟部署连接器，无法执行远端部署；请先配置真实 CI/CD 连接器后再试（当前审批单未标记成功）"
+                .to_string();
+        record_ops_deploy_failure(account_id, coord, session, &ticket, &err_msg);
+        return Err(err_msg);
     }
 
     let effective_catalog = if catalog.is_empty() {
@@ -1282,6 +1352,13 @@ pub fn check_ops_deploy_status(
         })
         .cloned()
         .ok_or_else(|| "当前任务尚无部署审批单可查询".to_string())?;
+
+    if !tool_broker.has_deploy_connector() {
+        return Err(
+            "未配置真实 CI/CD 部署连接器（rj-ci-deploy），无法查询远端部署状态；请先配置真实 CI/CD 连接器后再试"
+                .to_string(),
+        );
+    }
 
     // Ensure a read-only check Run is registered in ApprovalService (handles post-crash restart).
     let check_run_id = if approval.run_registration(&ticket.run_id).is_ok() {

@@ -7,18 +7,21 @@
 //! - Human divergence adjudication & two-step single-use human push confirmation (`repository.write` never auto-approved).
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rj_agent_adapter::{AgentAdapter, CliEngine};
+use rj_agent_adapter::CliEngine;
 use rj_approval::{ApprovalService, HumanActionConfirmation};
 use rj_artifact_store::{
     ArtifactBundleView, ArtifactProducer, ArtifactTable, CreateArtifactVersionInput,
-    InputArtifactRef, LocalArtifactStore, ReviewFinding, ReviewStatus, SubmitReviewInput,
+    InputArtifactRef, LocalArtifactStore, ReviewStatus, SubmitReviewInput,
 };
 use rj_auth::AuthorizedProject;
 use rj_browser_bridge::BrowserBridgeService;
@@ -50,9 +53,13 @@ use crate::task_session::{
     DevTestResult, DevWorkflowState, StoredTaskSession, TaskParticipantView, TaskWorkflowState,
     TimelineEvent, WorkflowRunTrace,
 };
-use crate::workflows::{authorize_run_with_cloud, prepare_managed_cli_runtime};
+use crate::workflows::{
+    authorize_run_with_cloud, cli_engine_display_name, parse_cli_review_output,
+    prepare_managed_cli_runtime, run_prepared_cli_turn, CliBinaryRegistry,
+};
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunDevWorkflowRequest {
     pub task_id: String,
     pub prompt: Option<String>,
@@ -66,23 +73,17 @@ pub struct RunDevWorkflowRequest {
     pub enable_second_reviewer: Option<bool>,
     #[serde(default)]
     pub test_program_and_args: Option<Vec<String>>,
-    #[serde(default)]
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub struct DevWorkflowTestInjection {
     pub simulated_dev_changes: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    pub simulate_divergence: Option<bool>,
-    #[serde(default)]
-    pub reviewer1_changes_requested: Option<bool>,
-    #[serde(default)]
-    pub reviewer2_changes_requested: Option<bool>,
-    #[serde(default)]
     pub inject_controlled_point_violation_rel_path: Option<String>,
-    #[serde(default)]
-    pub opencode_binary_override: Option<String>,
-    #[serde(default)]
-    pub codex_binary_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdjudicateDevDivergenceRequest {
     pub task_id: String,
     pub divergence_id: String,
@@ -92,6 +93,7 @@ pub struct AdjudicateDevDivergenceRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestDevPushConfirmationRequest {
     pub task_id: String,
     #[serde(default)]
@@ -99,6 +101,7 @@ pub struct RequestDevPushConfirmationRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfirmDevPushRequest {
     pub task_id: String,
     pub confirmation_id: String,
@@ -212,6 +215,7 @@ pub async fn request_repository_grant_from_cloud(
     })
 }
 
+#[cfg(test)]
 fn validate_safe_worktree_rel_path(rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if p.is_absolute() || rel.trim().is_empty() {
@@ -454,6 +458,145 @@ pub async fn execute_dev_workflow(
     auth_proj: &AuthorizedProject,
     base_project_ctx: &ProjectCapabilityContext,
     knowledge_auth: &KnowledgeAuthContext,
+    knowledge_store: &LocalKnowledgeStore,
+    artifacts: &LocalArtifactStore,
+    coord: &PersistentCoordinator,
+    roles_store: &LocalRoleStore,
+    catalog: &[ModelCatalogEntry],
+    approval: &Arc<ApprovalService>,
+    supervisor: &Arc<LocalRunSupervisor>,
+    recheck_monitor: &Arc<ControlledPointMonitor>,
+    model_broker: &Arc<ModelBrokerService>,
+    broker_base_url: &str,
+    upstream_model_url: &str,
+    tool_broker: &Arc<ToolBrokerService>,
+    egress_proxy: &Arc<EgressProxyService>,
+    browser_bridge: &Arc<BrowserBridgeService>,
+    managed_git: &Arc<ManagedGitService>,
+    cli_registry: &CliBinaryRegistry,
+    session: &mut StoredTaskSession,
+    req: RunDevWorkflowRequest,
+) -> Result<
+    (
+        Vec<ArtifactBundleView>,
+        DevWorkflowState,
+        Vec<BlindReviewPromptCapture>,
+    ),
+    String,
+> {
+    execute_dev_workflow_impl(
+        cloud_base_url,
+        bearer_token,
+        workspace,
+        account_id,
+        dir,
+        auth_proj,
+        base_project_ctx,
+        knowledge_auth,
+        knowledge_store,
+        artifacts,
+        coord,
+        roles_store,
+        catalog,
+        approval,
+        supervisor,
+        recheck_monitor,
+        model_broker,
+        broker_base_url,
+        upstream_model_url,
+        tool_broker,
+        egress_proxy,
+        browser_bridge,
+        managed_git,
+        cli_registry,
+        session,
+        req,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_dev_workflow_for_test(
+    cloud_base_url: &str,
+    bearer_token: &str,
+    workspace: Option<&WorkspaceBinding>,
+    account_id: &str,
+    dir: &LocalProjectDir,
+    auth_proj: &AuthorizedProject,
+    base_project_ctx: &ProjectCapabilityContext,
+    knowledge_auth: &KnowledgeAuthContext,
+    knowledge_store: &LocalKnowledgeStore,
+    artifacts: &LocalArtifactStore,
+    coord: &PersistentCoordinator,
+    roles_store: &LocalRoleStore,
+    catalog: &[ModelCatalogEntry],
+    approval: &Arc<ApprovalService>,
+    supervisor: &Arc<LocalRunSupervisor>,
+    recheck_monitor: &Arc<ControlledPointMonitor>,
+    model_broker: &Arc<ModelBrokerService>,
+    broker_base_url: &str,
+    upstream_model_url: &str,
+    tool_broker: &Arc<ToolBrokerService>,
+    egress_proxy: &Arc<EgressProxyService>,
+    browser_bridge: &Arc<BrowserBridgeService>,
+    managed_git: &Arc<ManagedGitService>,
+    cli_registry: &CliBinaryRegistry,
+    session: &mut StoredTaskSession,
+    req: RunDevWorkflowRequest,
+    test_injection: DevWorkflowTestInjection,
+) -> Result<
+    (
+        Vec<ArtifactBundleView>,
+        DevWorkflowState,
+        Vec<BlindReviewPromptCapture>,
+    ),
+    String,
+> {
+    execute_dev_workflow_impl(
+        cloud_base_url,
+        bearer_token,
+        workspace,
+        account_id,
+        dir,
+        auth_proj,
+        base_project_ctx,
+        knowledge_auth,
+        knowledge_store,
+        artifacts,
+        coord,
+        roles_store,
+        catalog,
+        approval,
+        supervisor,
+        recheck_monitor,
+        model_broker,
+        broker_base_url,
+        upstream_model_url,
+        tool_broker,
+        egress_proxy,
+        browser_bridge,
+        managed_git,
+        cli_registry,
+        session,
+        req,
+        Some(&test_injection),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_dev_workflow_impl(
+    cloud_base_url: &str,
+    bearer_token: &str,
+    workspace: Option<&WorkspaceBinding>,
+    account_id: &str,
+    dir: &LocalProjectDir,
+    auth_proj: &AuthorizedProject,
+    base_project_ctx: &ProjectCapabilityContext,
+    knowledge_auth: &KnowledgeAuthContext,
     _knowledge_store: &LocalKnowledgeStore,
     artifacts: &LocalArtifactStore,
     coord: &PersistentCoordinator,
@@ -469,8 +612,10 @@ pub async fn execute_dev_workflow(
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: &Arc<ManagedGitService>,
+    cli_registry: &CliBinaryRegistry,
     session: &mut StoredTaskSession,
     req: RunDevWorkflowRequest,
+    #[cfg(test)] test_injection: Option<&DevWorkflowTestInjection>,
 ) -> Result<
     (
         Vec<ArtifactBundleView>,
@@ -589,6 +734,16 @@ pub async fn execute_dev_workflow(
     let dev_worktree_dir = worktrees_dir.join(&session.task_id).join("dev");
     let tester_worktree_dir = worktrees_dir.join(&session.task_id).join("tester");
 
+    // Pre-resolve every required real CLI binary before creating Runs, worktrees, or commits.
+    let mut required_clis = vec![dev_assign.cli, rev1_assign.cli];
+    if let Some((r2, _)) = &rev2_pair {
+        required_clis.push(r2.cli);
+    }
+    if let Some((t, _)) = &tester_pair {
+        required_clis.push(t.cli);
+    }
+    let resolved_clis = cli_registry.resolve_all(&required_clis)?;
+
     // 1. Pre-checkout participant view for `runs/authorize` of `r-dev`.
     let pre_dev_ctx = build_dev_project_ctx(
         base_project_ctx,
@@ -613,6 +768,16 @@ pub async fn execute_dev_workflow(
         return Err(format!(
             "开发者「{}」不兼容或模型不可用",
             dev_part_pre.role_name
+        ));
+    }
+    let rev1_part_pre = pre_parts
+        .iter()
+        .find(|p| p.role_id == rev1_assign.role_id)
+        .ok_or_else(|| "无法解析第一审查员参与者".to_string())?;
+    if !rev1_part_pre.effective_capabilities.compatible || !rev1_part_pre.available {
+        return Err(format!(
+            "代码审查员「{}」不可用或不兼容",
+            rev1_part_pre.role_name
         ));
     }
 
@@ -706,6 +871,15 @@ pub async fn execute_dev_workflow(
         .ok_or_else(|| "无法解析开发者参与者".to_string())?
         .clone();
 
+    let dev_cli_binary = resolved_clis
+        .get(cli_engine_display_name(dev_part.cli))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "未解析开发者 CLI：{}",
+                cli_engine_display_name(dev_part.cli)
+            )
+        })?;
     let dev_runtime = prepare_managed_cli_runtime(
         workspace,
         account_id,
@@ -727,7 +901,9 @@ pub async fn execute_dev_workflow(
         browser_bridge,
         Some(managed_git),
         Some(&dev_worktree_dir),
-        req.opencode_binary_override.as_deref().map(PathBuf::from),
+        dev_cli_binary,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
     .await?;
 
@@ -738,31 +914,15 @@ pub async fn execute_dev_workflow(
         .filter(|s| !s.is_empty())
         .unwrap_or("按开发文档实现功能补丁并形成不可变检查点");
 
-    let mut dev_upstream_model = None;
-    let mut dev_live_note = None;
-    if req.opencode_binary_override.is_some() {
-        if let (Some(adapter), Some(prepared)) =
-            (&dev_runtime.opencode_adapter, &dev_runtime.prepared_run)
-        {
-            adapter
-                .start(prepared.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let text = adapter
-                .send_prompt(&dev_run_id, task_prompt)
-                .await
-                .map_err(|e| e.to_string())?;
-            dev_live_note = Some(text);
-            let _ = adapter.cancel(&dev_run_id).await;
-            dev_upstream_model = model_broker
-                .records_for_run(&dev_run_id)
-                .into_iter()
-                .filter_map(|r| r.upstream_model)
-                .next_back();
-        }
-    }
+    let (dev_live_text, dev_upstream_model) = run_prepared_cli_turn(
+        dev_part.cli,
+        &dev_runtime,
+        &dev_run_id,
+        task_prompt,
+        model_broker,
+    )
+    .await?;
 
-    // Apply requested or default worktree edits strictly inside `dev_worktree_dir`.
     let prev_ckpt_count = session
         .workflow
         .as_ref()
@@ -771,7 +931,8 @@ pub async fn execute_dev_workflow(
         .unwrap_or(0);
     let next_ckpt_ver = prev_ckpt_count + 1;
 
-    if let Some(ref changes) = req.simulated_dev_changes {
+    #[cfg(test)]
+    if let Some(changes) = test_injection.and_then(|t| t.simulated_dev_changes.as_ref()) {
         for (rel, content) in changes {
             let safe_rel = validate_safe_worktree_rel_path(rel)?;
             let target = dev_worktree_dir.join(safe_rel);
@@ -780,19 +941,6 @@ pub async fn execute_dev_workflow(
             }
             fs::write(&target, content).map_err(|e| e.to_string())?;
         }
-    } else if req.opencode_binary_override.is_none() {
-        let default_file = dev_worktree_dir.join("src/dev_implementation.txt");
-        if let Some(parent) = default_file.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(
-            &default_file,
-            format!(
-                "task={}\ncheckpoint=v{next_ckpt_ver}\nprompt={task_prompt}\n",
-                session.task_id
-            ),
-        )
-        .map_err(|e| e.to_string())?;
     }
 
     // 5. Commit immutable checkpoint in `dev_worktree_dir` & persist immutable `ArtifactVersion`.
@@ -855,7 +1003,7 @@ pub async fn execute_dev_workflow(
                      - 检查点 Commit：`{}`\n\
                      - Tree Hash：`{}`\n\
                      - Diff SHA-256：`{}`\n\
-                     - 变更文件：{}\n{}\n\n```diff\n{diff_excerpt}\n```\n",
+                     - 变更文件：{}\n\n## 开发者实时输出\n{}\n\n```diff\n{diff_excerpt}\n```\n",
                     ckpt_commit.head_commit_sha,
                     ckpt_commit.tree_hash,
                     ckpt_commit.diff_sha256,
@@ -864,10 +1012,7 @@ pub async fn execute_dev_workflow(
                     } else {
                         ckpt_commit.changed_files.join(", ")
                     },
-                    dev_live_note
-                        .as_deref()
-                        .map(|n| format!("\n## 开发者输出摘要\n{n}\n"))
-                        .unwrap_or_default()
+                    dev_live_text,
                 ),
                 tables: vec![ArtifactTable {
                     title: "检查点元数据".into(),
@@ -890,17 +1035,13 @@ pub async fn execute_dev_workflow(
                     actor_type: "agent".into(),
                     role_id: dev_part.role_id.clone(),
                     role_name: dev_part.role_name.clone(),
-                    cli: Some("opencode".into()),
+                    cli: Some(cli_engine_display_name(dev_part.cli).into()),
                     model_id: Some(dev_part.model_id.clone()),
-                    upstream_resolved_model: Some(dev_upstream_model.clone().unwrap_or_else(
-                        || {
-                            if req.opencode_binary_override.is_some() {
-                                "upstream_undisclosed".into()
-                            } else {
-                                "workflow_synthesized_without_live_cli".into()
-                            }
-                        },
-                    )),
+                    upstream_resolved_model: Some(
+                        dev_upstream_model
+                            .clone()
+                            .unwrap_or_else(|| "upstream_undisclosed".into()),
+                    ),
                     run_id: Some(dev_run_id.clone()),
                 },
             },
@@ -908,7 +1049,10 @@ pub async fn execute_dev_workflow(
         .map_err(|e| e.to_string())?;
 
     // Optional test injection for A09 pre-integrate violation verification.
-    if let Some(ref rel_violation) = req.inject_controlled_point_violation_rel_path {
+    #[cfg(test)]
+    if let Some(rel_violation) =
+        test_injection.and_then(|t| t.inject_controlled_point_violation_rel_path.as_deref())
+    {
         let p = Path::new(rel_violation);
         if p.is_absolute()
             || p.components().any(|c| {
@@ -1174,6 +1318,15 @@ pub async fn execute_dev_workflow(
                 })
                 .map_err(|e| format!("创建独立测试工作树或核验树哈希失败：{e}"))?;
 
+            let tester_cli_binary = resolved_clis
+                .get(cli_engine_display_name(tester_part.cli))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "未解析测试 CLI：{}",
+                        cli_engine_display_name(tester_part.cli)
+                    )
+                })?;
             let tester_runtime = prepare_managed_cli_runtime(
                 workspace,
                 account_id,
@@ -1195,7 +1348,9 @@ pub async fn execute_dev_workflow(
                 browser_bridge,
                 Some(managed_git),
                 Some(&tester_worktree_dir),
-                req.codex_binary_override.as_deref().map(PathBuf::from),
+                tester_cli_binary,
+                #[cfg(test)]
+                cli_registry.skip_codex_prewarm,
             )
             .await?;
 
@@ -1203,6 +1358,23 @@ pub async fn execute_dev_workflow(
                 &tester_worktree_dir,
                 req.test_program_and_args.as_deref(),
             )?;
+
+            let tester_prompt = format!(
+                "请基于以下独立测试工作树核验结果撰写测试报告摘要：\n\
+                 - 检查点：{ckpt_id} (commit `{verified_commit}`, tree `{verified_tree}`)\n\
+                 - 真实命令：`{cmd_display}`\n\
+                 - 退出码：`{exit_code:?}`\n\
+                 - 是否通过：{passed}\n\n\
+                 命令输出节选：\n```\n{output_excerpt}\n```"
+            );
+            let (tester_live_text, tester_upstream_model) = run_prepared_cli_turn(
+                tester_part.cli,
+                &tester_runtime,
+                &tester_run_id,
+                &tester_prompt,
+                model_broker,
+            )
+            .await?;
 
             let test_art = artifacts
                 .create_version(
@@ -1226,7 +1398,7 @@ pub async fn execute_dev_workflow(
                              - 校验 Tree Hash：`{verified_tree}`\n\
                              - 真实命令：`{cmd_display}`\n\
                              - 退出码：`{exit_code:?}`\n\
-                             - 结果：{}\n\n```\n{output_excerpt}\n```\n",
+                             - 结果：{}\n\n```\n{output_excerpt}\n```\n\n## 测试 Agent 输出\n{tester_live_text}\n",
                             tester_worktree_dir.display(),
                             if passed { "通过" } else { "失败" }
                         ),
@@ -1242,10 +1414,12 @@ pub async fn execute_dev_workflow(
                             actor_type: "agent".into(),
                             role_id: tester_part.role_id.clone(),
                             role_name: tester_part.role_name.clone(),
-                            cli: Some("codex".into()),
+                            cli: Some(cli_engine_display_name(tester_part.cli).into()),
                             model_id: Some(tester_part.model_id.clone()),
                             upstream_resolved_model: Some(
-                                "workflow_synthesized_without_live_cli".into(),
+                                tester_upstream_model
+                                    .clone()
+                                    .unwrap_or_else(|| "upstream_undisclosed".into()),
                             ),
                             run_id: Some(tester_run_id.clone()),
                         },
@@ -1276,7 +1450,7 @@ pub async fn execute_dev_workflow(
                 role_name: tester_part.role_name,
                 cli: tester_part.cli,
                 model_id: tester_part.model_id,
-                upstream_resolved_model: None,
+                upstream_resolved_model: tester_upstream_model,
                 catalog_revision: tester_grant.catalog_revision,
                 policy_revision: tester_grant.policy_revision,
                 execution_mode: tester_runtime.execution_mode,
@@ -1339,22 +1513,22 @@ pub async fn execute_dev_workflow(
     let mut blind_prompts = Vec::new();
     let mut current_round_reviews = Vec::new();
 
-    let mut reviewers: Vec<(TaskParticipantView, RoleBundle, bool, Option<PathBuf>)> = vec![(
-        rev1_part.clone(),
-        rev1_role.clone(),
-        req.reviewer1_changes_requested.unwrap_or(false),
-        req.codex_binary_override.as_deref().map(PathBuf::from),
-    )];
+    let mut reviewers: Vec<(TaskParticipantView, RoleBundle)> =
+        vec![(rev1_part.clone(), rev1_role.clone())];
     if let (Some(r2_part), Some((_, r2_role))) = (rev2_part.clone(), rev2_pair.as_ref()) {
-        reviewers.push((
-            r2_part,
-            r2_role.clone(),
-            req.reviewer2_changes_requested.unwrap_or(false),
-            req.opencode_binary_override.as_deref().map(PathBuf::from),
-        ));
+        reviewers.push((r2_part, r2_role.clone()));
     }
 
-    for (rev_part, rev_role, req_changes, bin_override) in reviewers {
+    for (rev_part, rev_role) in reviewers {
+        let rev_cli_binary = resolved_clis
+            .get(cli_engine_display_name(rev_part.cli))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "未解析审查员 CLI：{}",
+                    cli_engine_display_name(rev_part.cli)
+                )
+            })?;
         let rev_grant = authorize_run_with_cloud(
             cloud_base_url,
             bearer_token,
@@ -1397,7 +1571,9 @@ pub async fn execute_dev_workflow(
             browser_bridge,
             Some(managed_git),
             Some(&review_dir),
-            bin_override.clone(),
+            rev_cli_binary,
+            #[cfg(test)]
+            cli_registry.skip_codex_prewarm,
         )
         .await?;
 
@@ -1415,89 +1591,27 @@ pub async fn execute_dev_workflow(
         );
         blind_capture.reviewer_role_id = rev_part.role_id.clone();
 
-        let mut live_summary = None;
-        let rev_upstream_model = if bin_override.is_some() {
-            match rev_part.cli {
-                CliEngine::Codex => {
-                    if let (Some(adapter), Some(prepared)) =
-                        (&rev_runtime.codex_adapter, &rev_runtime.prepared_run)
-                    {
-                        adapter
-                            .start(prepared.clone())
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let (_turn_id, rx) = adapter
-                            .start_turn(&rev_run_id, &blind_capture.prompt)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let text = rx.await.map_err(|e| e.to_string())?;
-                        live_summary = Some(text);
-                        let _ = adapter.cancel(&rev_run_id).await;
-                    }
-                }
-                CliEngine::OpenCode => {
-                    if let (Some(adapter), Some(prepared)) =
-                        (&rev_runtime.opencode_adapter, &rev_runtime.prepared_run)
-                    {
-                        adapter
-                            .start(prepared.clone())
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let text = adapter
-                            .send_prompt(&rev_run_id, &blind_capture.prompt)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        live_summary = Some(text);
-                        let _ = adapter.cancel(&rev_run_id).await;
-                    }
-                }
-                CliEngine::Hermes => {}
-            }
-            model_broker
-                .records_for_run(&rev_run_id)
-                .into_iter()
-                .filter_map(|r| r.upstream_model)
-                .next_back()
-                .or_else(|| Some("upstream_undisclosed".to_string()))
-        } else {
-            Some("workflow_synthesized_without_live_cli".to_string())
-        };
+        let (live_text, rev_upstream_model) = run_prepared_cli_turn(
+            rev_part.cli,
+            &rev_runtime,
+            &rev_run_id,
+            &blind_capture.prompt,
+            model_broker,
+        )
+        .await?;
 
-        let status = if req_changes {
-            ReviewStatus::ChangesRequested
-        } else {
-            ReviewStatus::Approved
+        let parsed =
+            parse_cli_review_output(&live_text, &rev_part.role_name, ckpt_artifact.version);
+        let status = parsed.status;
+        let status_str = match status {
+            ReviewStatus::Approved => "approved",
+            ReviewStatus::ChangesRequested => "changes_requested",
+            ReviewStatus::Commented => "commented",
+            ReviewStatus::Stale => "stale",
         };
-        let findings = if req_changes {
-            vec![ReviewFinding {
-                finding_id: format!("f-{}-v{}", rev_part.role_id, ckpt_artifact.version),
-                severity: "major".into(),
-                section: "边界与异常处理".into(),
-                description: format!(
-                    "{}（{:?}）首轮盲审建议补充异常边界断言与回滚校验。",
-                    rev_part.role_name, rev_part.cli
-                ),
-                resolved: false,
-            }]
-        } else {
-            Vec::new()
-        };
-        let summary_text = live_summary.unwrap_or_else(|| {
-            if req_changes {
-                format!(
-                    "{}（{:?}）首轮独立盲审（无他人评语）：建议修订边界校验后再合入。",
-                    rev_part.role_name, rev_part.cli
-                )
-            } else {
-                format!(
-                    "{}（{:?}）首轮独立盲审通过（检查点 {}，tree {}，已排除其他审查意见）。",
-                    rev_part.role_name,
-                    rev_part.cli,
-                    &ckpt_commit.head_commit_sha[..10.min(ckpt_commit.head_commit_sha.len())],
-                    &ckpt_commit.tree_hash[..10.min(ckpt_commit.tree_hash.len())]
-                )
-            }
-        });
+        let resolved_model_str = rev_upstream_model
+            .clone()
+            .unwrap_or_else(|| "upstream_undisclosed".to_string());
 
         let added_review = artifacts
             .add_review(
@@ -1508,15 +1622,11 @@ pub async fn execute_dev_workflow(
                     reviewer_type: "agent".into(),
                     reviewer_id: rev_part.role_id.clone(),
                     reviewer_name: rev_part.role_name.clone(),
-                    cli: Some(match rev_part.cli {
-                        CliEngine::Codex => "codex".into(),
-                        CliEngine::OpenCode => "opencode".into(),
-                        CliEngine::Hermes => "hermes".into(),
-                    }),
+                    cli: Some(cli_engine_display_name(rev_part.cli).into()),
                     model_id: Some(rev_part.model_id.clone()),
                     status,
-                    findings,
-                    summary: summary_text.clone(),
+                    findings: parsed.findings,
+                    summary: parsed.summary.clone(),
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -1526,19 +1636,15 @@ pub async fn execute_dev_workflow(
             reviewer_role_name: rev_part.role_name.clone(),
             cli: rev_part.cli,
             model_id: rev_part.model_id.clone(),
-            upstream_resolved_model: rev_upstream_model.clone(),
+            upstream_resolved_model: Some(resolved_model_str),
             run_id: rev_run_id.clone(),
             checkpoint_id: ckpt_id.clone(),
             checkpoint_commit_sha: ckpt_commit.head_commit_sha.clone(),
             checkpoint_tree_hash: ckpt_commit.tree_hash.clone(),
             blind_round: 1,
             peer_reviews_excluded: true,
-            status: if req_changes {
-                "changes_requested".into()
-            } else {
-                "approved".into()
-            },
-            summary: summary_text,
+            status: status_str.into(),
+            summary: parsed.summary,
             artifact_id: ckpt_artifact.artifact_id.clone(),
             artifact_version: ckpt_artifact.version,
             review_id: added_review.review_id,
@@ -1575,7 +1681,7 @@ pub async fn execute_dev_workflow(
     // 9. Divergence synthesis (A06): never auto-approve or auto-push.
     let status_disagreement = current_round_reviews.len() >= 2
         && current_round_reviews[0].status != current_round_reviews[1].status;
-    let divergences = if req.simulate_divergence.unwrap_or(false) || status_disagreement {
+    let divergences = if status_disagreement {
         let side_a = &current_round_reviews[0];
         let (side_b_label, side_b_pos, side_b_ev) = if current_round_reviews.len() >= 2 {
             let r2 = &current_round_reviews[1];
@@ -1786,6 +1892,101 @@ pub fn adjudicate_dev_divergence(
     Ok(updated)
 }
 
+/// Verifies before both push-confirmation request and final push execution that:
+/// - pre-integrate recheck passed,
+/// - all divergences are human-resolved,
+/// - latest checkpoint & every active blind review trace back to a completed live Run
+///   with a non-empty `run_id`, `execution_mode == "live_cli"`, and non-synthesized
+///   `upstream_resolved_model`.
+pub(crate) fn validate_dev_push_gate(
+    dev: &DevWorkflowState,
+) -> Result<DevCheckpointRecord, String> {
+    if !dev.pre_integrate_recheck_passed {
+        return Err("整合前受控点复检未通过，禁止推送".to_string());
+    }
+    if dev.divergences.iter().any(|d| d.resolution.is_none()) {
+        return Err("尚有未裁决的审查分歧，请先完成真人裁决".to_string());
+    }
+    let latest_ckpt = dev
+        .checkpoints
+        .last()
+        .cloned()
+        .ok_or_else(|| "缺少已整合的代码检查点".to_string())?;
+    if !latest_ckpt.pre_integrate_recheck_passed {
+        return Err("最新检查点未通过整合前复检，禁止推送".to_string());
+    }
+
+    let verify_live_run = |run_id: &str,
+                           upstream_model: Option<&str>,
+                           label: &str|
+     -> Result<(), String> {
+        let trimmed_id = run_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(format!("{label} 缺少真实 Run ID，推送门禁拒绝放行"));
+        }
+        let trace = dev
+            .runs
+            .iter()
+            .find(|r| r.run_id == trimmed_id)
+            .ok_or_else(|| {
+                format!(
+                    "{label} 关联的 Run（{trimmed_id}）不存在于任务执行轨迹中，推送门禁拒绝放行"
+                )
+            })?;
+        if trace.execution_mode != "live_cli" {
+            return Err(format!(
+                "{label} 的 Run（{trimmed_id}）执行模式为 `{}`（非 `live_cli`），推送门禁拒绝放行",
+                trace.execution_mode
+            ));
+        }
+        let model_str = upstream_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("{label} 缺少真实上游模型标记（upstream_resolved_model），推送门禁拒绝放行")
+            })?;
+        if model_str.starts_with("workflow_synthesized")
+            || trace
+                .upstream_resolved_model
+                .as_deref()
+                .is_some_and(|m| m.starts_with("workflow_synthesized"))
+        {
+            return Err(format!(
+                "{label} 为无真实 CLI 支撑的合成记录，推送门禁拒绝放行"
+            ));
+        }
+        Ok(())
+    };
+
+    let dev_trace_model = dev
+        .runs
+        .iter()
+        .find(|r| r.run_id == latest_ckpt.dev_run_id)
+        .and_then(|r| r.upstream_resolved_model.as_deref())
+        .or(Some("upstream_undisclosed"));
+    verify_live_run(&latest_ckpt.dev_run_id, dev_trace_model, "开发检查点")?;
+
+    let active_reviews: Vec<&DevBlindReviewRecord> = dev
+        .blind_reviews
+        .iter()
+        .filter(|r| !r.stale && r.checkpoint_id == latest_ckpt.checkpoint_id)
+        .collect();
+    if active_reviews.is_empty() {
+        return Err("缺少针对最新检查点的有效独立盲审记录，推送门禁拒绝放行".to_string());
+    }
+    for rev in &active_reviews {
+        verify_live_run(
+            &rev.run_id,
+            rev.upstream_resolved_model.as_deref(),
+            &format!("代码审查（{}）", rev.reviewer_role_name),
+        )?;
+    }
+    if active_reviews.iter().any(|r| r.status != "approved") && dev.divergences.is_empty() {
+        return Err("存在未通过的代码审查意见且未完成新检查点复审，禁止推送".to_string());
+    }
+    Ok(latest_ckpt)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn request_dev_push_confirmation(
     cloud_base_url: &str,
@@ -1826,19 +2027,7 @@ pub async fn request_dev_push_confirmation(
                 .to_string(),
         );
     }
-    if !dev.pre_integrate_recheck_passed {
-        return Err("整合前受控点复检未通过，禁止推送".to_string());
-    }
-    if dev.divergences.iter().any(|d| d.resolution.is_none()) {
-        return Err("尚有未裁决的审查分歧，请先完成真人裁决".to_string());
-    }
-    let latest_ckpt = dev
-        .checkpoints
-        .last()
-        .ok_or_else(|| "缺少已整合的代码检查点".to_string())?;
-    if !latest_ckpt.pre_integrate_recheck_passed {
-        return Err("最新检查点未通过整合前复检，禁止推送".to_string());
-    }
+    let latest_ckpt = validate_dev_push_gate(&dev)?;
 
     let gitlab_instance_id = auth_proj
         .gitlab_instance_id
@@ -2077,9 +2266,7 @@ pub async fn confirm_and_push_dev_checkpoint(
                 .to_string(),
         );
     }
-    if !dev.pre_integrate_recheck_passed {
-        return Err("整合前受控点复检未通过，拒绝执行推送".to_string());
-    }
+    validate_dev_push_gate(&dev)?;
     if !base_project_ctx
         .granted_capabilities
         .contains(CAP_REPOSITORY_WRITE)

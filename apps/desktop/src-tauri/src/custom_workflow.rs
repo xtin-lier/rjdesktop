@@ -6,7 +6,6 @@
 //!   no un-forked Builtin roles, no unverified Stage C CLI × platform, no-source read-only contract).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -14,8 +13,7 @@ use rj_agent_adapter::CliEngine;
 use rj_approval::ApprovalService;
 use rj_artifact_store::{
     ArtifactBundleView, ArtifactProducer, ArtifactTable, CreateArtifactVersionInput, EvidenceGap,
-    InputArtifactRef, LocalArtifactStore, ReviewFinding, ReviewStatus, SourceCitation,
-    SubmitReviewInput,
+    InputArtifactRef, LocalArtifactStore, ReviewStatus, SourceCitation, SubmitReviewInput,
 };
 use rj_browser_bridge::BrowserBridgeService;
 use rj_coordinator::{PersistentCoordinator, TaskState};
@@ -48,33 +46,35 @@ use crate::task_session::{
     CustomWorkflowNodeTrace, CustomWorkflowState, StoredTaskSession, TaskParticipantView,
     TaskWorkflowState, TimelineEvent, WorkflowRunTrace,
 };
-use crate::workflows::{authorize_run_with_cloud, prepare_managed_cli_runtime};
+use crate::workflows::{
+    authorize_run_with_cloud, cli_engine_display_name, parse_cli_review_output,
+    prepare_managed_cli_runtime, run_prepared_cli_turn, CliBinaryRegistry, PreparedCliRuntime,
+};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SaveCustomOrchestrationRequest {
     pub task_id: String,
     pub plan: CustomOrchestrationPlan,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyWorkflowTemplateRequest {
     pub task_id: String,
     pub template_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunCustomWorkflowRequest {
     pub task_id: String,
     #[serde(default)]
     pub prompt: Option<String>,
-    /// Optional simulation count for triggering automatic rework rounds (used in A16 testing).
-    #[serde(default)]
-    pub simulate_review_reject_rounds: Option<u32>,
-    #[serde(default)]
-    pub cli_binary_overrides: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdjudicateCustomNodeRequest {
     pub task_id: String,
     pub node_id: String,
@@ -254,6 +254,7 @@ struct NodeRunContext<'a> {
     egress_proxy: &'a Arc<EgressProxyService>,
     browser_bridge: &'a Arc<BrowserBridgeService>,
     managed_git: Option<&'a Arc<ManagedGitService>>,
+    cli_registry: &'a CliBinaryRegistry,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +270,6 @@ async fn execute_single_participant_step(
     instruction: &str,
     input_refs: Vec<InputArtifactRef>,
     existing_artifact_id: Option<&str>,
-    cli_binary_overrides: &BTreeMap<String, String>,
 ) -> Result<(WorkflowRunTrace, ArtifactBundleView, String), String> {
     let participant = participants_by_id
         .get(participant_id)
@@ -315,8 +315,8 @@ async fn execute_single_participant_step(
 
     freeze_and_launch_coordinator_run_with_id(coord, session, catalog, Some(&grant.run_id))?;
 
-    let cli_key_str = rj_roles::custom::cli_key(participant.cli);
-    let cli_override = cli_binary_overrides.get(cli_key_str).map(PathBuf::from);
+    let cli_key_str = cli_engine_display_name(participant.cli);
+    let cli_binary = ctx.cli_registry.resolve(participant.cli)?;
 
     let prepared = prepare_managed_cli_runtime(
         ctx.workspace,
@@ -339,7 +339,9 @@ async fn execute_single_participant_step(
         ctx.browser_bridge,
         ctx.managed_git,
         None,
-        cli_override,
+        cli_binary,
+        #[cfg(test)]
+        ctx.cli_registry.skip_codex_prewarm,
     )
     .await?;
 
@@ -405,20 +407,49 @@ async fn execute_single_participant_step(
         .and_then(|c| c.plan.workflow_template_version_id.clone())
         .unwrap_or_else(|| "form_adhoc".into());
 
-    let content_md = format!(
-        "# {step_title}\n\n- 参与者：{role_name}（`{cli_key_str}` · 模型 `{model_id}`）\n- 编排模板版本：`{tpl_ver}`\n- Run ID：`{run_id}`\n\n## 执行要求\n{instruction}\n\n## 产出内容\n已完成「{step_title}」结构化输出，遵循角色第 1–3 层边界与实际生效权限。{no_source_banner}\n",
-        role_name = participant.role_name,
-        model_id = participant.model_id,
-        run_id = grant.run_id,
+    let citation_summary = if citations.is_empty() {
+        "（无受控知识引用命中）".to_string()
+    } else {
+        citations
+            .iter()
+            .map(|c| format!("- [{}] {}", c.source_id, c.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let step_prompt = format!(
+        "【自定义编排步骤 · {step_title}】\n\
+         参与者：{}（`{cli_key_str}` · 模型 `{}`）\n\
+         编排模板版本：`{tpl_ver}`\n\
+         是否有本地源码：{}\n\n\
+         执行要求：\n{instruction}\n\n\
+         已检索受控知识引用：\n{citation_summary}\n\n\
+         请直接输出正式 Markdown 产物正文；若无本地源码，涉及代码实现处必须标注「需源码核实」且不得编造源码。",
+        participant.role_name, participant.model_id, session.has_local_code
     );
+    let (live_body, upstream_resolved_model) = run_prepared_cli_turn(
+        participant.cli,
+        &prepared,
+        &grant.run_id,
+        &step_prompt,
+        ctx.model_broker,
+    )
+    .await?;
+    let content_md = if no_source_banner.is_empty() {
+        live_body
+    } else {
+        format!("{live_body}{no_source_banner}")
+    };
 
+    let resolved_model_str = upstream_resolved_model
+        .clone()
+        .unwrap_or_else(|| "upstream_undisclosed".to_string());
     let producer = ArtifactProducer {
         actor_type: "agent".into(),
         role_id: participant.role_id.clone(),
         role_name: participant.role_name.clone(),
         cli: Some(cli_key_str.to_string()),
         model_id: Some(participant.model_id.clone()),
-        upstream_resolved_model: Some(participant.model_id.clone()),
+        upstream_resolved_model: Some(resolved_model_str),
         run_id: Some(grant.run_id.clone()),
     };
 
@@ -477,7 +508,7 @@ async fn execute_single_participant_step(
         role_name: participant.role_name.clone(),
         cli: participant.cli,
         model_id: participant.model_id.clone(),
-        upstream_resolved_model: Some(participant.model_id.clone()),
+        upstream_resolved_model,
         catalog_revision: grant.catalog_revision.clone(),
         policy_revision: grant.policy_revision.clone(),
         execution_mode: prepared.execution_mode,
@@ -524,6 +555,7 @@ pub async fn execute_custom_workflow(
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: Option<&Arc<ManagedGitService>>,
+    cli_registry: &CliBinaryRegistry,
     coord: &PersistentCoordinator,
     session: &mut StoredTaskSession,
     req: RunCustomWorkflowRequest,
@@ -565,6 +597,10 @@ pub async fn execute_custom_workflow(
             validation.blocking_errors.join("；")
         ));
     }
+
+    // Resolve all required participant CLIs upfront before pinning snapshots or creating Runs/artifacts.
+    let participant_clis: Vec<CliEngine> = state.plan.participants.iter().map(|p| p.cli).collect();
+    cli_registry.resolve_all(&participant_clis)?;
 
     if !session.has_local_code && session.pinned_knowledge_snapshot_id.is_none() {
         let snap = knowledge_store
@@ -624,6 +660,7 @@ pub async fn execute_custom_workflow(
         egress_proxy,
         browser_bridge,
         managed_git,
+        cli_registry,
     };
 
     let user_prompt = req
@@ -649,7 +686,6 @@ pub async fn execute_custom_workflow(
 
     let total_nodes = state.plan.nodes.len();
     let start_idx = state.current_node_index;
-    let simulate_reject_rounds = req.simulate_review_reject_rounds.unwrap_or(0);
 
     for idx in start_idx..total_nodes {
         let node = state.plan.nodes[idx].clone();
@@ -679,7 +715,6 @@ pub async fn execute_custom_workflow(
                     &full_instruction,
                     Vec::new(),
                     None,
-                    &req.cli_binary_overrides,
                 )
                 .await?;
 
@@ -713,7 +748,7 @@ pub async fn execute_custom_workflow(
                     run_id: String,
                     participant: TaskParticipantView,
                     role_bundle: RoleBundle,
-                    cli_override: Option<PathBuf>,
+                    prepared_runtime: PreparedCliRuntime,
                 }
                 let mut prepared_branches = Vec::with_capacity(branches.len());
                 for br in &branches {
@@ -751,9 +786,8 @@ pub async fn execute_custom_workflow(
                         catalog,
                         Some(&grant.run_id),
                     )?;
-                    let cli_key_str = rj_roles::custom::cli_key(participant.cli);
-                    let cli_override = req.cli_binary_overrides.get(cli_key_str).map(PathBuf::from);
-                    let _ = prepare_managed_cli_runtime(
+                    let cli_binary = cli_registry.resolve(participant.cli)?;
+                    let prepared_runtime = prepare_managed_cli_runtime(
                         workspace,
                         account_id,
                         dir,
@@ -774,7 +808,9 @@ pub async fn execute_custom_workflow(
                         browser_bridge,
                         managed_git,
                         None,
-                        cli_override.clone(),
+                        cli_binary,
+                        #[cfg(test)]
+                        cli_registry.skip_codex_prewarm,
                     )
                     .await?;
                     prepared_branches.push((
@@ -785,7 +821,7 @@ pub async fn execute_custom_workflow(
                             run_id: grant.run_id.clone(),
                             participant,
                             role_bundle,
-                            cli_override,
+                            prepared_runtime,
                         },
                         grant,
                     ));
@@ -809,6 +845,7 @@ pub async fn execute_custom_workflow(
                     let k_client = knowledge.clone();
                     let k_auth = knowledge_auth.clone();
                     let art_store = artifacts.clone();
+                    let m_broker = model_broker.clone();
                     let t_id = task_id_clone.clone();
                     let p_id = project_id_clone.clone();
                     let a_dir = artifacts_dir_clone.clone();
@@ -866,25 +903,40 @@ pub async fn execute_custom_workflow(
                                 resolution_note: None,
                             });
                         }
-                        let cli_str = rj_roles::custom::cli_key(pb.participant.cli);
-                        let md = format!(
-                            "# 并行分支：{}（{}）\n\n- 参与者：{}\n- CLI：`{}` / 模型：`{}`\n- 模板：`{}`\n\n## 任务输入\n{}\n\n## 分支指令\n{}\n",
-                            p_title,
-                            pb.branch_id,
-                            pb.participant.role_name,
-                            cli_str,
-                            pb.participant.model_id,
-                            t_ver,
-                            u_prompt,
-                            pb.instruction
+                        let cli_str = cli_engine_display_name(pb.participant.cli);
+                        let branch_prompt = format!(
+                            "【自定义编排并行分支 · {p_title}（{}）】\n\
+                             参与者：{}（`{cli_str}` · `{}`）\n\
+                             模板版本：`{t_ver}`\n\
+                             是否有本地源码：{has_local_code}\n\n\
+                             任务输入：\n{u_prompt}\n\n\
+                             分支指令：\n{}\n\n\
+                             请输出本分支独立分析与正式 Markdown 成果正文。",
+                            pb.branch_id, pb.participant.role_name, pb.participant.model_id, pb.instruction
                         );
+                        let (live_md, upstream_resolved_model) = run_prepared_cli_turn(
+                            pb.participant.cli,
+                            &pb.prepared_runtime,
+                            &pb.run_id,
+                            &branch_prompt,
+                            &m_broker,
+                        )
+                        .await?;
+                        let md = if !has_local_code {
+                            format!("{live_md}\n\n> **无源码只读契约**：涉及源码实现细节处已标记「需源码核实」。")
+                        } else {
+                            live_md
+                        };
+                        let resolved_model_str = upstream_resolved_model
+                            .clone()
+                            .unwrap_or_else(|| "upstream_undisclosed".into());
                         let producer = ArtifactProducer {
                             actor_type: "agent".into(),
                             role_id: pb.participant.role_id.clone(),
                             role_name: pb.participant.role_name.clone(),
                             cli: Some(cli_str.to_string()),
                             model_id: Some(pb.participant.model_id.clone()),
-                            upstream_resolved_model: Some(pb.participant.model_id.clone()),
+                            upstream_resolved_model: Some(resolved_model_str),
                             run_id: Some(pb.run_id.clone()),
                         };
                         let ver = art_store
@@ -927,19 +979,24 @@ pub async fn execute_custom_workflow(
                             role_name: pb.participant.role_name.clone(),
                             cli: pb.participant.cli,
                             model_id: pb.participant.model_id.clone(),
-                            upstream_resolved_model: Some(pb.participant.model_id.clone()),
+                            upstream_resolved_model,
                             catalog_revision: grant.catalog_revision,
                             policy_revision: grant.policy_revision,
-                            execution_mode: if pb.cli_override.is_some() {
-                                "live_cli".into()
-                            } else {
-                                "managed_parallel_branch".into()
-                            },
-                            hermes_home: None,
-                            opencode_cwd: None,
-                            codex_home: None,
+                            execution_mode: pb.prepared_runtime.execution_mode,
+                            hermes_home: pb
+                                .prepared_runtime
+                                .hermes_home
+                                .map(|p| p.to_string_lossy().into_owned()),
+                            opencode_cwd: pb
+                                .prepared_runtime
+                                .opencode_cwd
+                                .map(|p| p.to_string_lossy().into_owned()),
+                            codex_home: pb
+                                .prepared_runtime
+                                .codex_home
+                                .map(|p| p.to_string_lossy().into_owned()),
                             worktree_path: None,
-                            protected_roots_enforced: 0,
+                            protected_roots_enforced: pb.prepared_runtime.protected_roots_count,
                         };
                         let branch_res = CustomParallelBranchResult {
                             branch_id: pb.branch_id,
@@ -1054,7 +1111,8 @@ pub async fn execute_custom_workflow(
                         catalog,
                         Some(&rev_grant.run_id),
                     )?;
-                    let rev_cli_str = rj_roles::custom::cli_key(rev_view.cli);
+                    let rev_cli_str = cli_engine_display_name(rev_view.cli);
+                    let rev_cli_binary = cli_registry.resolve(rev_view.cli)?;
                     let rev_prepared = prepare_managed_cli_runtime(
                         workspace,
                         account_id,
@@ -1076,7 +1134,9 @@ pub async fn execute_custom_workflow(
                         browser_bridge,
                         managed_git,
                         None,
-                        req.cli_binary_overrides.get(rev_cli_str).map(PathBuf::from),
+                        rev_cli_binary,
+                        #[cfg(test)]
+                        cli_registry.skip_codex_prewarm,
                     )
                     .await?;
 
@@ -1086,52 +1146,57 @@ pub async fn execute_custom_workflow(
                         .last()
                         .map(|v| v.body_markdown.as_str())
                         .unwrap_or("");
-                    let _review_prompt = if blind_review {
+                    let checklist_text = if checklist.is_empty() {
+                        "（无附加清单）".to_string()
+                    } else {
+                        checklist.join("、")
+                    };
+                    let review_prompt = if blind_review {
                         format!(
-                            "【盲审模式：仅基于任务目标与被审成果原文独立审查，已排除其他审查者评语】\n任务目标：{user_prompt}\n成果：{}:v{target_ver}\n\n{latest_content}",
+                            "【盲审模式 · 第 {} 轮：仅基于任务目标与被审成果原文独立审查，已排除其他审查者评语】\n\
+                             任务目标：{user_prompt}\n\
+                             审查清单：{checklist_text}\n\
+                             成果：{}:v{target_ver}\n\n\
+                             {latest_content}",
+                            round + 1,
                             current_bundle.artifact_id
                         )
                     } else {
-                        latest_content.to_string()
+                        format!(
+                            "【独立审查 · 第 {} 轮】\n\
+                             任务目标：{user_prompt}\n\
+                             审查清单：{checklist_text}\n\
+                             成果：{}:v{target_ver}\n\n\
+                             {latest_content}",
+                            round + 1,
+                            current_bundle.artifact_id
+                        )
                     };
 
-                    let needs_rework = round < simulate_reject_rounds;
-                    let review_status = if needs_rework {
-                        ReviewStatus::ChangesRequested
-                    } else {
-                        ReviewStatus::Approved
+                    let (rev_live_text, rev_upstream_model) = run_prepared_cli_turn(
+                        rev_view.cli,
+                        &rev_prepared,
+                        &rev_grant.run_id,
+                        &review_prompt,
+                        model_broker,
+                    )
+                    .await?;
+
+                    let parsed =
+                        parse_cli_review_output(&rev_live_text, &rev_spec.role_name, target_ver);
+                    let review_status = parsed.status;
+                    let needs_rework = review_status != ReviewStatus::Approved;
+                    let review_status_str = match review_status {
+                        ReviewStatus::Approved => "approved",
+                        ReviewStatus::ChangesRequested => "changes_requested",
+                        ReviewStatus::Commented => "commented",
+                        ReviewStatus::Stale => "stale",
                     };
-                    let findings = if needs_rework {
-                        vec![ReviewFinding {
-                            finding_id: format!(
-                                "find-{}",
-                                &Uuid::new_v4().simple().to_string()[..6]
-                            ),
-                            severity: "P1".into(),
-                            section: "结构与引用核查".into(),
-                            description: format!(
-                                "第 {} 轮自动审查发现引用或条款需补充（清单：{}）",
-                                round + 1,
-                                checklist.join("、")
-                            ),
-                            resolved: false,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let review_summary = if needs_rework {
-                        format!(
-                            "{}（盲审={}）第 {} 轮审查要求返工",
-                            rev_spec.role_name,
-                            blind_review,
-                            round + 1
-                        )
-                    } else {
-                        format!(
-                            "{}（盲审={}）独立审查通过（第 {} 轮）",
-                            rev_spec.role_name, blind_review, round
-                        )
-                    };
+                    let findings = parsed.findings;
+                    let review_summary = parsed.summary;
+                    let resolved_model_str = rev_upstream_model
+                        .clone()
+                        .unwrap_or_else(|| "upstream_undisclosed".into());
 
                     let rev_record = artifacts
                         .add_review(
@@ -1165,7 +1230,7 @@ pub async fn execute_custom_workflow(
                         role_name: rev_spec.role_name.clone(),
                         cli: rev_spec.cli,
                         model_id: rev_spec.model_id.clone(),
-                        upstream_resolved_model: Some(rev_spec.model_id.clone()),
+                        upstream_resolved_model: rev_upstream_model,
                         catalog_revision: rev_grant.catalog_revision.clone(),
                         policy_revision: rev_grant.policy_revision.clone(),
                         execution_mode: rev_prepared.execution_mode,
@@ -1190,15 +1255,11 @@ pub async fn execute_custom_workflow(
                         reviewer_role_name: rev_spec.role_name.clone(),
                         cli: rev_spec.cli,
                         model_id: rev_spec.model_id.clone(),
-                        upstream_resolved_model: Some(rev_spec.model_id.clone()),
+                        upstream_resolved_model: Some(resolved_model_str),
                         blind_review,
                         peer_reviews_excluded: blind_review,
                         rework_round: round,
-                        status: if needs_rework {
-                            "changes_requested".into()
-                        } else {
-                            "approved".into()
-                        },
+                        status: review_status_str.into(),
                         summary: review_summary.clone(),
                         artifact_id: current_bundle.artifact_id.clone(),
                         artifact_version: target_ver,
@@ -1322,7 +1383,6 @@ pub async fn execute_custom_workflow(
                         &rework_inst,
                         input_ref,
                         Some(&current_bundle.artifact_id),
-                        &req.cli_binary_overrides,
                     )
                     .await?;
                     state.runs.push(rw_trace);
@@ -1469,6 +1529,7 @@ pub async fn adjudicate_custom_workflow_node(
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: Option<&Arc<ManagedGitService>>,
+    cli_registry: &CliBinaryRegistry,
     coord: &PersistentCoordinator,
     session: &mut StoredTaskSession,
     req: AdjudicateCustomNodeRequest,
@@ -1600,13 +1661,12 @@ pub async fn adjudicate_custom_workflow_node(
         egress_proxy,
         browser_bridge,
         managed_git,
+        cli_registry,
         coord,
         session,
         RunCustomWorkflowRequest {
             task_id: req.task_id,
             prompt: Some(format!("基于用户裁决继续：{}", req.note)),
-            simulate_review_reject_rounds: None,
-            cli_binary_overrides: BTreeMap::new(),
         },
     )
     .await

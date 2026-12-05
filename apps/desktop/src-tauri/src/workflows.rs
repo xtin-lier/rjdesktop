@@ -67,31 +67,127 @@ pub struct RunAuthorizationGrant {
     pub granted_capabilities: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CliBinaryRegistry {
+    pub hermes: PathBuf,
+    pub opencode: PathBuf,
+    pub codex: PathBuf,
+    #[cfg(test)]
+    pub search_path_override: Option<std::ffi::OsString>,
+    #[cfg(test)]
+    pub skip_codex_prewarm: bool,
+}
+
+impl Default for CliBinaryRegistry {
+    fn default() -> Self {
+        Self {
+            hermes: PathBuf::from("hermes"),
+            opencode: PathBuf::from("opencode"),
+            codex: PathBuf::from("codex"),
+            #[cfg(test)]
+            search_path_override: None,
+            #[cfg(test)]
+            skip_codex_prewarm: false,
+        }
+    }
+}
+
+pub fn cli_engine_display_name(cli: CliEngine) -> &'static str {
+    match cli {
+        CliEngine::Hermes => "Hermes",
+        CliEngine::OpenCode => "OpenCode",
+        CliEngine::Codex => "Codex",
+    }
+}
+
+impl CliBinaryRegistry {
+    pub fn configured_binary(&self, cli: CliEngine) -> &Path {
+        match cli {
+            CliEngine::Hermes => &self.hermes,
+            CliEngine::OpenCode => &self.opencode,
+            CliEngine::Codex => &self.codex,
+        }
+    }
+
+    pub fn resolve(&self, cli: CliEngine) -> Result<PathBuf, String> {
+        let bin = self.configured_binary(cli);
+        if bin.is_absolute() || bin.components().count() > 1 {
+            if bin.is_file() {
+                return Ok(bin.to_path_buf());
+            }
+            return Err(format!(
+                "{} 未就绪：未找到受管可执行文件 '{}'",
+                cli_engine_display_name(cli),
+                bin.display()
+            ));
+        }
+
+        #[cfg(test)]
+        let path_env = self
+            .search_path_override
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        #[cfg(not(test))]
+        let path_env = std::env::var_os("PATH");
+
+        if let Some(path_var) = path_env {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(bin);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+                #[cfg(windows)]
+                {
+                    for ext in ["exe", "cmd", "bat"] {
+                        let with_ext = dir.join(format!("{}.{}", bin.display(), ext));
+                        if with_ext.is_file() {
+                            return Ok(with_ext);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(format!(
+            "{} 未就绪：未在 PATH 或后端受管路径中找到可执行文件 '{}'",
+            cli_engine_display_name(cli),
+            bin.display()
+        ))
+    }
+
+    pub fn resolve_all(
+        &self,
+        clis: &[CliEngine],
+    ) -> Result<BTreeMap<&'static str, PathBuf>, String> {
+        let mut out = BTreeMap::new();
+        for &cli in clis {
+            let resolved = self.resolve(cli)?;
+            out.insert(cli_engine_display_name(cli), resolved);
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunResearchWorkflowRequest {
     pub task_id: String,
     pub prompt: Option<String>,
     #[serde(default)]
     pub search_query: Option<String>,
-    #[serde(default)]
-    pub cli_binary_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RunDesignWorkflowRequest {
     pub task_id: String,
     pub prompt: Option<String>,
     #[serde(default)]
-    pub simulate_divergence: Option<bool>,
-    #[serde(default)]
     pub rework_rounds: Option<u32>,
-    #[serde(default)]
-    pub hermes_binary_override: Option<String>,
-    #[serde(default)]
-    pub opencode_binary_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdjudicateDesignDivergenceRequest {
     pub task_id: String,
     pub divergence_id: String,
@@ -338,7 +434,8 @@ pub async fn prepare_managed_cli_runtime(
     _browser_bridge: &Arc<BrowserBridgeService>,
     managed_git: Option<&Arc<ManagedGitService>>,
     worktree_override: Option<&Path>,
-    cli_binary_override: Option<PathBuf>,
+    cli_binary: PathBuf,
+    #[cfg(test)] skip_codex_prewarm: bool,
 ) -> Result<PreparedCliRuntime, String> {
     let locked_skills = load_locked_skills_for_workspace(workspace, account_id);
 
@@ -384,7 +481,7 @@ pub async fn prepare_managed_cli_runtime(
             ),
             ("输入成果".to_string(), session.title.clone()),
         ]),
-        cli_binary: cli_binary_override.clone(),
+        cli_binary: Some(cli_binary.clone()),
     };
 
     let mut conv = convert_role_to_cli_with_locked_skills(
@@ -406,6 +503,12 @@ pub async fn prepare_managed_cli_runtime(
     conv.adapter_request
         .mcp_servers
         .retain(|m| m.name != "rj-codegraph" && m.name != "rj-ci-deploy");
+    slot_override
+        .approved_tool_list_hashes
+        .remove("rj-codegraph");
+    slot_override
+        .approved_tool_list_hashes
+        .remove("rj-ci-deploy");
 
     if had_deploy_slot || session.mode == TaskMode::Ops {
         // P2-81: Agent-visible `rj-ci-deploy` MCP slot exposes read-only tools only
@@ -539,7 +642,7 @@ pub async fn prepare_managed_cli_runtime(
             upstream_base_url: upstream_model_url.to_string(),
             broker_run_secret: convert_ctx.broker_run_secret.clone(),
             upstream_auth: UpstreamAuth::Bearer(grant.run_inference_token.clone()),
-            require_first_turn_gate: has_mcp_slots && cli_binary_override.is_some(),
+            require_first_turn_gate: has_mcp_slots,
             budget_token_limit: None,
         })
         .map_err(|e| e.to_string())?;
@@ -555,7 +658,7 @@ pub async fn prepare_managed_cli_runtime(
 
     match participant.cli {
         CliEngine::Hermes => {
-            let mut adapter = HermesAdapter::new(
+            let adapter = HermesAdapter::new(
                 env_runtime,
                 supervisor.clone(),
                 recheck_monitor.clone(),
@@ -563,29 +666,13 @@ pub async fn prepare_managed_cli_runtime(
             )
             .with_tool_broker(tool_broker.clone())
             .with_egress_proxy(egress_proxy.clone())
-            .with_approval_service(approval.clone());
-            if let Some(bin) = &cli_binary_override {
-                adapter = adapter.with_binary(bin);
-            }
+            .with_approval_service(approval.clone())
+            .with_binary(&cli_binary);
             adapter.set_run_approved_skills(&grant.run_id, conv.hermes_approved_skills.clone());
-            // Prepare isolated HERMES_HOME if shim or mock/real binary is ready, OR if no shim is
-            // present in unit test environment without MCP spawn requirement, still materialize HERMES_HOME.
-            let prepare_res = adapter.prepare(conv.adapter_request.clone()).await;
-            let prepared = match prepare_res {
-                Ok(p) => p,
-                Err(err) if cli_binary_override.is_none() => {
-                    // When `rj-mcp-shim` isn't on PATH in unit tests without live CLI, still prepare
-                    // isolated HERMES_HOME without MCP slot spawn so P2-69 `RunRoleGuards` is enforced.
-                    let mut fallback_req = conv.adapter_request.clone();
-                    fallback_req.mcp_servers.clear();
-                    tool_broker.take_run_policy_override(&grant.run_id);
-                    adapter
-                        .prepare(fallback_req)
-                        .await
-                        .map_err(|e| format!("{err}; fallback prepare failed: {e}"))?
-                }
-                Err(err) => return Err(err.to_string()),
-            };
+            let prepared = adapter
+                .prepare(conv.adapter_request.clone())
+                .await
+                .map_err(|e| format!("Hermes 未就绪：{e}"))?;
 
             let protected = hermes_protected_write_roots(&prepared.layout.hermes_home);
             approval
@@ -596,11 +683,6 @@ pub async fn prepare_managed_cli_runtime(
                 .map(|g| g.forbidden_write_roots.len())
                 .unwrap_or(0);
 
-            let exec_mode = if cli_binary_override.is_some() {
-                "live_cli".to_string()
-            } else {
-                "managed_tool_broker_workflow".to_string()
-            };
             Ok(PreparedCliRuntime {
                 run_id: grant.run_id.clone(),
                 hermes_home: Some(prepared.layout.hermes_home.clone()),
@@ -608,7 +690,7 @@ pub async fn prepare_managed_cli_runtime(
                 codex_home: None,
                 worktree_path,
                 protected_roots_count: count,
-                execution_mode: exec_mode,
+                execution_mode: "live_cli".to_string(),
                 prepared_run: Some(prepared),
                 hermes_adapter: Some(Arc::new(adapter)),
                 opencode_adapter: None,
@@ -624,37 +706,20 @@ pub async fn prepare_managed_cli_runtime(
             )
             .with_tool_broker(tool_broker.clone())
             .with_egress_proxy(egress_proxy.clone())
-            .with_approval_service(approval.clone());
+            .with_approval_service(approval.clone())
+            .with_binary(&cli_binary);
             if let Some(mg) = managed_git {
                 adapter = adapter.with_managed_git(mg.clone());
             }
-            if let Some(bin) = &cli_binary_override {
-                adapter = adapter.with_binary(bin);
-            }
-            let prepare_res = adapter.prepare(conv.adapter_request.clone()).await;
-            let prepared = match prepare_res {
-                Ok(p) => p,
-                Err(err) if cli_binary_override.is_none() => {
-                    let mut fallback_req = conv.adapter_request.clone();
-                    fallback_req.mcp_servers.clear();
-                    tool_broker.take_run_policy_override(&grant.run_id);
-                    adapter
-                        .prepare(fallback_req)
-                        .await
-                        .map_err(|e| format!("{err}; fallback prepare failed: {e}"))?
-                }
-                Err(err) => return Err(err.to_string()),
-            };
+            let prepared = adapter
+                .prepare(conv.adapter_request.clone())
+                .await
+                .map_err(|e| format!("OpenCode 未就绪：{e}"))?;
 
             let count = approval
                 .run_role_guards(&grant.run_id)
                 .map(|g| g.forbidden_write_roots.len())
                 .unwrap_or(0);
-            let exec_mode = if cli_binary_override.is_some() {
-                "live_cli".to_string()
-            } else {
-                "managed_tool_broker_workflow".to_string()
-            };
             Ok(PreparedCliRuntime {
                 run_id: grant.run_id.clone(),
                 hermes_home: None,
@@ -662,7 +727,7 @@ pub async fn prepare_managed_cli_runtime(
                 codex_home: None,
                 worktree_path,
                 protected_roots_count: count,
-                execution_mode: exec_mode,
+                execution_mode: "live_cli".to_string(),
                 prepared_run: Some(prepared),
                 hermes_adapter: None,
                 opencode_adapter: Some(Arc::new(adapter)),
@@ -678,75 +743,31 @@ pub async fn prepare_managed_cli_runtime(
             )
             .with_tool_broker(tool_broker.clone())
             .with_egress_proxy(egress_proxy.clone())
-            .with_approval_service(approval.clone());
+            .with_approval_service(approval.clone())
+            .with_binary(&cli_binary);
             if let Some(mg) = managed_git {
                 adapter = adapter.with_managed_git(mg.clone());
             }
-            if let Some(bin) = &cli_binary_override {
-                adapter = adapter.with_binary(bin);
-            }
-            let prepare_without_prewarm_fallback = |prior_err: Option<String>| {
-                let adapter = &adapter;
-                let req = conv.adapter_request.clone();
-                async move {
-                    let res = if prior_err.is_none() {
-                        adapter.prepare_without_prewarm(req.clone()).await
-                    } else {
-                        Err(rj_agent_adapter::AdapterError::ProbeFailed(
-                            prior_err.clone().unwrap_or_default(),
-                        ))
-                    };
-                    match res {
-                        Ok(l) => Ok(l.codex_home),
-                        Err(err) => {
-                            let mut fallback_req = req;
-                            fallback_req.mcp_servers.clear();
-                            tool_broker.take_run_policy_override(&grant.run_id);
-                            adapter
-                                .prepare_without_prewarm(fallback_req)
-                                .await
-                                .map(|l| l.codex_home)
-                                .map_err(|e| {
-                                    let prefix = prior_err.unwrap_or_else(|| err.to_string());
-                                    format!("{prefix}; fallback prepare failed: {e}")
-                                })
-                        }
-                    }
-                }
-            };
-
-            let use_live_codex = cli_binary_override.is_some()
-                || rj_agent_adapter::codex::is_codex_binary_available(Path::new("codex"));
-            let (codex_home, prepared_run, codex_adapter) = if use_live_codex {
-                match adapter.prepare(conv.adapter_request.clone()).await {
-                    Ok(p) => (
-                        p.layout.codex_home.clone(),
-                        Some(p),
-                        Some(Arc::new(adapter)),
-                    ),
-                    Err(err) if cli_binary_override.is_none() => {
-                        let home = prepare_without_prewarm_fallback(Some(err.to_string())).await?;
-                        (home, None, None)
-                    }
-                    Err(err) => return Err(err.to_string()),
-                }
+            #[cfg(test)]
+            let prepared = if skip_codex_prewarm {
+                adapter
+                    .prepare_prepared_run_without_prewarm_for_test(conv.adapter_request.clone())
+                    .await
             } else {
-                // `cli_binary_override` is `None` (`managed_tool_broker_workflow` mode) and no
-                // external `codex` binary is available on host/CI: prepare `CODEX_HOME`, `ToolBroker`
-                // slots, and controlled-point baseline without requiring `codex app-server` prewarm.
-                let home = prepare_without_prewarm_fallback(None).await?;
-                (home, None, None)
-            };
+                adapter.prepare(conv.adapter_request.clone()).await
+            }
+            .map_err(|e| format!("Codex 未就绪：{e}"))?;
+            #[cfg(not(test))]
+            let prepared = adapter
+                .prepare(conv.adapter_request.clone())
+                .await
+                .map_err(|e| format!("Codex 未就绪：{e}"))?;
+            let codex_home = prepared.layout.codex_home.clone();
 
             let count = approval
                 .run_role_guards(&grant.run_id)
                 .map(|g| g.forbidden_write_roots.len())
                 .unwrap_or(0);
-            let exec_mode = if cli_binary_override.is_some() {
-                "live_cli".to_string()
-            } else {
-                "managed_tool_broker_workflow".to_string()
-            };
             Ok(PreparedCliRuntime {
                 run_id: grant.run_id.clone(),
                 hermes_home: None,
@@ -754,22 +775,295 @@ pub async fn prepare_managed_cli_runtime(
                 codex_home: Some(codex_home),
                 worktree_path,
                 protected_roots_count: count,
-                execution_mode: exec_mode,
-                prepared_run,
+                execution_mode: "live_cli".to_string(),
+                prepared_run: Some(prepared),
                 hermes_adapter: None,
                 opencode_adapter: None,
-                codex_adapter,
+                codex_adapter: Some(Arc::new(adapter)),
             })
         }
     }
 }
 
+pub async fn start_prepared_cli(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+) -> Result<(), String> {
+    let prepared = runtime
+        .prepared_run
+        .clone()
+        .ok_or_else(|| format!("{} 缺少已准备的运行环境", cli_engine_display_name(cli)))?;
+    match cli {
+        CliEngine::Hermes => {
+            let adapter = runtime
+                .hermes_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 HermesAdapter 实例".to_string())?;
+            adapter
+                .start(prepared)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("启动 Hermes 失败：{e}"))
+        }
+        CliEngine::OpenCode => {
+            let adapter = runtime
+                .opencode_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 OpenCodeAdapter 实例".to_string())?;
+            adapter
+                .start(prepared)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("启动 OpenCode 失败：{e}"))
+        }
+        CliEngine::Codex => {
+            let adapter = runtime
+                .codex_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 CodexAdapter 实例".to_string())?;
+            adapter
+                .start(prepared)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("启动 Codex 失败：{e}"))
+        }
+    }
+}
+
+pub async fn prompt_started_cli(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let text = match cli {
+        CliEngine::Hermes => {
+            let adapter = runtime
+                .hermes_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 HermesAdapter 实例".to_string())?;
+            adapter
+                .send_prompt(run_id, prompt)
+                .await
+                .map_err(|e| format!("Hermes 执行失败：{e}"))?
+        }
+        CliEngine::OpenCode => {
+            let adapter = runtime
+                .opencode_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 OpenCodeAdapter 实例".to_string())?;
+            adapter
+                .send_prompt(run_id, prompt)
+                .await
+                .map_err(|e| format!("OpenCode 执行失败：{e}"))?
+        }
+        CliEngine::Codex => {
+            let adapter = runtime
+                .codex_adapter
+                .as_ref()
+                .ok_or_else(|| "缺少 CodexAdapter 实例".to_string())?;
+            let (_turn_id, rx) = adapter
+                .start_turn(run_id, prompt)
+                .await
+                .map_err(|e| format!("Codex 提交回合失败：{e}"))?;
+            let status = rx.await.map_err(|e| format!("等待 Codex 响应失败：{e}"))?;
+            if status != "completed" {
+                return Err(format!("Codex 回合未正常完成（状态：{status}）"));
+            }
+            adapter
+                .collect_artifacts(run_id)
+                .await
+                .map_err(|e| format!("读取 Codex 输出失败：{e}"))?
+                .final_text
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(format!(
+            "{} 未返回有效文本输出",
+            cli_engine_display_name(cli)
+        ));
+    }
+    Ok(text)
+}
+
+pub async fn stop_started_cli(cli: CliEngine, runtime: &PreparedCliRuntime, run_id: &str) {
+    match cli {
+        CliEngine::Hermes => {
+            if let Some(adapter) = &runtime.hermes_adapter {
+                let _ = adapter.cancel(run_id).await;
+            }
+        }
+        CliEngine::OpenCode => {
+            if let Some(adapter) = &runtime.opencode_adapter {
+                let _ = adapter.cancel(run_id).await;
+            }
+        }
+        CliEngine::Codex => {
+            if let Some(adapter) = &runtime.codex_adapter {
+                let _ = adapter.cancel(run_id).await;
+            }
+        }
+    }
+}
+
+pub async fn run_prepared_cli_turn(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+    model_broker: &Arc<ModelBrokerService>,
+) -> Result<(String, Option<String>), String> {
+    start_prepared_cli(cli, runtime).await?;
+    let res = prompt_started_cli(cli, runtime, run_id, prompt).await;
+    stop_started_cli(cli, runtime, run_id).await;
+    let text = res?;
+    let upstream_model = model_broker
+        .records_for_run(run_id)
+        .into_iter()
+        .filter_map(|r| r.upstream_model)
+        .next_back();
+    Ok((text, upstream_model))
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedCliReview {
+    pub status: ReviewStatus,
+    pub summary: String,
+    pub findings: Vec<ReviewFinding>,
+}
+
+/// Parses structured review verdict from real CLI output. Fail-closed: NEVER defaults to `Approved`.
+pub fn parse_cli_review_output(
+    raw: &str,
+    reviewer_name: &str,
+    artifact_version: u32,
+) -> ParsedCliReview {
+    let trimmed = raw.trim();
+    if let Some(parsed_json) = extract_json_review_value(trimmed) {
+        let status_str = parsed_json
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let status = if status_str == "approved" {
+            ReviewStatus::Approved
+        } else {
+            ReviewStatus::ChangesRequested
+        };
+        let summary = parsed_json
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
+        let mut findings = Vec::new();
+        if let Some(arr) = parsed_json.get("findings").and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let desc = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&summary);
+                findings.push(ReviewFinding {
+                    finding_id: item
+                        .get("finding_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("f-div-v{artifact_version}-{}", idx + 1)),
+                    severity: item
+                        .get("severity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("major")
+                        .to_string(),
+                    section: item
+                        .get("section")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("审查意见")
+                        .to_string(),
+                    description: desc.to_string(),
+                    resolved: false,
+                });
+            }
+        }
+        if status == ReviewStatus::ChangesRequested && findings.is_empty() {
+            findings.push(ReviewFinding {
+                finding_id: format!("f-div-v{artifact_version}"),
+                severity: "major".into(),
+                section: "审查意见".into(),
+                description: summary.clone(),
+                resolved: false,
+            });
+        }
+        return ParsedCliReview {
+            status,
+            summary,
+            findings,
+        };
+    }
+
+    let explicit_approved = trimmed.lines().any(|line| {
+        let up = line.trim().to_ascii_uppercase();
+        (up.starts_with("VERDICT:") || up.starts_with("STATUS:") || up.starts_with("结论:"))
+            && up.contains("APPROVED")
+            && !up.contains("CHANGES_REQUESTED")
+            && !up.contains("REJECTED")
+            && !up.contains("NOT APPROVED")
+    });
+    if explicit_approved {
+        ParsedCliReview {
+            status: ReviewStatus::Approved,
+            summary: trimmed.to_string(),
+            findings: Vec::new(),
+        }
+    } else {
+        ParsedCliReview {
+            status: ReviewStatus::ChangesRequested,
+            summary: trimmed.to_string(),
+            findings: vec![ReviewFinding {
+                finding_id: format!("f-div-v{artifact_version}"),
+                severity: "major".into(),
+                section: "审查结论".into(),
+                description: if trimmed.is_empty() {
+                    format!("{reviewer_name} 未返回明确通过结论")
+                } else {
+                    trimmed.to_string()
+                },
+                resolved: false,
+            }],
+        }
+    }
+}
+
+fn extract_json_review_value(raw: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    if let Some(start) = raw.find('{') {
+        if let Some(end) = raw.rfind('}') {
+            if end > start {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[start..=end]) {
+                    if v.is_object() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Runs a Researcher (Hermes) closed-loop iteration:
-/// 1) Authorizes Run via cloud `/desktop/v1/runs/authorize`;
-/// 2) Prepares isolated `HermesAdapter` (`HERMES_HOME`, locked skills P2-75, `RunRoleGuards` P2-69);
-/// 3) Queries enterprise knowledge (`KnowledgeClient`) + optional controlled internet search (`EgressProxyService`);
-/// 4) If `cli_binary_override` is set, runs real `HermesAdapter::start` + `submit_prompt` + `cancel`;
-/// 5) Produces immutable `ArtifactVersion` (`actor_type = "agent"`) with citations & evidence gaps.
+/// 1) Resolves backend-managed Hermes CLI binary (fails closed before any artifact/run if unavailable);
+/// 2) Authorizes Run via cloud `/desktop/v1/runs/authorize`;
+/// 3) Prepares isolated `HermesAdapter` (`HERMES_HOME`, locked skills P2-75, `RunRoleGuards` P2-69);
+/// 4) Queries enterprise knowledge (`KnowledgeClient`) + optional controlled internet search (`EgressProxyService`);
+/// 5) Runs live `HermesAdapter::start` + `send_prompt` + `cancel`;
+/// 6) Produces immutable `ArtifactVersion` (`actor_type = "agent"`) from live CLI output.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_research_workflow(
     cloud_base_url: &str,
@@ -794,6 +1088,7 @@ pub async fn execute_research_workflow(
     tool_broker: &Arc<ToolBrokerService>,
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
+    cli_registry: &CliBinaryRegistry,
     session: &mut StoredTaskSession,
     participants: &[TaskParticipantView],
     req: RunResearchWorkflowRequest,
@@ -817,6 +1112,8 @@ pub async fn execute_research_workflow(
         .get_role(&researcher.role_id)
         .ok_or_else(|| format!("未找到角色定义 {}", researcher.role_id))?;
 
+    let cli_bin = cli_registry.resolve(researcher.cli)?;
+
     let grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
@@ -830,7 +1127,6 @@ pub async fn execute_research_workflow(
     let run_id =
         freeze_and_launch_coordinator_run_with_id(coord, session, catalog, Some(&grant.run_id))?;
 
-    let cli_bin = req.cli_binary_override.as_deref().map(PathBuf::from);
     let runtime = prepare_managed_cli_runtime(
         workspace,
         account_id,
@@ -852,7 +1148,9 @@ pub async fn execute_research_workflow(
         browser_bridge,
         None,
         None,
-        cli_bin.clone(),
+        cli_bin,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
     .await?;
 
@@ -990,32 +1288,57 @@ pub async fn execute_research_workflow(
         });
     }
 
-    // Execute live Hermes CLI turn when binary override is configured.
-    let mut live_output = None;
-    let mut upstream_model = None;
-    if let (Some(adapter), Some(prepared)) = (&runtime.hermes_adapter, &runtime.prepared_run) {
-        if cli_bin.is_some() {
-            let _summary = adapter
-                .start(prepared.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let prompt = req
-                .prompt
-                .clone()
-                .unwrap_or_else(|| format!("围绕「{query_text}」输出带引用与证据缺口的调研报告"));
-            let text = adapter
-                .send_prompt(&run_id, &prompt)
-                .await
-                .map_err(|e| e.to_string())?;
-            live_output = Some(text);
-            let _ = adapter.cancel(&run_id).await;
-            upstream_model = model_broker
-                .records_for_run(&run_id)
-                .into_iter()
-                .filter_map(|r| r.upstream_model)
-                .next_back();
+    // Execute live Hermes CLI turn unconditionally (no synthesized fallback).
+    let cite_context: Vec<String> = citations
+        .iter()
+        .map(|c| {
+            format!(
+                "- [{}] {}：{}",
+                c.citation_id,
+                c.title,
+                c.excerpt.as_deref().unwrap_or("（无摘要）")
+            )
+        })
+        .collect();
+    let gap_context: Vec<String> = evidence_gaps
+        .iter()
+        .map(|g| format!("- [{}] {}：{}", g.gap_id, g.claim_or_section, g.reason))
+        .collect();
+    let base_prompt = req
+        .prompt
+        .clone()
+        .unwrap_or_else(|| format!("围绕「{query_text}」输出带引用与证据缺口的调研报告"));
+    let full_prompt = format!(
+        "{base_prompt}\n\n【上下文证据与边界】\n- 固定知识快照：{}\n- {}\n- 已检索引用：\n{}\n- 已知缺口：\n{}",
+        session
+            .pinned_knowledge_snapshot_id
+            .as_deref()
+            .unwrap_or("未绑定"),
+        if egress_summary.is_empty() {
+            "外网检索：按项目策略执行"
+        } else {
+            &egress_summary
+        },
+        if cite_context.is_empty() {
+            "（无）".to_string()
+        } else {
+            cite_context.join("\n")
+        },
+        if gap_context.is_empty() {
+            "（无）".to_string()
+        } else {
+            gap_context.join("\n")
         }
-    }
+    );
+    let (live_output, upstream_model) = run_prepared_cli_turn(
+        researcher.cli,
+        &runtime,
+        &run_id,
+        &full_prompt,
+        model_broker,
+    )
+    .await?;
+    let resolved_upstream = upstream_model.unwrap_or_else(|| "upstream_undisclosed".into());
 
     let prev_artifact_id = session
         .workflow
@@ -1043,49 +1366,7 @@ pub async fn execute_research_workflow(
         Vec::new()
     };
 
-    let body_markdown = if let Some(ref raw) = live_output {
-        raw.clone()
-    } else {
-        let cite_lines: Vec<String> = citations
-            .iter()
-            .map(|c| {
-                format!(
-                    "- [{}] {}：{}",
-                    c.citation_id,
-                    c.title,
-                    c.excerpt.as_deref().unwrap_or("（无摘要）")
-                )
-            })
-            .collect();
-        let gap_lines: Vec<String> = evidence_gaps
-            .iter()
-            .map(|g| format!("- [{}] {}：{}", g.gap_id, g.claim_or_section, g.reason))
-            .collect();
-        format!(
-            "# 调研报告：{}\n\n## 1. 调研目标与范围\n- 任务：{}\n- 固定知识快照：{}\n- {}\n\n## 2. 发现与证据\n{}\n\n## 3. 证据缺口（不可编造）\n{}\n",
-            session.title,
-            req.prompt.as_deref().unwrap_or(&query_text),
-            session
-                .pinned_knowledge_snapshot_id
-                .as_deref()
-                .unwrap_or("未绑定"),
-            if egress_summary.is_empty() {
-                "外网检索：按项目策略执行".to_string()
-            } else {
-                egress_summary
-            },
-            if cite_lines.is_empty() {
-                "- 暂无可引用证据".to_string()
-            } else {
-                cite_lines.join("\n")
-            },
-            if gap_lines.is_empty() {
-                "- 无新增缺口".to_string()
-            } else {
-                gap_lines.join("\n")
-            }
-        )
-    };
+    let body_markdown = live_output;
 
     let ver = artifacts
         .create_version(
@@ -1127,13 +1408,7 @@ pub async fn execute_research_workflow(
                     role_name: researcher.role_name.clone(),
                     cli: Some("hermes".into()),
                     model_id: Some(researcher.model_id.clone()),
-                    upstream_resolved_model: upstream_model.clone().or_else(|| {
-                        Some(if cli_bin.is_some() {
-                            "upstream_undisclosed".into()
-                        } else {
-                            "workflow_synthesized_without_live_cli".into()
-                        })
-                    }),
+                    upstream_resolved_model: Some(resolved_upstream.clone()),
                     run_id: Some(run_id.clone()),
                 },
             },
@@ -1146,7 +1421,7 @@ pub async fn execute_research_workflow(
         role_name: researcher.role_name.clone(),
         cli: CliEngine::Hermes,
         model_id: researcher.model_id.clone(),
-        upstream_resolved_model: upstream_model,
+        upstream_resolved_model: Some(resolved_upstream),
         catalog_revision: grant.catalog_revision.clone(),
         policy_revision: grant.policy_revision.clone(),
         execution_mode: runtime.execution_mode.clone(),
@@ -1264,6 +1539,7 @@ pub async fn execute_design_workflow(
     tool_broker: &Arc<ToolBrokerService>,
     egress_proxy: &Arc<EgressProxyService>,
     browser_bridge: &Arc<BrowserBridgeService>,
+    cli_registry: &CliBinaryRegistry,
     session: &mut StoredTaskSession,
     participants: &[TaskParticipantView],
     req: RunDesignWorkflowRequest,
@@ -1295,6 +1571,10 @@ pub async fn execute_design_workflow(
     let arch_role = roles_store
         .get_role(&arch.role_id)
         .ok_or_else(|| format!("未找到角色定义 {}", arch.role_id))?;
+
+    // Resolve both required CLI binaries upfront (fail closed with zero artifacts/runs if missing).
+    let biz_cli_bin = cli_registry.resolve(biz.cli)?;
+    let arch_cli_bin = cli_registry.resolve(arch.cli)?;
 
     // 06 §7.2 / 01 §4: Auto rework cap = min(role1, role2, HARD_MAX=2).
     let max_auto_rework = biz_role
@@ -1360,12 +1640,14 @@ pub async fn execute_design_workflow(
         browser_bridge,
         None,
         None,
-        req.hermes_binary_override.as_deref().map(PathBuf::from),
+        biz_cli_bin,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
     .await?;
 
     // Authorize & prepare Architect Analyst (OpenCode, no-source read-only contract) Run.
-    let arch_grant = authorize_run_with_cloud(
+    let arch_grant = match authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
         session,
@@ -1373,14 +1655,22 @@ pub async fn execute_design_workflow(
         &arch_role,
         session.approval_mode,
     )
-    .await?;
+    .await
+    {
+        Ok(g) => g,
+        Err(e) => {
+            tool_broker.stop_run(&biz_run_id);
+            let _ = model_broker.cancel_run(&biz_run_id);
+            return Err(e);
+        }
+    };
     let arch_run_id = freeze_and_launch_coordinator_run_with_id(
         coord,
         session,
         catalog,
         Some(&arch_grant.run_id),
     )?;
-    let arch_runtime = prepare_managed_cli_runtime(
+    let arch_runtime = match prepare_managed_cli_runtime(
         workspace,
         account_id,
         dir,
@@ -1401,9 +1691,19 @@ pub async fn execute_design_workflow(
         browser_bridge,
         None,
         None,
-        req.opencode_binary_override.as_deref().map(PathBuf::from),
+        arch_cli_bin,
+        #[cfg(test)]
+        cli_registry.skip_codex_prewarm,
     )
-    .await?;
+    .await
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tool_broker.stop_run(&biz_run_id);
+            let _ = model_broker.cancel_run(&biz_run_id);
+            return Err(e);
+        }
+    };
 
     let opencode_cwd = arch_runtime
         .opencode_cwd
@@ -1508,61 +1808,67 @@ pub async fn execute_design_workflow(
         .unwrap_or("订单对账与差异原因码")
         .trim();
 
-    let mut biz_live_body = None;
-    let mut biz_upstream_model = None;
-    if req.hermes_binary_override.is_some() {
-        if let (Some(adapter), Some(prepared)) =
-            (&biz_runtime.hermes_adapter, &biz_runtime.prepared_run)
-        {
-            adapter
-                .start(prepared.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let text = adapter
-                .send_prompt(
-                    &biz_run_id,
-                    &format!("基于已确认调研结论整理「{topic_hint}」功能设计文档"),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            biz_live_body = Some(text);
-            let _ = adapter.cancel(&biz_run_id).await;
-            biz_upstream_model = model_broker
-                .records_for_run(&biz_run_id)
-                .into_iter()
-                .filter_map(|r| r.upstream_model)
-                .next_back();
-        }
+    if let Err(err) = start_prepared_cli(biz.cli, &biz_runtime).await {
+        stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+        tool_broker.stop_run(&arch_run_id);
+        let _ = model_broker.cancel_run(&arch_run_id);
+        return Err(err);
+    }
+    if let Err(err) = start_prepared_cli(arch.cli, &arch_runtime).await {
+        stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+        stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+        return Err(err);
     }
 
-    let mut arch_live_body = None;
-    let mut arch_upstream_model = None;
-    if req.opencode_binary_override.is_some() {
-        if let (Some(adapter), Some(prepared)) =
-            (&arch_runtime.opencode_adapter, &arch_runtime.prepared_run)
-        {
-            adapter
-                .start(prepared.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let text = adapter
-                .send_prompt(
-                    &arch_run_id,
-                    &format!("基于知识库快照设计「{topic_hint}」开发文档并标注需源码核实事项"),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            arch_live_body = Some(text);
-            let _ = adapter.cancel(&arch_run_id).await;
-            arch_upstream_model = model_broker
-                .records_for_run(&arch_run_id)
-                .into_iter()
-                .filter_map(|r| r.upstream_model)
-                .next_back();
-        }
-    }
+    let markers_text = if needs_source_markers.is_empty() {
+        "无".to_string()
+    } else {
+        needs_source_markers.join("\n- ")
+    };
+    let biz_prompt = format!(
+        "基于已确认调研结论整理「{topic_hint}」功能设计文档（业务规则、异常边界与验收口径）。"
+    );
+    let arch_prompt = format!(
+        "基于知识库快照 {} 设计「{topic_hint}」开发文档（无源码只读契约：Shell 已关闭，禁止编造未读取实现细节；需源码核实事项：\n- {markers_text}）。",
+        session
+            .pinned_knowledge_snapshot_id
+            .as_deref()
+            .unwrap_or("pending")
+    );
 
-    // 1. Author initial v1 documents.
+    let biz_live_body =
+        match prompt_started_cli(biz.cli, &biz_runtime, &biz_run_id, &biz_prompt).await {
+            Ok(t) => t,
+            Err(e) => {
+                stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                return Err(e);
+            }
+        };
+    let arch_live_body =
+        match prompt_started_cli(arch.cli, &arch_runtime, &arch_run_id, &arch_prompt).await {
+            Ok(t) => t,
+            Err(e) => {
+                stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                return Err(e);
+            }
+        };
+
+    let biz_upstream_model = model_broker
+        .records_for_run(&biz_run_id)
+        .into_iter()
+        .filter_map(|r| r.upstream_model)
+        .next_back()
+        .unwrap_or_else(|| "upstream_undisclosed".into());
+    let arch_upstream_model = model_broker
+        .records_for_run(&arch_run_id)
+        .into_iter()
+        .filter_map(|r| r.upstream_model)
+        .next_back()
+        .unwrap_or_else(|| "upstream_undisclosed".into());
+
+    // 1. Author initial v1 documents from live CLI outputs (no synthesized fallback).
     let mut biz_ver = artifacts
         .create_version(
             &dir.artifacts_dir,
@@ -1575,13 +1881,7 @@ pub async fn execute_design_workflow(
                 format: "markdown".into(),
                 title: format!("{} · 功能设计文档", session.title),
                 summary: "业务分析师（Hermes）功能设计 v1".into(),
-                body_markdown: format!(
-                    "# 功能设计文档：{topic_hint}\n\n## 1. 业务规则\n- 基于已确认调研结论与企业知识基线梳理。\n\n## 2. 异常处理\n- 超出容差范围强制转人工复核。\n{}",
-                    biz_live_body
-                        .as_deref()
-                        .map(|t| format!("\n## 3. Hermes 引擎输出\n{t}\n"))
-                        .unwrap_or_default()
-                ),
+                body_markdown: biz_live_body,
                 tables: Vec::new(),
                 citations: biz_citations.clone(),
                 evidence_gaps: Vec::new(),
@@ -1592,9 +1892,7 @@ pub async fn execute_design_workflow(
                     role_name: biz.role_name.clone(),
                     cli: Some("hermes".into()),
                     model_id: Some(biz.model_id.clone()),
-                    upstream_resolved_model: Some(
-                        biz_upstream_model.unwrap_or_else(|| "workflow_synthesized_without_live_cli".into()),
-                    ),
+                    upstream_resolved_model: Some(biz_upstream_model.clone()),
                     run_id: Some(biz_run_id.clone()),
                 },
             },
@@ -1613,27 +1911,7 @@ pub async fn execute_design_workflow(
                 format: "markdown".into(),
                 title: format!("{} · 开发文档", session.title),
                 summary: "架构分析师（OpenCode 无源码只读契约）开发文档 v1".into(),
-                body_markdown: format!(
-                    "# 开发文档：{topic_hint}\n\n## 1. 固定快照与只读边界\n- 知识快照：{}\n- OpenCode CWD：{}\n- 原生 Shell：已关闭；`repos/`：只读。\n\n## 2. 需源码核实事项\n{}\n{}",
-                    session
-                        .pinned_knowledge_snapshot_id
-                        .as_deref()
-                        .unwrap_or("pending"),
-                    opencode_cwd.display(),
-                    if needs_source_markers.is_empty() {
-                        "- 无".to_string()
-                    } else {
-                        needs_source_markers
-                            .iter()
-                            .map(|m| format!("- {m}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    },
-                    arch_live_body
-                        .as_deref()
-                        .map(|t| format!("\n## 3. OpenCode 引擎输出\n{t}\n"))
-                        .unwrap_or_default()
-                ),
+                body_markdown: arch_live_body,
                 tables: Vec::new(),
                 citations: arch_citations.clone(),
                 evidence_gaps: arch_gaps.clone(),
@@ -1644,9 +1922,7 @@ pub async fn execute_design_workflow(
                     role_name: arch.role_name.clone(),
                     cli: Some("opencode".into()),
                     model_id: Some(arch.model_id.clone()),
-                    upstream_resolved_model: Some(
-                        arch_upstream_model.unwrap_or_else(|| "workflow_synthesized_without_live_cli".into()),
-                    ),
+                    upstream_resolved_model: Some(arch_upstream_model.clone()),
                     run_id: Some(arch_run_id.clone()),
                 },
             },
@@ -1654,10 +1930,41 @@ pub async fn execute_design_workflow(
         .map_err(|e| e.to_string())?;
 
     // 2. Mutual review + bounded auto-rework (01 §4, 06 §7.2: max_auto_rework <= 2).
-    let target_rework_rounds = req.rework_rounds.unwrap_or(1).min(max_auto_rework);
-    let simulate_divergence = req.simulate_divergence.unwrap_or(true);
+    let target_rework_rounds = req
+        .rework_rounds
+        .unwrap_or(max_auto_rework)
+        .min(max_auto_rework);
 
-    // Round 1 mutual review on v1:
+    let review_biz_prompt_fn = |ver: &rj_artifact_store::ArtifactVersion| {
+        format!(
+            "【互审任务 · 架构分析师审查功能设计文档 v{}】\n请独立审查以下功能设计文档，输出 JSON（{{\"status\":\"approved\"|\"changes_requested\",\"summary\":\"...\",\"findings\":[...]}}）或以 `VERDICT: APPROVED` / `VERDICT: CHANGES_REQUESTED` 开头给出明确结论：\n\n{}",
+            ver.version, ver.body_markdown
+        )
+    };
+    let review_arch_prompt_fn = |ver: &rj_artifact_store::ArtifactVersion| {
+        format!(
+            "【互审任务 · 业务分析师审查开发文档 v{}】\n请独立审查以下开发文档，输出 JSON（{{\"status\":\"approved\"|\"changes_requested\",\"summary\":\"...\",\"findings\":[...]}}）或以 `VERDICT: APPROVED` / `VERDICT: CHANGES_REQUESTED` 开头给出明确结论：\n\n{}",
+            ver.version, ver.body_markdown
+        )
+    };
+
+    let arch_rev_raw = match prompt_started_cli(
+        arch.cli,
+        &arch_runtime,
+        &arch_run_id,
+        &review_biz_prompt_fn(&biz_ver),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+            stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+            return Err(e);
+        }
+    };
+    let mut latest_arch_review =
+        parse_cli_review_output(&arch_rev_raw, &arch.role_name, biz_ver.version);
     artifacts
         .add_review(
             &dir.artifacts_dir,
@@ -1669,20 +1976,30 @@ pub async fn execute_design_workflow(
                 reviewer_name: arch.role_name.clone(),
                 cli: Some("opencode".into()),
                 model_id: Some(arch.model_id.clone()),
-                status: ReviewStatus::ChangesRequested,
-                findings: vec![ReviewFinding {
-                    finding_id: format!("f-arch-v{}", biz_ver.version),
-                    severity: "major".into(),
-                    section: "接口与容差策略".into(),
-                    description:
-                        "功能设计建议同步锁账单，架构评估高并发下建议改为乐观锁版本号校验。".into(),
-                    resolved: false,
-                }],
-                summary: "架构分析师首审：请明确对账并发控制语义与异常幂等边界。".into(),
+                status: latest_arch_review.status,
+                findings: latest_arch_review.findings.clone(),
+                summary: latest_arch_review.summary.clone(),
             },
         )
         .map_err(|e| e.to_string())?;
 
+    let biz_rev_raw = match prompt_started_cli(
+        biz.cli,
+        &biz_runtime,
+        &biz_run_id,
+        &review_arch_prompt_fn(&arch_ver),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+            stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+            return Err(e);
+        }
+    };
+    let mut latest_biz_review =
+        parse_cli_review_output(&biz_rev_raw, &biz.role_name, arch_ver.version);
     artifacts
         .add_review(
             &dir.artifacts_dir,
@@ -1694,22 +2011,57 @@ pub async fn execute_design_workflow(
                 reviewer_name: biz.role_name.clone(),
                 cli: Some("hermes".into()),
                 model_id: Some(biz.model_id.clone()),
-                status: ReviewStatus::ChangesRequested,
-                findings: vec![ReviewFinding {
-                    finding_id: format!("f-biz-v{}", arch_ver.version),
-                    severity: "major".into(),
-                    section: "异常回退口径".into(),
-                    description: "开发文档仅标记超时失败，未补充月结锁定期自动排队口径。".into(),
-                    resolved: false,
-                }],
-                summary: "业务分析师首审：请补充月结锁定态的业务规则映射。".into(),
+                status: latest_biz_review.status,
+                findings: latest_biz_review.findings.clone(),
+                summary: latest_biz_review.summary.clone(),
             },
         )
         .map_err(|e| e.to_string())?;
 
     let mut executed_rework_round = 0u32;
-    for round in 1..=target_rework_rounds {
-        executed_rework_round = round;
+    while (latest_arch_review.status == ReviewStatus::ChangesRequested
+        || latest_biz_review.status == ReviewStatus::ChangesRequested)
+        && executed_rework_round < target_rework_rounds
+    {
+        executed_rework_round += 1;
+        let round = executed_rework_round;
+
+        let biz_rework_prompt = format!(
+            "【第 {round} 轮互审修订】请针对架构分析师审查意见修订功能设计文档 v{}：\n{}\n\n原文档：\n{}",
+            biz_ver.version, latest_arch_review.summary, biz_ver.body_markdown
+        );
+        let biz_rework_body = match prompt_started_cli(
+            biz.cli,
+            &biz_runtime,
+            &biz_run_id,
+            &biz_rework_prompt,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                return Err(e);
+            }
+        };
+
+        let arch_rework_prompt = format!(
+            "【第 {round} 轮互审修订】请针对业务分析师审查意见修订开发文档 v{}：\n{}\n\n原文档：\n{}",
+            arch_ver.version, latest_biz_review.summary, arch_ver.body_markdown
+        );
+        let arch_rework_body =
+            match prompt_started_cli(arch.cli, &arch_runtime, &arch_run_id, &arch_rework_prompt)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                    stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                    return Err(e);
+                }
+            };
+
         // Creating v(N+1) preserves vN reviews and automatically marks them `Stale` (01 §4).
         biz_ver = artifacts
             .create_version(
@@ -1723,10 +2075,7 @@ pub async fn execute_design_workflow(
                     format: "markdown".into(),
                     title: biz_ver.title.clone(),
                     summary: format!("业务分析师（Hermes）互审返工 v{}", biz_ver.version + 1),
-                    body_markdown: format!(
-                        "{}\n\n## 第 {round} 轮互审修订\n- 已补充异常幂等口径；并发锁策略仍待与架构确认。\n",
-                        biz_ver.body_markdown
-                    ),
+                    body_markdown: biz_rework_body,
                     tables: Vec::new(),
                     citations: biz_citations.clone(),
                     evidence_gaps: Vec::new(),
@@ -1741,7 +2090,7 @@ pub async fn execute_design_workflow(
                         role_name: biz.role_name.clone(),
                         cli: Some("hermes".into()),
                         model_id: Some(biz.model_id.clone()),
-                        upstream_resolved_model: Some("workflow_synthesized_without_live_cli".into()),
+                        upstream_resolved_model: Some(biz_upstream_model.clone()),
                         run_id: Some(biz_run_id.clone()),
                     },
                 },
@@ -1760,10 +2109,7 @@ pub async fn execute_design_workflow(
                     format: "markdown".into(),
                     title: arch_ver.title.clone(),
                     summary: format!("架构分析师（OpenCode）互审返工 v{}", arch_ver.version + 1),
-                    body_markdown: format!(
-                        "{}\n\n## 第 {round} 轮互审修订\n- 已补充月结锁定期排队状态机；坚持采用乐观锁而非悲观行锁。\n",
-                        arch_ver.body_markdown
-                    ),
+                    body_markdown: arch_rework_body,
                     tables: Vec::new(),
                     citations: arch_citations.clone(),
                     evidence_gaps: arch_gaps.clone(),
@@ -1778,78 +2124,111 @@ pub async fn execute_design_workflow(
                         role_name: arch.role_name.clone(),
                         cli: Some("opencode".into()),
                         model_id: Some(arch.model_id.clone()),
-                        upstream_resolved_model: Some("workflow_synthesized_without_live_cli".into()),
+                        upstream_resolved_model: Some(arch_upstream_model.clone()),
                         run_id: Some(arch_run_id.clone()),
                     },
                 },
             )
             .map_err(|e| e.to_string())?;
 
-        let review_status = if simulate_divergence && round == target_rework_rounds {
-            ReviewStatus::ChangesRequested
-        } else {
-            ReviewStatus::Approved
+        let arch_rev_raw_n = match prompt_started_cli(
+            arch.cli,
+            &arch_runtime,
+            &arch_run_id,
+            &review_biz_prompt_fn(&biz_ver),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                return Err(e);
+            }
         };
-        if review_status == ReviewStatus::ChangesRequested {
-            artifacts
-                .add_review(
-                    &dir.artifacts_dir,
-                    SubmitReviewInput {
-                        artifact_id: biz_ver.artifact_id.clone(),
-                        artifact_version: biz_ver.version,
-                        reviewer_type: "agent".into(),
-                        reviewer_id: arch.role_id.clone(),
-                        reviewer_name: arch.role_name.clone(),
-                        cli: Some("opencode".into()),
-                        model_id: Some(arch.model_id.clone()),
-                        status: ReviewStatus::ChangesRequested,
-                        findings: vec![ReviewFinding {
-                            finding_id: "f-div-locking".into(),
-                            severity: "blocking".into(),
-                            section: "并发锁策略".into(),
-                            description: "双方在悲观锁与乐观锁取舍上存在分歧，转交真人裁决。"
-                                .into(),
-                            resolved: false,
-                        }],
-                        summary: "互审达到上限仍有未决分歧，需用户裁决。".into(),
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        } else {
-            artifacts
-                .add_review(
-                    &dir.artifacts_dir,
-                    SubmitReviewInput {
-                        artifact_id: biz_ver.artifact_id.clone(),
-                        artifact_version: biz_ver.version,
-                        reviewer_type: "agent".into(),
-                        reviewer_id: arch.role_id.clone(),
-                        reviewer_name: arch.role_name.clone(),
-                        cli: Some("opencode".into()),
-                        model_id: Some(arch.model_id.clone()),
-                        status: ReviewStatus::Approved,
-                        findings: Vec::new(),
-                        summary: "架构分析师复审通过。".into(),
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        }
+        latest_arch_review =
+            parse_cli_review_output(&arch_rev_raw_n, &arch.role_name, biz_ver.version);
+        artifacts
+            .add_review(
+                &dir.artifacts_dir,
+                SubmitReviewInput {
+                    artifact_id: biz_ver.artifact_id.clone(),
+                    artifact_version: biz_ver.version,
+                    reviewer_type: "agent".into(),
+                    reviewer_id: arch.role_id.clone(),
+                    reviewer_name: arch.role_name.clone(),
+                    cli: Some("opencode".into()),
+                    model_id: Some(arch.model_id.clone()),
+                    status: latest_arch_review.status,
+                    findings: latest_arch_review.findings.clone(),
+                    summary: latest_arch_review.summary.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        let biz_rev_raw_n = match prompt_started_cli(
+            biz.cli,
+            &biz_runtime,
+            &biz_run_id,
+            &review_arch_prompt_fn(&arch_ver),
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+                stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+                return Err(e);
+            }
+        };
+        latest_biz_review =
+            parse_cli_review_output(&biz_rev_raw_n, &biz.role_name, arch_ver.version);
+        artifacts
+            .add_review(
+                &dir.artifacts_dir,
+                SubmitReviewInput {
+                    artifact_id: arch_ver.artifact_id.clone(),
+                    artifact_version: arch_ver.version,
+                    reviewer_type: "agent".into(),
+                    reviewer_id: biz.role_id.clone(),
+                    reviewer_name: biz.role_name.clone(),
+                    cli: Some("hermes".into()),
+                    model_id: Some(biz.model_id.clone()),
+                    status: latest_biz_review.status,
+                    findings: latest_biz_review.findings.clone(),
+                    summary: latest_biz_review.summary.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
     }
 
-    let divergences = if simulate_divergence {
+    stop_started_cli(biz.cli, &biz_runtime, &biz_run_id).await;
+    stop_started_cli(arch.cli, &arch_runtime, &arch_run_id).await;
+
+    let has_unresolved_review = latest_arch_review.status == ReviewStatus::ChangesRequested
+        || latest_biz_review.status == ReviewStatus::ChangesRequested;
+
+    let divergences = if has_unresolved_review {
         vec![DesignDivergenceItem {
-            divergence_id: "div-locking-strategy".into(),
-            topic: "对账并发锁与重试一致性策略".into(),
-            section: "并发锁策略".into(),
+            divergence_id: format!("div-design-v{}", biz_ver.version),
+            topic: format!("设计互审未决分歧（{}）", topic_hint),
+            section: latest_arch_review
+                .findings
+                .first()
+                .map(|f| f.section.clone())
+                .unwrap_or_else(|| "互审未决事项".into()),
             business_role_name: biz.role_name.clone(),
-            business_position: "采用账单维度悲观互斥锁，确保月结前人工复核严格串行，避免覆盖。"
-                .into(),
-            business_evidence: "依据《供应链结算规范》第 4 章：月结锁定期不允许自动改账。".into(),
+            business_position: latest_biz_review.summary.clone(),
+            business_evidence: format!(
+                "功能设计 {} v{} / 对开发文档审查结论：{:?}",
+                biz_ver.artifact_id, biz_ver.version, latest_biz_review.status
+            ),
             architect_role_name: arch.role_name.clone(),
-            architect_position:
-                "采用 version 乐观锁 + 409 重试，避免批量对账时连接池与长事务阻塞（具体锁实现需源码核实）。"
-                    .into(),
-            architect_evidence: "依据 DiffController 画像与表结构（需源码核实实际事务边界）。".into(),
+            architect_position: latest_arch_review.summary.clone(),
+            architect_evidence: format!(
+                "开发文档 {} v{} / 对功能设计审查结论：{:?}",
+                arch_ver.artifact_id, arch_ver.version, latest_arch_review.status
+            ),
             resolution: None,
             resolution_note: None,
             resolved_by_account_id: None,
@@ -1872,7 +2251,7 @@ pub async fn execute_design_workflow(
             role_name: biz.role_name.clone(),
             cli: CliEngine::Hermes,
             model_id: biz.model_id.clone(),
-            upstream_resolved_model: None,
+            upstream_resolved_model: Some(biz_upstream_model),
             catalog_revision: biz_grant.catalog_revision.clone(),
             policy_revision: biz_grant.policy_revision.clone(),
             execution_mode: biz_runtime.execution_mode.clone(),
@@ -1891,7 +2270,7 @@ pub async fn execute_design_workflow(
             role_name: arch.role_name.clone(),
             cli: CliEngine::OpenCode,
             model_id: arch.model_id.clone(),
-            upstream_resolved_model: None,
+            upstream_resolved_model: Some(arch_upstream_model),
             catalog_revision: arch_grant.catalog_revision.clone(),
             policy_revision: arch_grant.policy_revision.clone(),
             execution_mode: arch_runtime.execution_mode.clone(),
@@ -2022,15 +2401,20 @@ pub fn adjudicate_design_divergence(
     div.resolved_by_account_id = Some(account_id.to_string());
     div.resolved_at = Some(now.clone());
 
-    // Resolve blocking review finding on business artifact if present.
-    if let Some(ref biz_art_id) = wf.business_artifact_id {
-        if let Ok(bundle) = artifacts.get_bundle(&dir.artifacts_dir, &dir.project_id, biz_art_id) {
+    // Resolve unresolved review findings on both design artifacts if present.
+    for art_id in [&wf.business_artifact_id, &wf.architect_artifact_id]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(bundle) = artifacts.get_bundle(&dir.artifacts_dir, &dir.project_id, art_id) {
             for rev in &bundle.reviews {
                 for f in &rev.findings {
-                    if !f.resolved && f.finding_id == "f-div-locking" {
+                    if !f.resolved
+                        && (f.finding_id.starts_with("f-div-") || f.severity == "blocking")
+                    {
                         let _ = artifacts.resolve_review_finding(
                             &dir.artifacts_dir,
-                            biz_art_id,
+                            art_id,
                             &rev.review_id,
                             &f.finding_id,
                         );
