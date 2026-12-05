@@ -1,0 +1,38 @@
+[package]
+name = "rj-agent-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-utils = []
+
+[dependencies]
+chrono.workspace = true
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rj-approval = { path = "../approval" }
+rj-egress-proxy = { path = "../egress-proxy" }
+rj-env-runtime = { path = "../env-runtime" }
+rj-managed-git = { path = "../managed-git" }
+rj-model-broker = { path = "../model-broker" }
+rj-run-supervisor = { path = "../run-supervisor" }
+rj-tool-broker = { path = "../tool-broker" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.24"
+uuid.workspace = true
+
+[dev-dependencies]
+rj-agent-adapter = { path = ".", features = ["test-utils"] }
+rj-coordinator = { path = "../coordinator" }
+rj-journal = { path = "../journal" }
+rj-run-supervisor = { path = "../run-supervisor", features = ["test-utils"] }
+rj-tool-broker = { path = "../tool-broker", features = ["test-utils"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+toml = "0.8"

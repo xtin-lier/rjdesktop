@@ -1,0 +1,35 @@
+[package]
+name = "rj-roles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rj-agent-adapter = { path = "../agent-adapter" }
+rj-approval = { path = "../approval" }
+rj-browser-bridge = { path = "../browser-bridge" }
+rj-computer-use = { path = "../computer-use" }
+rj-egress-proxy = { path = "../egress-proxy" }
+rj-env-runtime = { path = "../env-runtime" }
+rj-tool-broker = { path = "../tool-broker" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+rj-agent-adapter = { path = "../agent-adapter", features = ["test-utils"] }
+rj-coordinator = { path = "../coordinator" }
+rj-journal = { path = "../journal" }
+rj-model-broker = { path = "../model-broker" }
+rj-run-supervisor = { path = "../run-supervisor", features = ["test-utils"] }
+rj-tool-broker = { path = "../tool-broker", features = ["test-utils"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite = "0.24"
+toml = "0.8"
+wiremock = "0.6"
