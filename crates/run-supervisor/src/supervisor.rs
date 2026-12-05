@@ -1180,6 +1180,33 @@ impl LocalRunSupervisor {
             .unwrap_or(false)
     }
 
+    /// Non-blocking check of whether the main supervised process has exited.
+    /// Returns `Ok(None)` if still running, or `Ok(Some(exit_code))` if exited.
+    pub fn try_wait_run(&self, run_id: &str) -> Result<Option<Option<i32>>, SupervisorError> {
+        let mut guard = self
+            .runs
+            .lock()
+            .map_err(|_| SupervisorError::InvalidState {
+                run_id: run_id.into(),
+                reason: "supervisor mutex poisoned".into(),
+            })?;
+        let entry = guard
+            .get_mut(run_id)
+            .ok_or_else(|| SupervisorError::RunNotFound(run_id.into()))?;
+        let proc = entry
+            .process
+            .as_mut()
+            .ok_or_else(|| SupervisorError::InvalidState {
+                run_id: run_id.into(),
+                reason: "run is currently stopping".into(),
+            })?;
+        if proc.is_reaped() || proc.try_wait()?.is_some() {
+            Ok(Some(proc.exit_code()))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn wait_run(&self, run_id: &str) -> Result<Option<i32>, SupervisorError> {
         let mut guard = self
             .runs
@@ -2376,5 +2403,35 @@ mod supervisor_unit_tests {
         assert!(res.is_err());
         // Reservation MUST have been removed by Drop even across panic unwind.
         assert!(sup.reserve_starting_run("run-panic-guard").is_ok());
+    }
+
+    #[test]
+    fn try_wait_run_reports_exited_process_and_exit_code() {
+        let sup = LocalRunSupervisor::new();
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "exit 7"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit 7"]);
+            c
+        };
+        let _ = &mut cmd;
+        sup.spawn_supervised("run-try-wait-exit", "task-try-wait", cmd, None)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut observed = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(code) = sup.try_wait_run("run-try-wait-exit").unwrap() {
+                observed = Some(code);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(observed, Some(Some(7)));
     }
 }

@@ -1004,14 +1004,20 @@ pub fn parse_cli_review_output(
         };
     }
 
-    let explicit_approved = trimmed.lines().any(|line| {
-        let up = line.trim().to_ascii_uppercase();
-        (up.starts_with("VERDICT:") || up.starts_with("STATUS:") || up.starts_with("结论:"))
-            && up.contains("APPROVED")
-            && !up.contains("CHANGES_REQUESTED")
-            && !up.contains("REJECTED")
-            && !up.contains("NOT APPROVED")
-    });
+    let verdicts: Vec<String> = trimmed
+        .lines()
+        .filter_map(|line| {
+            let up = line.trim().to_ascii_uppercase();
+            let rest = up
+                .strip_prefix("VERDICT:")
+                .or_else(|| up.strip_prefix("STATUS:"))
+                .or_else(|| up.strip_prefix("结论:"))
+                .or_else(|| up.strip_prefix("结论："))?;
+            Some(rest.trim().to_string())
+        })
+        .collect();
+    let explicit_approved = verdicts.first().is_some_and(|first| first == "APPROVED")
+        && verdicts.iter().all(|v| v == "APPROVED");
     if explicit_approved {
         ParsedCliReview {
             status: ReviewStatus::Approved,
@@ -2466,3 +2472,50 @@ pub fn adjudicate_design_divergence(
 
 #[allow(dead_code)]
 fn _ensure_unused_path(_p: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_87_parse_cli_review_output_text_verdicts_are_fail_closed() {
+        for rejected in [
+            "VERDICT: DISAPPROVED",
+            "STATUS: UNAPPROVED",
+            "结论: NOT APPROVED",
+            "VERDICT: CHANGES_REQUESTED\nSTATUS: APPROVED",
+            "VERDICT: APPROVED\nSTATUS: CHANGES_REQUESTED",
+            "VERDICT: APPROVED WITH MINOR NITS",
+            "APPROVED",
+            "",
+            "   \n  ",
+        ] {
+            let parsed = parse_cli_review_output(rejected, "审查员", 1);
+            assert_eq!(
+                parsed.status,
+                ReviewStatus::ChangesRequested,
+                "expected ChangesRequested for input: {rejected:?}"
+            );
+            assert!(
+                !parsed.findings.is_empty(),
+                "expected non-empty findings for input: {rejected:?}"
+            );
+        }
+
+        for approved in [
+            "VERDICT: APPROVED",
+            "  status:   approved  ",
+            "结论: APPROVED\n说明：全部检查通过。",
+            "结论：APPROVED",
+            "VERDICT: APPROVED\nSTATUS: APPROVED",
+        ] {
+            let parsed = parse_cli_review_output(approved, "审查员", 2);
+            assert_eq!(
+                parsed.status,
+                ReviewStatus::Approved,
+                "expected Approved for input: {approved:?}"
+            );
+            assert!(parsed.findings.is_empty());
+        }
+    }
+}

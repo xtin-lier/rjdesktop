@@ -814,6 +814,37 @@ impl AgentAdapter for OpenCodeAdapter {
                 Some(prepared.layout.clone()),
             )?;
 
+            let captured_stderr = Arc::new(Mutex::new(String::new()));
+            if let Ok((_, stdout_opt, stderr_opt)) = self.supervisor.take_stdio(&req.run_id) {
+                if let Some(stdout) = stdout_opt {
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        let reader = BufReader::new(stdout);
+                        for _ in reader.lines() {}
+                    });
+                }
+                if let Some(stderr) = stderr_opt {
+                    let cap_c = captured_stderr.clone();
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        let reader = BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if let Ok(mut g) = cap_c.lock() {
+                                g.push_str(&line);
+                                g.push('\n');
+                                if g.len() > 4096 {
+                                    let mut cut = g.len() - 4096;
+                                    while !g.is_char_boundary(cut) {
+                                        cut += 1;
+                                    }
+                                    g.drain(..cut);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
             if let Some(tb) = &self.tool_broker {
                 if !req.mcp_servers.is_empty() {
                     if let Err(e) = tb.activate_run(
@@ -852,10 +883,17 @@ impl AgentAdapter for OpenCodeAdapter {
                     }
                 }
                 if tokio::time::Instant::now() >= health_deadline {
+                    let try_wait_res = self.supervisor.try_wait_run(&req.run_id);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let stderr_tail = captured_stderr
+                        .lock()
+                        .map(|g| g.trim_end().to_string())
+                        .unwrap_or_default();
                     let _ = self.stop_all_for_run(&req.run_id).await;
-                    return Err(AdapterError::Timeout(
-                        "opencode serve /global/health".into(),
-                    ));
+                    return Err(AdapterError::Timeout(format_health_timeout_message(
+                        &try_wait_res,
+                        &stderr_tail,
+                    )));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1323,4 +1361,43 @@ fn extract_last_assistant_text(messages: &Value) -> String {
         }
     }
     String::new()
+}
+
+fn format_health_timeout_message(
+    try_wait_res: &Result<Option<Option<i32>>, rj_run_supervisor::SupervisorError>,
+    stderr_tail: &str,
+) -> String {
+    let exit_info = match try_wait_res {
+        Ok(Some(Some(code))) => format!("exited=true, exit_code={code}"),
+        Ok(Some(None)) => "exited=true, exit_code=none(signal)".to_string(),
+        Ok(None) => "exited=false, exit_code=none".to_string(),
+        Err(e) => format!("exited=unknown({e})"),
+    };
+    format!("opencode serve /global/health ({exit_info}; stderr={stderr_tail})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_timeout_diagnostic_formats_exit_status_and_stderr_tail() {
+        let running = format_health_timeout_message(
+            &Ok(None),
+            "[fake_opencode mono=1.0] before_bind port=12345",
+        );
+        assert!(running.contains("opencode serve /global/health"));
+        assert!(running.contains("exited=false, exit_code=none"));
+        assert!(running.contains("before_bind port=12345"));
+
+        let exited = format_health_timeout_message(
+            &Ok(Some(Some(1))),
+            "[fake_opencode mono=1.0] bind_failed port=12345 exc=OSError",
+        );
+        assert!(exited.contains("exited=true, exit_code=1"));
+        assert!(exited.contains("bind_failed port=12345"));
+
+        let signaled = format_health_timeout_message(&Ok(Some(None)), "");
+        assert!(signaled.contains("exited=true, exit_code=none(signal)"));
+    }
 }

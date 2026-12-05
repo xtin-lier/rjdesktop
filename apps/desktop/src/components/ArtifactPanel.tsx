@@ -402,11 +402,6 @@ export function ArtifactPanel({
         request: {
           artifact_id: activeVersion.artifact_id,
           artifact_version: activeVersion.version,
-          reviewer_type: "human",
-          reviewer_id: null,
-          reviewer_name: null,
-          cli: null,
-          model_id: null,
           status: findings.length > 0 ? "changes_requested" : "approved",
           findings,
           summary: reviewSummary.trim(),

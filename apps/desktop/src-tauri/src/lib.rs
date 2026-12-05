@@ -1886,15 +1886,6 @@ impl AppState {
         if _ver.project_id != dir.project_id {
             return Err("无权审查其他项目的成果".to_string());
         }
-        let reviewer_type = req.reviewer_type.unwrap_or_else(|| "human".to_string());
-        let (reviewer_id, reviewer_name) = if reviewer_type == "human" {
-            (identity.account_id.clone(), identity.display_name.clone())
-        } else {
-            (
-                req.reviewer_id.unwrap_or_else(|| "r-reviewer".into()),
-                req.reviewer_name.unwrap_or_else(|| "审查员".into()),
-            )
-        };
         let review = self
             .artifacts
             .add_review(
@@ -1902,11 +1893,11 @@ impl AppState {
                 SubmitReviewInput {
                     artifact_id: req.artifact_id.clone(),
                     artifact_version: req.artifact_version,
-                    reviewer_type,
-                    reviewer_id,
-                    reviewer_name,
-                    cli: req.cli,
-                    model_id: req.model_id,
+                    reviewer_type: "human".to_string(),
+                    reviewer_id: identity.account_id.clone(),
+                    reviewer_name: identity.display_name.clone(),
+                    cli: None,
+                    model_id: None,
                     status: req.status,
                     findings: req.findings,
                     summary: req.summary,
@@ -2606,14 +2597,10 @@ pub struct CreateTaskArtifactRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubmitTaskArtifactReviewRequest {
     pub artifact_id: String,
     pub artifact_version: u32,
-    pub reviewer_type: Option<String>,
-    pub reviewer_id: Option<String>,
-    pub reviewer_name: Option<String>,
-    pub cli: Option<String>,
-    pub model_id: Option<String>,
     pub status: ReviewStatus,
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
@@ -5301,11 +5288,6 @@ mod tests {
             .submit_artifact_review_inner(SubmitTaskArtifactReviewRequest {
                 artifact_id: b1.artifact_id.clone(),
                 artifact_version: 1,
-                reviewer_type: Some("human".into()),
-                reviewer_id: None,
-                reviewer_name: None,
-                cli: None,
-                model_id: None,
                 status: ReviewStatus::ChangesRequested,
                 findings: vec![ReviewFinding {
                     finding_id: "f-block-1".into(),
@@ -5318,6 +5300,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reviewed.reviews.len(), 1);
+        assert_eq!(reviewed.reviews[0].reviewer_type, "human");
 
         // Agent acceptance spoof must fail; blocking finding without comment also fails.
         assert!(state
@@ -7792,6 +7775,8 @@ def run_opencode():
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
             pass
+        def address_string(self):
+            return self.client_address[0]
         def _send_json(self, code, obj):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
@@ -7878,8 +7863,26 @@ def run_opencode():
     class Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            _, bound_port = self.server_address[:2]
+            self.server_name = "127.0.0.1"
+            self.server_port = bound_port
 
-    srv = Srv(("127.0.0.1", port), Handler)
+    sys.stderr.write(f"[fake_opencode mono={time.monotonic():.6f}] before_bind port={port}\n")
+    sys.stderr.flush()
+    try:
+        srv = Srv(("127.0.0.1", port), Handler)
+    except Exception as exc:
+        sys.stderr.write(
+            f"[fake_opencode mono={time.monotonic():.6f}] bind_failed port={port} exc={type(exc).__name__}: {exc}\n"
+        )
+        sys.stderr.flush()
+        sys.exit(1)
+    sys.stderr.write(
+        f"[fake_opencode mono={time.monotonic():.6f}] after_bind port={srv.server_port}\n"
+    )
+    sys.stderr.flush()
     srv.timeout = 0.5
     while not STOP_EVENT.is_set():
         srv.handle_request()
@@ -11853,5 +11856,117 @@ signal.pause()
                 .unwrap_err();
             assert!(err.to_string().contains("unknown field"), "{field}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn p2_86_submit_artifact_review_rejects_removed_fields_and_forces_human_identity() {
+        for field in [
+            r#""reviewer_type":"agent""#,
+            r#""reviewer_id":"agent-spoof""#,
+            r#""reviewer_name":"Fake Agent""#,
+            r#""cli":"codex""#,
+            r#""model_id":"ark-code-latest""#,
+        ] {
+            let payload = format!(
+                r#"{{"artifact_id":"art-1","artifact_version":1,"status":"approved","summary":"ok",{field}}}"#
+            );
+            let err =
+                serde_json::from_str::<SubmitTaskArtifactReviewRequest>(&payload).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{field}: {err}");
+        }
+
+        let valid_req = serde_json::from_str::<SubmitTaskArtifactReviewRequest>(
+            r#"{"artifact_id":"art-1","artifact_version":1,"status":"approved","summary":"ok"}"#,
+        )
+        .expect("valid request without removed fields should deserialize");
+        assert_eq!(valid_req.artifact_id, "art-1");
+
+        let addr = spawn_test_cloud_auth_server().await;
+        let root = std::env::temp_dir().join(format!("rj-p2-86-{}", Uuid::new_v4().simple()));
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let identity = sample_identity("acc-p2-86");
+        let expected_account_id = identity.account_id.clone();
+        let expected_display_name = identity.display_name.clone();
+        state
+            .auth
+            .set_test_session(identity, sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2-86".into(),
+                name: "P2-86 Project".into(),
+                capabilities: vec![],
+                approval_mode_ceiling: "manual".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(root.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p2-86").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "创建测试产物".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.status, "sent");
+
+        let bundle = state
+            .create_task_artifact_version_inner(CreateTaskArtifactRequest {
+                task_id: draft.task_id,
+                artifact_id: None,
+                kind: "research_report".into(),
+                title: "测试产物".into(),
+                summary: "初始版本".into(),
+                body_markdown: "# 正文".into(),
+                tables: vec![],
+                citations: vec![],
+                evidence_gaps: vec![],
+                input_versions: vec![],
+                producer_role_id: None,
+            })
+            .unwrap();
+
+        let reviewed = state
+            .submit_artifact_review_inner(SubmitTaskArtifactReviewRequest {
+                artifact_id: bundle.artifact_id,
+                artifact_version: 1,
+                status: ReviewStatus::Approved,
+                findings: vec![],
+                summary: "人工审阅通过".into(),
+            })
+            .unwrap();
+        assert_eq!(reviewed.reviews.len(), 1);
+        let rev = &reviewed.reviews[0];
+        assert_eq!(rev.reviewer_type, "human");
+        assert_eq!(rev.reviewer_id, expected_account_id);
+        assert_eq!(rev.reviewer_name, expected_display_name);
+        assert_eq!(rev.cli, None);
+        assert_eq!(rev.model_id, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
