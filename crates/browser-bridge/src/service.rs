@@ -500,8 +500,14 @@ impl BrowserBridgeService {
             }
 
             cdp.navigate(raw_url).await?;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let text = cdp.read_document_text().await.unwrap_or_default();
+            let mut text = String::new();
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                text = cdp.read_document_text().await.unwrap_or_default();
+                if !text.trim().is_empty() {
+                    break;
+                }
+            }
             self.record_audit(BrowserAuditEvent::new(
                 run_id,
                 &policy.egress_policy.project_id,
