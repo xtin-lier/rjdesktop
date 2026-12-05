@@ -7644,9 +7644,7 @@ def run_hermes():
                     k, v = line.split("=", 1)
                     env_vals[k.strip()] = v.strip().strip('"').strip("'")
     secret = os.environ.get("RJ_BROKER_TOKEN") or env_vals.get("RJ_BROKER_TOKEN", "")
-    base_url = cfg["providers"]["rj_broker"]["base_url"].rstrip("/")
-    for _, srv in cfg.get("mcp_servers", {}).items():
-        spawn_mcp([srv["command"]] + srv.get("args", []))
+    base_url = cfg["providers"]["rj_broker"]["options"]["base_url"].rstrip("/") if "options" in cfg["providers"]["rj_broker"] else cfg["providers"]["rj_broker"]["base_url"].rstrip("/")
 
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv_sock.bind(("127.0.0.1", 0))
@@ -7654,6 +7652,18 @@ def run_hermes():
     port = srv_sock.getsockname()[1]
     with open(os.path.join(home, "gateway_state.json"), "w", encoding="utf-8") as f:
         json.dump({"ws_url": f"ws://127.0.0.1:{port}/api/ws"}, f)
+
+    mcp_lock = threading.Lock()
+    mcp_done = False
+
+    def ensure_mcps():
+        nonlocal mcp_done
+        with mcp_lock:
+            if mcp_done:
+                return
+            mcp_done = True
+            for _, srv in cfg.get("mcp_servers", {}).items():
+                spawn_mcp([srv["command"]] + srv.get("args", []))
 
     def handle_conn(conn):
         try:
@@ -7691,6 +7701,7 @@ def run_hermes():
                 rid = msg.get("id")
                 method = msg.get("method", "")
                 if method == "session.create":
+                    ensure_mcps()
                     ws_send_text(conn, json.dumps({
                         "jsonrpc": "2.0",
                         "id": rid,
@@ -7760,13 +7771,22 @@ def run_opencode():
     else:
         with open(os.environ["OPENCODE_CONFIG"], "r", encoding="utf-8") as f:
             cfg = json.load(f)
-    for _, srv in cfg.get("mcp", {}).items():
-        spawn_mcp(srv["command"])
     secret = os.environ.get("RJ_BROKER_TOKEN", "")
     base_url = cfg["provider"]["rj_broker"]["options"]["baseURL"].rstrip("/")
     state_lock = threading.Lock()
     sse_queues = []
     last_reply = {"text": ""}
+    mcp_lock = threading.Lock()
+    mcp_done = False
+
+    def ensure_mcps():
+        nonlocal mcp_done
+        with mcp_lock:
+            if mcp_done:
+                return
+            mcp_done = True
+            for _, srv in cfg.get("mcp", {}).items():
+                spawn_mcp(srv["command"])
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -7789,6 +7809,7 @@ def run_opencode():
             elif path == "/agent":
                 self._send_json(200, [{"name": "managed"}])
             elif path == "/mcp":
+                ensure_mcps()
                 self._send_json(200, {k: {"status": "connected"} for k in cfg.get("mcp", {}).keys()})
             elif path.endswith("/message"):
                 with state_lock:
