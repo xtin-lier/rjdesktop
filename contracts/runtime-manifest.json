@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "manifest_version": "2026.12.07-step37r1",
+  "generated_at": "2026-12-07T10:00:00Z",
+  "components": [
+    {
+      "id": "codex",
+      "display_name": "Codex CLI",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "0.172.0",
+          "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-arm64.tgz",
+          "sha256": "49db4f169ecb69222b4bc20748e3b71eb8d8310dc497560b4ee3262cb076de51",
+          "wrapper_source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz",
+          "wrapper_sha256": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",
+          "license": "Apache-2.0",
+          "install_path": "codex",
+          "entrypoint": "codex/node_modules/.bin/codex",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "0.172.0",
+          "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-x64.tgz",
+          "sha256": "ae1938be915f6a12aedad126a622d97448065d0e9a57c94f1ef81823495b23d3",
+          "wrapper_source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz",
+          "wrapper_sha256": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",
+          "license": "Apache-2.0",
+          "install_path": "codex",
+          "entrypoint": "codex/node_modules/.bin/codex",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "0.172.0",
+          "source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-win32-x64.tgz",
+          "sha256": "4e45a12e8711a35ba9de65b45c49dc400e67a8bd0e2c18a7793673bddbe67b0d",
+          "wrapper_source_url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0.tgz",
+          "wrapper_sha256": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",
+          "license": "Apache-2.0",
+          "install_path": "codex",
+          "entrypoint": "codex/node_modules/.bin/codex.cmd",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode CLI",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/opencode-darwin-arm64/-/opencode-darwin-arm64-1.19.6.tgz",
+          "sha256": "7abf8124df8dcb4c8dc08811fdc686acc4bbed6417869e5fe7982420836b3cd8",
+          "wrapper_source_url": "https://registry.npmjs.org/opencode-ai/-/opencode-ai-1.19.6.tgz",
+          "wrapper_sha256": "ef5c2a900b41cdcddcd0009a535c8a9f34e536f91240d0156be4e2d0b0287d13",
+          "license": "MIT",
+          "install_path": "opencode",
+          "entrypoint": "opencode/node_modules/.bin/opencode",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/opencode-darwin-x64/-/opencode-darwin-x64-1.19.6.tgz",
+          "sha256": "e278a37fee89eacbc830b11e9626df476aa66cf1b1e6ee2427da8d639164df3e",
+          "wrapper_source_url": "https://registry.npmjs.org/opencode-ai/-/opencode-ai-1.19.6.tgz",
+          "wrapper_sha256": "ef5c2a900b41cdcddcd0009a535c8a9f34e536f91240d0156be4e2d0b0287d13",
+          "license": "MIT",
+          "install_path": "opencode",
+          "entrypoint": "opencode/node_modules/.bin/opencode",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/opencode-windows-x64/-/opencode-windows-x64-1.19.6.tgz",
+          "sha256": "193569560a6e3fbb2977737ac3a7b7a05b7f262dec9bef29974967ffdacb1d7a",
+          "wrapper_source_url": "https://registry.npmjs.org/opencode-ai/-/opencode-ai-1.19.6.tgz",
+          "wrapper_sha256": "ef5c2a900b41cdcddcd0009a535c8a9f34e536f91240d0156be4e2d0b0287d13",
+          "license": "MIT",
+          "install_path": "opencode",
+          "entrypoint": "opencode/node_modules/.bin/opencode.cmd",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "hermes",
+      "display_name": "Hermes Agent Source",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "0.23.4+8fc03744",
+          "source_url": "https://github.com/NousResearch/hermes-agent/archive/8fc0374447313e276f6b9a2764bfc750190c966a.tar.gz",
+          "sha256": "620bf64a63c7fabd995df402e46d5eee0cdab7e5d01a4aeddc3a6fa5dee54cc0",
+          "license": "MIT",
+          "install_path": "hermes/app",
+          "entrypoint": "hermes/app/hermes_cli/main.py",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "0.23.4+8fc03744",
+          "source_url": "https://github.com/NousResearch/hermes-agent/archive/8fc0374447313e276f6b9a2764bfc750190c966a.tar.gz",
+          "sha256": "620bf64a63c7fabd995df402e46d5eee0cdab7e5d01a4aeddc3a6fa5dee54cc0",
+          "license": "MIT",
+          "install_path": "hermes/app",
+          "entrypoint": "hermes/app/hermes_cli/main.py",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "0.23.4+8fc03744",
+          "source_url": "https://github.com/NousResearch/hermes-agent/archive/8fc0374447313e276f6b9a2764bfc750190c966a.tar.gz",
+          "sha256": "620bf64a63c7fabd995df402e46d5eee0cdab7e5d01a4aeddc3a6fa5dee54cc0",
+          "license": "MIT",
+          "install_path": "hermes/app",
+          "entrypoint": "hermes/app/hermes_cli/main.py",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "python",
+      "display_name": "Standalone Python Runtime",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "3.14.10+20261201",
+          "source_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+          "sha256": "3106ec6408d5b9ebbb759ca09a1206e5191223d571af57de5fb34fe8c30fa703",
+          "license": "PSF-2.0",
+          "install_path": "hermes/python",
+          "entrypoint": "hermes/python/bin/python3.14",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "3.14.10+20261201",
+          "source_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
+          "sha256": "644e71fbc22f61118444e0efaa3a20ef1d427c4ebe345916acded7f02f44d8ad",
+          "license": "PSF-2.0",
+          "install_path": "hermes/python",
+          "entrypoint": "hermes/python/bin/python3.14",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "3.14.10+20261201",
+          "source_url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+          "sha256": "9da2532eff1a9e6615487c342e62dfc023ade01e7c1d55e87ad68b2a034599d3",
+          "license": "PSF-2.0",
+          "install_path": "hermes/python",
+          "entrypoint": "hermes/python/python.exe",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "hermes_closure",
+      "display_name": "Hermes Relocatable Python Closure (+anthropic,+mcp)",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "0.23.4+8fc03744.py3.14.10",
+          "source_url": "https://raw.githubusercontent.com/NousResearch/hermes-agent/8fc0374447313e276f6b9a2764bfc750190c966a/uv.lock",
+          "sha256": "3501084a326b186971ee09b03a202a6972019dff89dc127bf8506153d05c9b11",
+          "license": "MIT (closure deps: PSF-2.0, MIT, Apache-2.0, BSD-3-Clause)",
+          "install_path": "hermes",
+          "entrypoint": "hermes/bin/hermes",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "0.23.4+8fc03744.py3.14.10",
+          "source_url": "https://raw.githubusercontent.com/NousResearch/hermes-agent/8fc0374447313e276f6b9a2764bfc750190c966a/uv.lock",
+          "sha256": "3501084a326b186971ee09b03a202a6972019dff89dc127bf8506153d05c9b11",
+          "license": "MIT (closure deps: PSF-2.0, MIT, Apache-2.0, BSD-3-Clause)",
+          "install_path": "hermes",
+          "entrypoint": "hermes/bin/hermes",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "0.23.4+8fc03744.py3.14.10",
+          "source_url": "https://raw.githubusercontent.com/NousResearch/hermes-agent/8fc0374447313e276f6b9a2764bfc750190c966a/uv.lock",
+          "sha256": "3501084a326b186971ee09b03a202a6972019dff89dc127bf8506153d05c9b11",
+          "license": "MIT (closure deps: PSF-2.0, MIT, Apache-2.0, BSD-3-Clause)",
+          "install_path": "hermes",
+          "entrypoint": "hermes/bin/hermes.cmd",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "node",
+      "display_name": "Node.js LTS Runtime",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "26.14.0",
+          "source_url": "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-arm64.tar.gz",
+          "sha256": "1c65aaa7d4f1a86e3448f09c536ea45f6e23e2ef472390eee080e9a8deb9a1fe",
+          "license": "MIT",
+          "install_path": "node",
+          "entrypoint": "node/bin/node",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "26.14.0",
+          "source_url": "https://nodejs.org/dist/v26.14.0/node-v26.14.0-darwin-x64.tar.gz",
+          "sha256": "beb83702da2b17cef03a9b714ece776ccdc4cc424c21d6403e4f5d12d9a74ce8",
+          "license": "MIT",
+          "install_path": "node",
+          "entrypoint": "node/bin/node",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "26.14.0",
+          "source_url": "https://nodejs.org/dist/v26.14.0/node-v26.14.0-win-x64.zip",
+          "sha256": "3a86e25cddbf8d669289f91130c59ba6b0d4a0f4726a5a1d85f26ea50806920c",
+          "license": "MIT",
+          "install_path": "node",
+          "entrypoint": "node/node.exe",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "opencode_plugin_deps",
+      "display_name": "OpenCode Pre-staged Plugin Dependencies",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/@opencode-ai/plugin/-/plugin-1.19.6.tgz",
+          "sha256": "0b830d7d1568362fe4e8fbd7598872655373d24b688ee1b80f1569f585da5e17",
+          "license": "MIT",
+          "install_path": "opencode-plugins",
+          "entrypoint": "opencode-plugins/node_modules/@opencode-ai/plugin/package.json",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/@opencode-ai/plugin/-/plugin-1.19.6.tgz",
+          "sha256": "0b830d7d1568362fe4e8fbd7598872655373d24b688ee1b80f1569f585da5e17",
+          "license": "MIT",
+          "install_path": "opencode-plugins",
+          "entrypoint": "opencode-plugins/node_modules/@opencode-ai/plugin/package.json",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "1.19.6",
+          "source_url": "https://registry.npmjs.org/@opencode-ai/plugin/-/plugin-1.19.6.tgz",
+          "sha256": "0b830d7d1568362fe4e8fbd7598872655373d24b688ee1b80f1569f585da5e17",
+          "license": "MIT",
+          "install_path": "opencode-plugins",
+          "entrypoint": "opencode-plugins/node_modules/@opencode-ai/plugin/package.json",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "chromium",
+      "display_name": "Managed Browser (Chrome for Testing)",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "158.0.8127.107",
+          "source_url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-arm64/chrome-mac-arm64.zip",
+          "sha256": "e4d6b2ed13ff288fc7500bb6e7398a20c173e74457f8514c0fb930811952f300",
+          "license": "BSD-3-Clause (Chromium) / Google Chrome Terms (Chrome for Testing binary)",
+          "install_path": "chromium",
+          "entrypoint": "chromium/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "158.0.8127.107",
+          "source_url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-x64/chrome-mac-x64.zip",
+          "sha256": "49db2fdd120d18f9ca856ddffd1c99e4308ae839e52898c44e1652b0b65a686e",
+          "license": "BSD-3-Clause (Chromium) / Google Chrome Terms (Chrome for Testing binary)",
+          "install_path": "chromium",
+          "entrypoint": "chromium/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "158.0.8127.107",
+          "source_url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/win64/chrome-win64.zip",
+          "sha256": "d0a7815ae8a34213d3ebf1a212f012b19465d85d2d1518158e3fe27126214337",
+          "license": "BSD-3-Clause (Chromium) / Google Chrome Terms (Chrome for Testing binary)",
+          "install_path": "chromium",
+          "entrypoint": "chromium/chrome.exe",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    },
+    {
+      "id": "pdf_font",
+      "display_name": "Bundled CJK TrueType Font (LXGW WenKai Lite)",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "1.530",
+          "source_url": "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf",
+          "sha256": "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea",
+          "license": "OFL-1.1",
+          "install_path": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "entrypoint": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "verify_mode": "file_sha256"
+        },
+        "macos-x86_64": {
+          "version": "1.530",
+          "source_url": "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf",
+          "sha256": "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea",
+          "license": "OFL-1.1",
+          "install_path": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "entrypoint": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "verify_mode": "file_sha256"
+        },
+        "windows-x64": {
+          "version": "1.530",
+          "source_url": "https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf",
+          "sha256": "f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea",
+          "license": "OFL-1.1",
+          "install_path": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "entrypoint": "fonts/LXGWWenKaiLite-Regular.ttf",
+          "verify_mode": "file_sha256"
+        }
+      }
+    },
+    {
+      "id": "git",
+      "display_name": "Bundled Git (dugite-native / MinGit)",
+      "required": true,
+      "targets": {
+        "macos-arm64": {
+          "version": "2.56.1",
+          "source_url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-macOS-arm64.tar.gz",
+          "sha256": "a882ec6882416b57d212a22bac845ae27944f96cf73453a864f6a12c17863a79",
+          "license": "GPL-2.0-only",
+          "install_path": "git",
+          "entrypoint": "git/bin/git",
+          "verify_mode": "bundle_tree"
+        },
+        "macos-x86_64": {
+          "version": "2.56.1",
+          "source_url": "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-macOS-x64.tar.gz",
+          "sha256": "3fdb0c2f102fe0273d64b5d5fb77315c19f2b4648a154593723cb9ed98f2bc7d",
+          "license": "GPL-2.0-only",
+          "install_path": "git",
+          "entrypoint": "git/bin/git",
+          "verify_mode": "bundle_tree"
+        },
+        "windows-x64": {
+          "version": "2.56.1.windows.2",
+          "source_url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+          "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+          "license": "GPL-2.0-only",
+          "install_path": "git",
+          "entrypoint": "git/cmd/git.exe",
+          "verify_mode": "bundle_tree"
+        }
+      }
+    }
+  ]
+}

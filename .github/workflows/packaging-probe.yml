@@ -1,0 +1,173 @@
+name: Packaging Probe
+
+on:
+  push:
+    branches:
+      - "ci-full/**"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Packaging Probe target"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macos-arm64
+          - macos-x86_64
+          - windows-x64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Matrix
+    if: github.repository == 'xtin-lier/rjdesktop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.calc.outputs.matrix }}
+    steps:
+      - id: calc
+        shell: bash
+        env:
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          targets = [
+              {
+                  "target": "macos-arm64",
+                  "os": "macos-latest",
+                  "rust_target": "aarch64-apple-darwin",
+              },
+              {
+                  "target": "macos-x86_64",
+                  "os": "macos-15-intel",
+                  "rust_target": "x86_64-apple-darwin",
+              },
+              {
+                  "target": "windows-x64",
+                  "os": "windows-latest",
+                  "rust_target": "x86_64-pc-windows-msvc",
+              },
+          ]
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          selected = os.environ.get("INPUT_TARGET", "").strip()
+          if event_name == "workflow_dispatch" and selected and selected != "all":
+              targets = [t for t in targets if t["target"] == selected]
+              if not targets:
+                  raise SystemExit(f"Unsupported target: {selected}")
+
+          matrix = {"include": targets}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+          PY
+
+  probe:
+    name: Packaging Probe (${{ matrix.target }})
+    needs: prepare
+    if: success() && github.repository == 'xtin-lier/rjdesktop'
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build Desktop Frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri Shell (Release)
+        env:
+          TAURI_CONFIG: '{"build":{"devUrl":null}}'
+        run: cargo build --release --features custom-protocol --target ${{ matrix.rust_target }} -p rjdesktop-app
+
+      - name: Run Packaging Probe
+        shell: bash
+        run: |
+          python scripts/packaging-probe/probe.py \
+            --target ${{ matrix.target }} \
+            --work-dir target/packaging-probe/${{ matrix.target }}
+
+      - name: Upload Probe Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-probe-${{ matrix.target }}
+          path: |
+            target/packaging-probe/${{ matrix.target }}/probe-manifest.json
+            target/packaging-probe/${{ matrix.target }}/probe-report.md
+
+      - name: Validate Runtime Manifest
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/packaging-probe/validate_manifest.py
+
+      - name: Build & Verify Bundled Runtime Closure
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/packaging-probe/build_runtime_bundle.py \
+            --target ${{ matrix.target }} \
+            --out-dir target/runtime-bundle/${{ matrix.target }}/runtime \
+            --cache-dir target/runtime-bundle/cache
+          "$PY" scripts/packaging-probe/validate_manifest.py \
+            --runtime-root target/runtime-bundle/${{ matrix.target }}/runtime \
+            --target ${{ matrix.target }}
+
+      - name: Build Platform Installer, SBOM & Signing Scaffold
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/packaging-probe/package_installer.py \
+            --target ${{ matrix.target }} \
+            --staged-runtime target/runtime-bundle/${{ matrix.target }}/runtime \
+            --out-dir target/installers/${{ matrix.target }} \
+            --cache-dir target/runtime-bundle/cache \
+            --skip-frontend \
+            --sign-mode auto
+
+      - name: Upload Installer, SBOM & Signing Scaffold Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.target }}
+          path: |
+            target/installers/${{ matrix.target }}/*.dmg
+            target/installers/${{ matrix.target }}/*.exe
+            target/installers/${{ matrix.target }}/*.zip
+            target/installers/${{ matrix.target }}/*.sha256
+            target/installers/${{ matrix.target }}/installer-manifest-${{ matrix.target }}.json
+            target/installers/${{ matrix.target }}/RJDeskTop.app/Contents/Resources/sbom/*
+            target/installers/${{ matrix.target }}/RJDeskTop-windows-x64/sbom/*

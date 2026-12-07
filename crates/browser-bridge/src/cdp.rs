@@ -1,0 +1,1006 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rj_egress_proxy::{check_sensitive_content, redact_for_audit, EgressProxyService};
+use serde_json::{json, Value};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
+
+use crate::audit::{BrowserAuditAction, BrowserAuditEvent};
+use crate::error::BrowserBridgeError;
+use crate::policy::{build_redacted_payload_preview, sha256_hex, BrowserBridgePolicy};
+
+/// Callback invoked during CDP `Fetch.requestPaused` for non-GET submissions to verify and consume
+/// a single-use `HumanSubmitApproval` bound to `(run_id, method, url, payload_sha256)`.
+pub type CdpSubmitAuthorizer =
+    Arc<dyn Fn(&str, &str, &str, &[u8]) -> Result<String, BrowserBridgeError> + Send + Sync>;
+
+/// Callback invoked whenever the CDP layer emits an audit event.
+pub type CdpAuditSink = Arc<dyn Fn(BrowserAuditEvent) + Send + Sync>;
+
+type PendingCdpMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, BrowserBridgeError>>>>>;
+
+/// Filters an outbound CDP JSON-RPC command against `BrowserBridgePolicy` before it can reach Chromium.
+pub fn filter_outbound_cdp_command(
+    method: &str,
+    params: &Value,
+    policy: &BrowserBridgePolicy,
+) -> Result<(), BrowserBridgeError> {
+    match method {
+        "DOM.setFileInputFiles" => {
+            if !policy.allow_cdp_set_file_input_files {
+                return Err(BrowserBridgeError::CdpSetFileInputFilesBlocked);
+            }
+        }
+        "Page.handleFileChooser" => {
+            if !policy.allow_file_chooser {
+                let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let has_files = params
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| !arr.is_empty());
+                if action != "cancel" || has_files {
+                    return Err(BrowserBridgeError::FileChooserBlocked);
+                }
+            }
+        }
+        "Page.navigate" => {
+            if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                let lower = url.trim().to_ascii_lowercase();
+                if lower.starts_with("file://") && !policy.allow_file_scheme {
+                    return Err(BrowserBridgeError::FileSchemeBlocked);
+                }
+                if (lower.starts_with("ws://") || lower.starts_with("wss://"))
+                    && !policy.allow_websocket
+                {
+                    return Err(BrowserBridgeError::WebSocketBlocked);
+                }
+            }
+        }
+        "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+            let expr = params
+                .get("expression")
+                .or_else(|| params.get("functionDeclaration"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lower = expr.to_ascii_lowercase();
+            if !policy.allow_cdp_set_file_input_files && lower.contains("setfileinputfiles") {
+                return Err(BrowserBridgeError::CdpSetFileInputFilesBlocked);
+            }
+            if !policy.allow_file_chooser && lower.contains("showopenfilepicker") {
+                return Err(BrowserBridgeError::FileChooserBlocked);
+            }
+            if !policy.allow_clipboard_read
+                && (lower.contains("navigator.clipboard.read")
+                    || lower.contains("clipboard.readtext"))
+            {
+                return Err(BrowserBridgeError::ClipboardReadBlocked);
+            }
+            if !policy.allow_websocket && lower.contains("new websocket") {
+                return Err(BrowserBridgeError::WebSocketBlocked);
+            }
+            if !policy.allow_webrtc
+                && (lower.contains("rtcpeerconnection") || lower.contains("rtcdatachannel"))
+            {
+                return Err(BrowserBridgeError::WebRtcBlocked);
+            }
+        }
+        "Network.enable" | "Fetch.enable" | "Page.setInterceptFileChooserDialog" => {}
+        "Page.setDownloadBehavior" | "Browser.setDownloadBehavior" => {
+            let behavior = params
+                .get("behavior")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            if behavior == "allow" || behavior == "allowAndName" {
+                return Err(BrowserBridgeError::CdpCommandBlocked(
+                    "uncontrolled browser download behavior override is blocked".into(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Builds Chromium launch arguments enforcing isolated profile, proxy-only DNS/egress,
+/// `--remote-debugging-pipe` (never opening an unauthenticated loopback TCP CDP port, P2-60),
+/// disabled WebRTC, and disabled background networking.
+pub fn build_chromium_launch_args(
+    profile_dir: &Path,
+    egress_proxy_url: &str,
+    headless: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        format!("--proxy-server={egress_proxy_url}"),
+        // Force DNS resolution exclusively through the local EgressProxyService to prevent
+        // browser-side DNS Rebinding TOCTOU (01 §8). Only loopback 127.0.0.1 is excluded for proxy.
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string(),
+        "--remote-debugging-pipe".to_string(),
+        "--disable-webrtc".to_string(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+        "--disable-features=WebRtcHideLocalIpsWithMdns,AudioServiceOutOfProcess".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--disable-background-networking".to_string(),
+        "--disable-component-update".to_string(),
+        "--disable-domain-reliability".to_string(),
+        "--disable-extensions".to_string(),
+        "--disable-sync".to_string(),
+        "--disable-translate".to_string(),
+        "--metrics-recording-only".to_string(),
+        "--mute-audio".to_string(),
+        "--password-store=basic".to_string(),
+        "--use-mock-keychain".to_string(),
+    ];
+    if headless {
+        args.push("--headless=new".to_string());
+    }
+    args
+}
+
+/// Generates the defense-in-depth `Page.addScriptToEvaluateOnNewDocument` script injected into
+/// every controlled page to block WebSocket, WebRTC, clipboard exfiltration, and file picker APIs.
+pub fn hardening_init_script(policy: &BrowserBridgePolicy) -> String {
+    let mut chunks = Vec::new();
+    if !policy.allow_websocket {
+        chunks.push(
+            r#"
+            (function() {
+                const blockedWs = function() {
+                    throw new DOMException("WebSocket is disabled by RJDeskTop policy", "SecurityError");
+                };
+                Object.defineProperty(window, "WebSocket", { value: blockedWs, writable: false, configurable: false });
+            })();
+            "#,
+        );
+    }
+    if !policy.allow_webrtc {
+        chunks.push(
+            r#"
+            (function() {
+                const blockedRtc = function() {
+                    throw new DOMException("WebRTC is disabled by RJDeskTop policy", "SecurityError");
+                };
+                for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel"]) {
+                    if (key in window) {
+                        Object.defineProperty(window, key, { value: blockedRtc, writable: false, configurable: false });
+                    }
+                }
+            })();
+            "#,
+        );
+    }
+    if !policy.allow_clipboard_read {
+        chunks.push(
+            r#"
+            (function() {
+                if (navigator.clipboard) {
+                    const denied = () => Promise.reject(new DOMException("Clipboard read disabled by RJDeskTop policy", "NotAllowedError"));
+                    try {
+                        Object.defineProperty(navigator.clipboard, "read", { value: denied, configurable: false });
+                        Object.defineProperty(navigator.clipboard, "readText", { value: denied, configurable: false });
+                    } catch (_) {}
+                }
+            })();
+            "#,
+        );
+    }
+    if !policy.allow_file_chooser {
+        chunks.push(
+            r#"
+            (function() {
+                if (typeof HTMLInputElement !== "undefined" && HTMLInputElement.prototype.showPicker) {
+                    HTMLInputElement.prototype.showPicker = function() {
+                        if (this.type === "file") {
+                            throw new DOMException("File chooser is blocked by RJDeskTop policy", "NotAllowedError");
+                        }
+                    };
+                }
+                if (window.showOpenFilePicker) {
+                    window.showOpenFilePicker = () => Promise.reject(new DOMException("File picker blocked", "NotAllowedError"));
+                }
+            })();
+            "#,
+        );
+    }
+    chunks.join("\n")
+}
+
+/// Active CDP control session attached to a browser page target (over WebSocket or `--remote-debugging-pipe`).
+pub struct CdpClientSession {
+    run_id: String,
+    project_id: String,
+    policy: BrowserBridgePolicy,
+    egress_proxy: Arc<EgressProxyService>,
+    audit_sink: CdpAuditSink,
+    next_id: AtomicU64,
+    tx: mpsc::UnboundedSender<String>,
+    pending: PendingCdpMap,
+    attached_session_id: RwLock<Option<String>>,
+    cancel: CancellationToken,
+}
+
+impl CdpClientSession {
+    fn handle_incoming_json(self: &Arc<Self>, text: &str, submit_authorizer: &CdpSubmitAuthorizer) {
+        let Ok(val) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        if let Some(id_val) = val.get("id").and_then(|v| v.as_u64()) {
+            let waiter = self.pending.lock().ok().and_then(|mut g| g.remove(&id_val));
+            if let Some(w) = waiter {
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("CDP error")
+                        .to_string();
+                    let _ = w.send(Err(BrowserBridgeError::Runtime(msg)));
+                } else {
+                    let _ = w.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+                }
+            }
+        } else if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
+            let params = val.get("params").cloned().unwrap_or(Value::Null);
+            let s_handle = Arc::clone(self);
+            let auth_c = Arc::clone(submit_authorizer);
+            let method_s = method.to_string();
+            tokio::spawn(async move {
+                s_handle.handle_cdp_event(&method_s, params, auth_c).await;
+            });
+        }
+    }
+
+    async fn enable_hardening(&self) -> Result<(), BrowserBridgeError> {
+        self.send_raw_internal("Page.enable", json!({})).await?;
+        self.send_raw_internal("DOM.enable", json!({})).await?;
+        self.send_raw_internal("Network.enable", json!({})).await?;
+        if !self.policy.allow_file_chooser {
+            let _ = self
+                .send_raw_internal(
+                    "Page.setInterceptFileChooserDialog",
+                    json!({ "enabled": true }),
+                )
+                .await;
+        }
+        let init_js = hardening_init_script(&self.policy);
+        if !init_js.is_empty() {
+            let _ = self
+                .send_raw_internal(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": init_js }),
+                )
+                .await;
+        }
+        self.send_raw_internal(
+            "Fetch.enable",
+            json!({
+                "patterns": [{ "urlPattern": "*", "requestStage": "Request" }]
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Connects to a Chromium browser over private `--remote-debugging-pipe` fds (no TCP port open),
+    /// attaches to a page target via `Target.attachToTarget { flatten: true }`, and enables hardening.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_pipe_and_harden(
+        mut pipe_read: tokio::net::unix::pipe::Receiver,
+        mut pipe_write: tokio::net::unix::pipe::Sender,
+        run_id: String,
+        project_id: String,
+        policy: BrowserBridgePolicy,
+        egress_proxy: Arc<EgressProxyService>,
+        submit_authorizer: CdpSubmitAuthorizer,
+        audit_sink: CdpAuditSink,
+    ) -> Result<Arc<Self>, BrowserBridgeError> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = CancellationToken::new();
+
+        let session = Arc::new(Self {
+            run_id,
+            project_id,
+            policy,
+            egress_proxy,
+            audit_sink,
+            next_id: AtomicU64::new(1),
+            tx,
+            pending,
+            attached_session_id: RwLock::new(None),
+            cancel: cancel.clone(),
+        });
+
+        let cancel_w = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    msg = rx.recv() => {
+                        let Some(text) = msg else { break; };
+                        let mut bytes = text.into_bytes();
+                        bytes.push(0);
+                        if pipe_write.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let session_r = Arc::clone(&session);
+        let cancel_r = cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(8192);
+            let mut tmp = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = cancel_r.cancelled() => break,
+                    read_res = pipe_read.read(&mut tmp) => {
+                        let Ok(n) = read_res else { break; };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(pos) = buf.iter().position(|&b| b == 0) {
+                            let frame: Vec<u8> = buf.drain(..=pos).collect();
+                            let slice = &frame[..frame.len().saturating_sub(1)];
+                            if let Ok(text) = std::str::from_utf8(slice) {
+                                if !text.trim().is_empty() {
+                                    session_r.handle_incoming_json(text, &submit_authorizer);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Discover or create a page target and attach with flattened session routing.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let target_id = loop {
+            if let Ok(targets_res) = session
+                .send_raw_internal("Target.getTargets", json!({}))
+                .await
+            {
+                if let Some(tid) = targets_res
+                    .get("targetInfos")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                            .and_then(|t| t.get("targetId").and_then(|v| v.as_str()))
+                    })
+                {
+                    break tid.to_string();
+                }
+            }
+            if let Ok(created) = session
+                .send_raw_internal("Target.createTarget", json!({ "url": "about:blank" }))
+                .await
+            {
+                if let Some(tid) = created.get("targetId").and_then(|v| v.as_str()) {
+                    break tid.to_string();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BrowserBridgeError::Runtime(
+                    "timed out attaching to Chromium page target over --remote-debugging-pipe"
+                        .into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let attach_res = session
+            .send_raw_internal(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let sid = attach_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                BrowserBridgeError::Runtime(
+                    "Target.attachToTarget response missing sessionId".into(),
+                )
+            })?
+            .to_string();
+        if let Ok(mut g) = session.attached_session_id.write() {
+            *g = Some(sid);
+        }
+
+        session.enable_hardening().await?;
+        Ok(session)
+    }
+
+    /// Connects to a Chromium page target WebSocket URL (`ws://127.0.0.1:<port>/devtools/page/<id>`),
+    /// enables `Page`/`DOM`/`Network`/`Fetch` interception and file chooser interception, and
+    /// installs hardening scripts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_and_harden(
+        ws_url: &str,
+        run_id: String,
+        project_id: String,
+        policy: BrowserBridgePolicy,
+        egress_proxy: Arc<EgressProxyService>,
+        submit_authorizer: CdpSubmitAuthorizer,
+        audit_sink: CdpAuditSink,
+    ) -> Result<Arc<Self>, BrowserBridgeError> {
+        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
+            .await
+            .map_err(|e| {
+                BrowserBridgeError::Runtime(format!("CDP WebSocket connect failed: {e}"))
+            })?;
+
+        let (mut ws_write, mut ws_read) = ws_stream.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = CancellationToken::new();
+
+        let session = Arc::new(Self {
+            run_id: run_id.clone(),
+            project_id: project_id.clone(),
+            policy: policy.clone(),
+            egress_proxy: Arc::clone(&egress_proxy),
+            audit_sink: Arc::clone(&audit_sink),
+            next_id: AtomicU64::new(1),
+            tx: tx.clone(),
+            pending: Arc::clone(&pending),
+            attached_session_id: RwLock::new(None),
+            cancel: cancel.clone(),
+        });
+
+        // Writer task
+        let cancel_w = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    msg = rx.recv() => {
+                        let Some(text) = msg else { break; };
+                        if ws_write.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Reader / event interceptor task
+        let session_r = Arc::clone(&session);
+        let cancel_r = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_r.cancelled() => break,
+                    frame = ws_read.next() => {
+                        let Some(Ok(msg)) = frame else { break; };
+                        let text = match msg {
+                            Message::Text(t) => t,
+                            Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        session_r.handle_incoming_json(&text, &submit_authorizer);
+                    }
+                }
+            }
+        });
+
+        session.enable_hardening().await?;
+        Ok(session)
+    }
+
+    async fn send_raw_internal(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BrowserBridgeError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (wait_tx, wait_rx) = oneshot::channel();
+        if let Ok(mut g) = self.pending.lock() {
+            g.insert(id, wait_tx);
+        }
+        let mut payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if !method.starts_with("Target.") && !method.starts_with("Browser.") {
+            if let Some(sid) = self.attached_session_id.read().ok().and_then(|g| g.clone()) {
+                payload["sessionId"] = Value::String(sid);
+            }
+        }
+        self.tx
+            .send(payload.to_string())
+            .map_err(|_| BrowserBridgeError::Runtime("CDP channel closed".into()))?;
+        match tokio::time::timeout(Duration::from_secs(15), wait_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(BrowserBridgeError::Runtime("CDP response dropped".into())),
+            Err(_) => {
+                if let Ok(mut g) = self.pending.lock() {
+                    g.remove(&id);
+                }
+                Err(BrowserBridgeError::Runtime(format!(
+                    "CDP command '{method}' timed out"
+                )))
+            }
+        }
+    }
+
+    /// Sends a CDP command only after verifying it passes `filter_outbound_cdp_command`.
+    pub async fn send_filtered_cdp(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BrowserBridgeError> {
+        if let Err(err) = filter_outbound_cdp_command(method, &params, &self.policy) {
+            let action = match &err {
+                BrowserBridgeError::CdpSetFileInputFilesBlocked => {
+                    BrowserAuditAction::CdpSetFileInputFilesBlocked
+                }
+                BrowserBridgeError::FileChooserBlocked => BrowserAuditAction::FileChooserBlocked,
+                BrowserBridgeError::FileSchemeBlocked => BrowserAuditAction::FileSchemeBlocked,
+                BrowserBridgeError::WebSocketBlocked => BrowserAuditAction::WebSocketBlocked,
+                BrowserBridgeError::WebRtcBlocked => BrowserAuditAction::WebRtcBlocked,
+                BrowserBridgeError::ClipboardReadBlocked => {
+                    BrowserAuditAction::ClipboardReadBlocked
+                }
+                _ => BrowserAuditAction::EgressBlocked,
+            };
+            (self.audit_sink)(BrowserAuditEvent::new(
+                &self.run_id,
+                &self.project_id,
+                action,
+                method,
+                Some("CDP".to_string()),
+                None,
+                false,
+                err.to_string(),
+            ));
+            return Err(err);
+        }
+        if method == "Page.navigate" {
+            if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                self.egress_proxy
+                    .evaluate_url_with_policy(
+                        Some(&self.run_id),
+                        &self.policy.egress_policy,
+                        "cdp_page_navigate",
+                        url,
+                    )
+                    .await?;
+            }
+        }
+        self.send_raw_internal(method, params).await
+    }
+
+    async fn handle_cdp_event(
+        &self,
+        method: &str,
+        params: Value,
+        submit_authorizer: CdpSubmitAuthorizer,
+    ) {
+        match method {
+            "Page.fileChooserOpened" => {
+                if !self.policy.allow_file_chooser {
+                    let _ = self
+                        .send_raw_internal("Page.handleFileChooser", json!({ "action": "cancel" }))
+                        .await;
+                    (self.audit_sink)(BrowserAuditEvent::new(
+                        &self.run_id,
+                        &self.project_id,
+                        BrowserAuditAction::FileChooserBlocked,
+                        "Page.fileChooserOpened",
+                        None,
+                        None,
+                        false,
+                        "intercepted and cancelled file chooser dialog",
+                    ));
+                }
+            }
+            "Network.webSocketCreated" => {
+                if !self.policy.allow_websocket {
+                    let raw_url = params
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ws://unknown");
+                    let redacted = redact_for_audit(raw_url, &self.policy.egress_policy);
+                    (self.audit_sink)(BrowserAuditEvent::new(
+                        &self.run_id,
+                        &self.project_id,
+                        BrowserAuditAction::WebSocketBlocked,
+                        redacted,
+                        Some("WS".to_string()),
+                        None,
+                        false,
+                        "blocked WebSocket creation event",
+                    ));
+                }
+            }
+            "Fetch.requestPaused" => {
+                let Some(request_id) = params.get("requestId").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let url = params
+                    .pointer("/request/url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let http_method = params
+                    .pointer("/request/method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let resource_type = params
+                    .get("resourceType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let post_data = params
+                    .pointer("/request/postData")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let redacted_url = redact_for_audit(url, &self.policy.egress_policy);
+                let lower_url = url.trim().to_ascii_lowercase();
+
+                if lower_url.starts_with("file://") && !self.policy.allow_file_scheme {
+                    let _ = self
+                        .send_raw_internal(
+                            "Fetch.failRequest",
+                            json!({ "requestId": request_id, "errorReason": "AccessDenied" }),
+                        )
+                        .await;
+                    (self.audit_sink)(BrowserAuditEvent::new(
+                        &self.run_id,
+                        &self.project_id,
+                        BrowserAuditAction::FileSchemeBlocked,
+                        redacted_url,
+                        Some(http_method),
+                        None,
+                        false,
+                        "blocked file:// navigation/request",
+                    ));
+                    return;
+                }
+
+                if (resource_type.eq_ignore_ascii_case("WebSocket")
+                    || lower_url.starts_with("ws://")
+                    || lower_url.starts_with("wss://"))
+                    && !self.policy.allow_websocket
+                {
+                    let _ = self
+                        .send_raw_internal(
+                            "Fetch.failRequest",
+                            json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                        )
+                        .await;
+                    (self.audit_sink)(BrowserAuditEvent::new(
+                        &self.run_id,
+                        &self.project_id,
+                        BrowserAuditAction::WebSocketBlocked,
+                        redacted_url,
+                        Some(http_method),
+                        None,
+                        false,
+                        "blocked WebSocket request in CDP Fetch interceptor",
+                    ));
+                    return;
+                }
+
+                if let Err(err) = self
+                    .egress_proxy
+                    .evaluate_url_with_policy(
+                        Some(&self.run_id),
+                        &self.policy.egress_policy,
+                        "cdp_fetch_request",
+                        url,
+                    )
+                    .await
+                {
+                    let _ = self
+                        .send_raw_internal(
+                            "Fetch.failRequest",
+                            json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                        )
+                        .await;
+                    (self.audit_sink)(BrowserAuditEvent::new(
+                        &self.run_id,
+                        &self.project_id,
+                        BrowserAuditAction::EgressBlocked,
+                        redacted_url,
+                        Some(http_method),
+                        None,
+                        false,
+                        format!("blocked by egress policy: {err}"),
+                    ));
+                    return;
+                }
+
+                if http_method != "GET" && http_method != "HEAD" {
+                    if let Err(sens_err) =
+                        check_sensitive_content(post_data, &self.policy.egress_policy)
+                    {
+                        let _ = self
+                            .send_raw_internal(
+                                "Fetch.failRequest",
+                                json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                            )
+                            .await;
+                        (self.audit_sink)(BrowserAuditEvent::new(
+                            &self.run_id,
+                            &self.project_id,
+                            BrowserAuditAction::NonGetSubmit,
+                            redacted_url,
+                            Some(http_method),
+                            Some(format!("sha256:{}", sha256_hex(post_data.as_bytes()))),
+                            false,
+                            format!("non-GET payload blocked by sensitive filter: {sens_err}"),
+                        ));
+                        return;
+                    }
+
+                    let preview = build_redacted_payload_preview(
+                        post_data.as_bytes(),
+                        &self.policy.egress_policy,
+                        self.policy.max_payload_preview_bytes,
+                    );
+                    match submit_authorizer(&self.run_id, &http_method, url, post_data.as_bytes()) {
+                        Ok(approver) => {
+                            let _ = self
+                                .send_raw_internal(
+                                    "Fetch.continueRequest",
+                                    json!({ "requestId": request_id }),
+                                )
+                                .await;
+                            (self.audit_sink)(BrowserAuditEvent::new(
+                                &self.run_id,
+                                &self.project_id,
+                                BrowserAuditAction::NonGetSubmit,
+                                redacted_url,
+                                Some(http_method),
+                                Some(preview),
+                                true,
+                                format!("non-GET request approved by {approver}"),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = self
+                                .send_raw_internal(
+                                    "Fetch.failRequest",
+                                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                )
+                                .await;
+                            (self.audit_sink)(BrowserAuditEvent::new(
+                                &self.run_id,
+                                &self.project_id,
+                                BrowserAuditAction::NonGetSubmit,
+                                redacted_url,
+                                Some(http_method),
+                                Some(preview),
+                                false,
+                                format!("non-GET request blocked: {err}"),
+                            ));
+                        }
+                    }
+                    return;
+                }
+
+                let _ = self
+                    .send_raw_internal("Fetch.continueRequest", json!({ "requestId": request_id }))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn navigate(&self, url: &str) -> Result<Value, BrowserBridgeError> {
+        self.send_filtered_cdp("Page.navigate", json!({ "url": url }))
+            .await
+    }
+
+    pub async fn read_document_text(&self) -> Result<String, BrowserBridgeError> {
+        let res = self
+            .send_filtered_cdp(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.body ? document.body.innerText : ''",
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        Ok(res
+            .pointer("/result/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    pub fn close(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Handle to a filtering WebSocket CDP proxy that sits between an external CDP client and Chromium,
+/// blocking forbidden commands such as `DOM.setFileInputFiles`, `file://` navigation, and unsafe
+/// file chooser actions before they ever reach the browser.
+pub struct FilteredCdpProxyHandle {
+    pub ws_url: String,
+    cancel: CancellationToken,
+}
+
+impl FilteredCdpProxyHandle {
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for FilteredCdpProxyHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub async fn start_filtered_cdp_proxy(
+    upstream_ws_url: String,
+    run_id: String,
+    project_id: String,
+    policy: BrowserBridgePolicy,
+    audit_sink: CdpAuditSink,
+) -> Result<FilteredCdpProxyHandle, BrowserBridgeError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| BrowserBridgeError::Runtime(format!("bind CDP filter proxy failed: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| BrowserBridgeError::Runtime(format!("CDP proxy local_addr failed: {e}")))?
+        .port();
+    let ws_url = format!("ws://127.0.0.1:{port}");
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_c.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let up_url = upstream_ws_url.clone();
+                    let rid = run_id.clone();
+                    let pid = project_id.clone();
+                    let pol = policy.clone();
+                    let sink = Arc::clone(&audit_sink);
+                    tokio::spawn(async move {
+                        let Ok(client_ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                        let Ok((upstream_ws, _)) = tokio_tungstenite::connect_async(&up_url).await else { return; };
+                        let (mut c_write, mut c_read) = client_ws.split();
+                        let (mut u_write, mut u_read) = upstream_ws.split();
+
+                        loop {
+                            tokio::select! {
+                                c_msg = c_read.next() => {
+                                    let Some(Ok(msg)) = c_msg else { break; };
+                                    if let Message::Text(ref txt) = msg {
+                                        if let Ok(val) = serde_json::from_str::<Value>(txt) {
+                                            let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                            let params = val.get("params").cloned().unwrap_or(Value::Null);
+                                            if let Err(err) = filter_outbound_cdp_command(method, &params, &pol) {
+                                                let action = match &err {
+                                                    BrowserBridgeError::CdpSetFileInputFilesBlocked => BrowserAuditAction::CdpSetFileInputFilesBlocked,
+                                                    BrowserBridgeError::FileChooserBlocked => BrowserAuditAction::FileChooserBlocked,
+                                                    BrowserBridgeError::FileSchemeBlocked => BrowserAuditAction::FileSchemeBlocked,
+                                                    BrowserBridgeError::WebSocketBlocked => BrowserAuditAction::WebSocketBlocked,
+                                                    BrowserBridgeError::WebRtcBlocked => BrowserAuditAction::WebRtcBlocked,
+                                                    BrowserBridgeError::ClipboardReadBlocked => BrowserAuditAction::ClipboardReadBlocked,
+                                                    _ => BrowserAuditAction::EgressBlocked,
+                                                };
+                                                sink(BrowserAuditEvent::new(
+                                                    &rid,
+                                                    &pid,
+                                                    action,
+                                                    method,
+                                                    Some("CDP_PROXY".to_string()),
+                                                    None,
+                                                    false,
+                                                    err.to_string(),
+                                                ));
+                                                if let Some(id_val) = val.get("id") {
+                                                    let err_resp = json!({
+                                                        "id": id_val,
+                                                        "error": {
+                                                            "code": -32003,
+                                                            "message": err.to_string()
+                                                        }
+                                                    });
+                                                    let _ = c_write.send(Message::Text(err_resp.to_string())).await;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if u_write.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                u_msg = u_read.next() => {
+                                    let Some(Ok(msg)) = u_msg else { break; };
+                                    if c_write.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(FilteredCdpProxyHandle { ws_url, cancel })
+}
+
+/// Starts a filtered CDP WebSocket proxy backed directly by `CdpClientSession` (e.g. over
+/// `--remote-debugging-pipe`), so no raw unauthenticated Chromium CDP TCP port is ever opened.
+pub async fn start_filtered_cdp_session_proxy(
+    session: Arc<CdpClientSession>,
+) -> Result<FilteredCdpProxyHandle, BrowserBridgeError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| BrowserBridgeError::Runtime(format!("bind CDP filter proxy failed: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| BrowserBridgeError::Runtime(format!("CDP proxy local_addr failed: {e}")))?
+        .port();
+    let ws_url = format!("ws://127.0.0.1:{port}");
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_c.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let sess = Arc::clone(&session);
+                    tokio::spawn(async move {
+                        let Ok(client_ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                        let (mut c_write, mut c_read) = client_ws.split();
+                        while let Some(Ok(msg)) = c_read.next().await {
+                            let Message::Text(txt) = msg else { continue; };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue; };
+                            let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                            let params = val.get("params").cloned().unwrap_or(Value::Null);
+                            let id_val = val.get("id").cloned().unwrap_or(Value::Null);
+                            let resp = match sess.send_filtered_cdp(method, params).await {
+                                Ok(res) => json!({ "id": id_val, "result": res }),
+                                Err(err) => json!({
+                                    "id": id_val,
+                                    "error": {
+                                        "code": -32003,
+                                        "message": err.to_string()
+                                    }
+                                }),
+                            };
+                            if c_write.send(Message::Text(resp.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(FilteredCdpProxyHandle { ws_url, cancel })
+}
