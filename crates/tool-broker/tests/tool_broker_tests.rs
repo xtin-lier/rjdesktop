@@ -4200,10 +4200,7 @@ for raw in sys.stdin:
 #[tokio::test]
 async fn p1_29_market_slot_missing_approved_tool_list_hash_fails_closed() {
     let tmp = TempDir::new().unwrap();
-    let short_tmp = tempfile::Builder::new()
-        .prefix("p129-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let short_tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("ws");
     fs::create_dir_all(&ws).unwrap();
     let paths = AccountRuntimePaths::new(&ws, "acc-p129").unwrap();
