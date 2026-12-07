@@ -21,6 +21,8 @@ interface RuntimeStatus {
   identity: SessionIdentity | null;
   cloud_base_url: string;
   ca_cert_path?: string | null;
+  market_monitor_running: boolean;
+  market_monitor_error: string | null;
 }
 
 interface NetworkDiagnostics {
@@ -528,10 +530,22 @@ export function App() {
                 {showWorkspaceSetup ? "收起项目切换" : "切换 Workspace / 项目"}
               </button>
             )}
-            <span className="badge">v{status.version} · 已认证</span>
+            <span className="badge">
+              v{status.version} · 已认证
+              {bound && activeProj
+                ? status.market_monitor_running
+                  ? " · 监视运行中"
+                  : " · 监视未运行"
+                : ""}
+            </span>
           </div>
         </header>
 
+        {status.market_monitor_error && (
+          <div className="error-banner">
+            后台扩展监视异常：{status.market_monitor_error}
+          </div>
+        )}
         {errorMsg && <div className="error-banner">{errorMsg}</div>}
 
         {(!bound || !activeProj || showWorkspaceSetup) && (

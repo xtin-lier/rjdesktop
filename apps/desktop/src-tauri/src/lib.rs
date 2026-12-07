@@ -126,7 +126,7 @@ impl Default for MarketMonitorConfig {
 struct MarketMonitorHandle {
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
-    abort_handle: tokio::task::AbortHandle,
+    join_handle: tauri::async_runtime::JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -583,6 +583,9 @@ pub struct AppState {
     pub task_sessions: Arc<RwLock<BTreeMap<String, StoredTaskSession>>>,
     market_monitor_cfg: Arc<RwLock<MarketMonitorConfig>>,
     market_monitor_handle: std::sync::Mutex<Option<MarketMonitorHandle>>,
+    market_monitor_error: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    fail_market_monitor_spawn_for_test: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for AppState {
@@ -690,6 +693,9 @@ impl AppState {
             task_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             market_monitor_cfg: Arc::new(RwLock::new(MarketMonitorConfig::default())),
             market_monitor_handle: std::sync::Mutex::new(None),
+            market_monitor_error: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_market_monitor_spawn_for_test: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -708,28 +714,81 @@ impl AppState {
         }
     }
 
-    fn ensure_market_monitor_running(&self) {
-        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if let Ok(mut guard) = self.market_monitor_handle.lock() {
-            if let Some(ref h) = *guard {
-                if !h.stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    h.notify.notify_one();
-                    return;
-                }
-            }
-            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let notify = Arc::new(tokio::sync::Notify::new());
-            let runner = self.market_sync_runner();
-            let jh = rt_handle
-                .spawn(runner.run_background_loop(Arc::clone(&stop_flag), Arc::clone(&notify)));
-            *guard = Some(MarketMonitorHandle {
-                stop_flag,
-                notify,
-                abort_handle: jh.abort_handle(),
-            });
+    fn record_market_monitor_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.market_monitor_error.lock() {
+            *guard = err;
         }
+    }
+
+    pub fn is_market_monitor_running(&self) -> bool {
+        let Ok(guard) = self.market_monitor_handle.lock() else {
+            return false;
+        };
+        match *guard {
+            Some(ref h) => {
+                !h.stop_flag.load(std::sync::atomic::Ordering::SeqCst)
+                    && !h.join_handle.inner().is_finished()
+            }
+            None => false,
+        }
+    }
+
+    fn ensure_market_monitor_running(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self
+            .fail_market_monitor_spawn_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let msg = "启动后台市场监视任务失败：注入的启动异常".to_string();
+            self.record_market_monitor_error(Some(msg.clone()));
+            return Err(msg);
+        }
+
+        let mut guard = self.market_monitor_handle.lock().map_err(|_| {
+            let msg = "启动后台市场监视任务失败：监视句柄锁已损坏".to_string();
+            self.record_market_monitor_error(Some(msg.clone()));
+            msg
+        })?;
+
+        if let Some(ref h) = *guard {
+            if !h.stop_flag.load(std::sync::atomic::Ordering::SeqCst)
+                && !h.join_handle.inner().is_finished()
+            {
+                h.notify.notify_one();
+                self.record_market_monitor_error(None);
+                return Ok(());
+            }
+        }
+
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let runner = self.market_sync_runner();
+        let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tauri::async_runtime::spawn(
+                runner.run_background_loop(Arc::clone(&stop_flag), Arc::clone(&notify)),
+            )
+        }));
+        let join_handle = match spawn_res {
+            Ok(jh) => jh,
+            Err(_) => {
+                let msg = "启动后台市场监视任务失败：Tauri 异步运行时不可用".to_string();
+                self.record_market_monitor_error(Some(msg.clone()));
+                return Err(msg);
+            }
+        };
+        if join_handle.inner().is_finished() {
+            let msg = "启动后台市场监视任务失败：后台任务意外提前退出".to_string();
+            self.record_market_monitor_error(Some(msg.clone()));
+            return Err(msg);
+        }
+
+        *guard = Some(MarketMonitorHandle {
+            stop_flag,
+            notify,
+            join_handle,
+        });
+        self.record_market_monitor_error(None);
+        Ok(())
     }
 
     fn stop_market_monitor(&self) {
@@ -737,9 +796,10 @@ impl AppState {
             if let Some(h) = guard.take() {
                 h.stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 h.notify.notify_waiters();
-                h.abort_handle.abort();
+                h.join_handle.abort();
             }
         }
+        self.record_market_monitor_error(None);
     }
 
     #[cfg(test)]
@@ -956,6 +1016,15 @@ impl AppState {
         if let Ok(mut guard) = self.coordinator.write() {
             *guard = Some(coord);
         }
+        if self
+            .active_project
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|_| ()))
+            .is_some()
+        {
+            self.ensure_market_monitor_running()?;
+        }
         Ok(binding)
     }
 
@@ -1029,7 +1098,12 @@ impl AppState {
                 sessions.insert(s.task_id.clone(), s);
             }
         }
-        self.ensure_market_monitor_running();
+        if let Err(err) = self.ensure_market_monitor_running() {
+            if let Ok(mut guard) = self.active_project.write() {
+                *guard = None;
+            }
+            return Err(err);
+        }
         Ok(dir)
     }
 
@@ -1287,6 +1361,15 @@ impl AppState {
         let Some(revoked_dir) =
             active_dir.filter(|d| !projects.iter().any(|p| p.project_id == d.project_id))
         else {
+            if self
+                .active_project
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|_| ()))
+                .is_some()
+            {
+                self.ensure_market_monitor_running()?;
+            }
             return Ok(());
         };
 
@@ -3446,6 +3529,8 @@ pub struct RuntimeStatus {
     pub identity: Option<SessionIdentity>,
     pub cloud_base_url: String,
     pub ca_cert_path: Option<String>,
+    pub market_monitor_running: bool,
+    pub market_monitor_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3469,17 +3554,44 @@ pub struct WorkspaceStateView {
     pub active_project: Option<LocalProjectDir>,
 }
 
+impl AppState {
+    pub fn get_runtime_status_inner(&self) -> RuntimeStatus {
+        let identity = self.auth.current_identity().ok();
+        let cfg = self.auth.config();
+        let market_monitor_running = self.is_market_monitor_running();
+        let market_monitor_error = self
+            .market_monitor_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                let has_active_project = self
+                    .active_project
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|_| ()))
+                    .is_some();
+                if identity.is_some() && has_active_project && !market_monitor_running {
+                    Some("后台市场监视任务未运行".to_string())
+                } else {
+                    None
+                }
+            });
+        RuntimeStatus {
+            version: env!("CARGO_PKG_VERSION"),
+            authenticated: identity.is_some(),
+            identity,
+            cloud_base_url: cfg.cloud_base_url,
+            ca_cert_path: cfg.ca_cert_path,
+            market_monitor_running,
+            market_monitor_error,
+        }
+    }
+}
+
 #[tauri::command]
 fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
-    let identity = state.auth.current_identity().ok();
-    let cfg = state.auth.config();
-    RuntimeStatus {
-        version: env!("CARGO_PKG_VERSION"),
-        authenticated: identity.is_some(),
-        identity,
-        cloud_base_url: cfg.cloud_base_url,
-        ca_cert_path: cfg.ca_cert_path,
-    }
+    state.get_runtime_status_inner()
 }
 
 #[tauri::command]
@@ -3553,6 +3665,15 @@ async fn complete_oidc_login(state: State<'_, AppState>) -> Result<SessionIdenti
         .await
         .map_err(|e| e.to_string())?;
     state.sync_bootstrap_gitlab_instances()?;
+    if state
+        .active_project
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|_| ()))
+        .is_some()
+    {
+        state.ensure_market_monitor_running()?;
+    }
     Ok(identity)
 }
 
@@ -17499,6 +17620,382 @@ for line in sys.stdin:
             reuse_err.contains("工具租约"),
             "Offline new Run with pinned extension must be rejected: {reuse_err}"
         );
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn p1_28_sync_thread_without_tokio_starts_monitor_and_consumes_version_revoked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test thread must not have an active Tokio runtime"
+        );
+
+        let skill_md = "# Sync Thread Monitor Skill\nChecklist.\n";
+        let skill_manifest = json!({
+            "extension_id": "skill-sync-p128",
+            "category": "skill",
+            "version": "1.0.0",
+            "license_spdx": "MIT",
+            "skill_md": skill_md,
+            "permissions": {"network": "none", "shell": "disabled"},
+        });
+        let skill_zip = market::build_deterministic_zip(&[
+            (
+                "manifest.json".into(),
+                serde_json::to_vec(&skill_manifest).unwrap(),
+            ),
+            ("SKILL.md".into(), skill_md.as_bytes().to_vec()),
+        ])
+        .unwrap();
+        let skill_sha = market::sha256_hex(&skill_zip);
+        let skill_perm_hash = market::compute_permissions_hash_from_manifest(&skill_manifest);
+
+        let revoke_triggered = Arc::new(AtomicBool::new(false));
+        let revoke_srv = Arc::clone(&revoke_triggered);
+        let manifest_srv = skill_manifest.clone();
+        let zip_srv = skill_zip.clone();
+        let sha_srv = skill_sha.clone();
+        let perm_srv = skill_perm_hash.clone();
+        let active_run_holder = Arc::new(std::sync::Mutex::new(String::new()));
+        let run_holder_srv = Arc::clone(&active_run_holder);
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let addr = spawn_simple_market_http(move |_method, path, _body| {
+                    if path == "/desktop/v1/market/extensions/skill-sync-p128/versions/1.0.0/download" {
+                        if revoke_srv.load(Ordering::SeqCst) {
+                            return (
+                                410,
+                                json!({"detail": "version_revoked"})
+                                    .to_string()
+                                    .into_bytes(),
+                                "application/json",
+                            );
+                        }
+                        return (
+                            200,
+                            json!({
+                                "extension_id": "skill-sync-p128",
+                                "extension_version_id": "extv-sync-skill-1",
+                                "category": "skill",
+                                "name": "Sync Thread Skill",
+                                "version": "1.0.0",
+                                "package_hash": sha_srv,
+                                "permissions_hash": perm_srv,
+                                "tool_list_hash": null,
+                                "status": "published",
+                                "visibility_revision": 1,
+                                "dependencies": [],
+                                "compatibility": {"platforms": ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64"], "clis": ["hermes", "opencode", "codex"]},
+                                "manifest": manifest_srv,
+                                "has_package": true,
+                                "download_url": "/desktop/v1/market/extensions/skill-sync-p128/versions/1.0.0/package"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                            "application/json",
+                        );
+                    }
+                    if path == "/desktop/v1/market/extensions/skill-sync-p128/versions/1.0.0/package" {
+                        return (200, zip_srv.clone(), "application/zip");
+                    }
+                    if path == "/desktop/v1/runs/authorize" {
+                        let rid = format!("run-p128-sync-{}", Uuid::new_v4().simple());
+                        *run_holder_srv.lock().unwrap() = rid.clone();
+                        return (
+                            200,
+                            json!({
+                                "run_id": rid,
+                                "run_inference_token": "tok-sync",
+                                "expires_at": "2026-12-07T00:00:00Z",
+                                "catalog_revision": "cat-1",
+                                "policy_revision": "pol-1",
+                                "granted_capabilities": ["knowledge.read"]
+                            })
+                            .to_string()
+                            .into_bytes(),
+                            "application/json",
+                        );
+                    }
+                    if path == "/desktop/v1/tool-leases/sync" {
+                        return (
+                            200,
+                            json!({
+                                "run_id": run_holder_srv.lock().unwrap().clone(),
+                                "ttl_seconds": 300,
+                                "expires_at": "2026-12-07T00:05:00Z",
+                                "granted": [{"lease_id": "lease-sync", "extension_id": "skill-sync-p128", "version": "1.0.0"}],
+                                "revoked": [],
+                                "stop_run_recommended": false
+                            })
+                            .to_string()
+                            .into_bytes(),
+                            "application/json",
+                        );
+                    }
+                    if path == "/desktop/v1/market/revocations" {
+                        if revoke_srv.load(Ordering::SeqCst) {
+                            return (
+                                200,
+                                json!({
+                                    "cursor": "0",
+                                    "next_cursor": "1",
+                                    "full_resync_required": false,
+                                    "events": [{
+                                        "event_id": 1,
+                                        "event_type": "version_revoked",
+                                        "extension_id": "skill-sync-p128",
+                                        "extension_version_id": "extv-sync-skill-1",
+                                        "affected_version_ids": ["extv-sync-skill-1"],
+                                        "affected_scope": null,
+                                        "affected_run_ids": [],
+                                        "reason": "security revocation"
+                                    }],
+                                    "revoked_versions_snapshot": ["extv-sync-skill-1"],
+                                    "stop_run_ids": []
+                                })
+                                .to_string()
+                                .into_bytes(),
+                                "application/json",
+                            );
+                        }
+                        return (
+                            200,
+                            json!({
+                                "cursor": "0",
+                                "next_cursor": "0",
+                                "full_resync_required": false,
+                                "events": [],
+                                "revoked_versions_snapshot": [],
+                                "stop_run_ids": []
+                            })
+                            .to_string()
+                            .into_bytes(),
+                            "application/json",
+                        );
+                    }
+                    (200, b"{}".to_vec(), "application/json")
+                })
+                .await;
+                addr_tx.send(addr).unwrap();
+                let _ = stop_rx.await;
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+
+        let (state, ws_dir) = setup_test_project_app(
+            format!("http://{addr}"),
+            "acc-p128-sync",
+            "proj-p128-sync",
+            false,
+            Some(50),
+            Some(500),
+        );
+        let state = Arc::new(state);
+        assert!(
+            state.market_monitor_handle.lock().unwrap().is_some(),
+            "Market monitor must start when open_authorized_project_inner runs on a thread without Tokio runtime"
+        );
+        let rt_status = state.get_runtime_status_inner();
+        assert!(
+            rt_status.market_monitor_running,
+            "get_runtime_status must report market_monitor_running=true"
+        );
+        assert!(
+            rt_status.market_monitor_error.is_none(),
+            "unexpected monitor error: {:?}",
+            rt_status.market_monitor_error
+        );
+
+        let state_async = Arc::clone(&state);
+        let (task_id, run_id) = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                state_async
+                    .install_market_extension_inner(InstallMarketExtensionRequest {
+                        extension_id: "skill-sync-p128".into(),
+                        version: "1.0.0".into(),
+                        install_dependencies: false,
+                        platform_override_for_test: None,
+                    })
+                    .await
+                    .unwrap();
+                let en = state_async
+                    .enable_market_extension_inner(EnableMarketExtensionRequest {
+                        extension_id: "skill-sync-p128".into(),
+                        version: "1.0.0".into(),
+                        grant_permissions: true,
+                        enable_dependencies: false,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(en.status, "enabled");
+
+                let draft = state_async
+                    .create_task_session_inner(TaskMode::Research, None)
+                    .unwrap();
+                let sent = state_async
+                    .send_task_message_inner(
+                        SendTaskMessageRequest {
+                            task_id: draft.task_id.clone(),
+                            text: "Run with sync-thread monitor".into(),
+                            target_role_id: None,
+                            references: vec![],
+                            slash_command: None,
+                            confirm_mode_config_update: false,
+                            acknowledge_no_vision: false,
+                            read_only_diagnosis: false,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let run_id = sent.registered_run_id.expect("registered run id");
+                (draft.task_id, run_id)
+            })
+        })
+        .join()
+        .unwrap();
+
+        revoke_triggered.store(true, Ordering::SeqCst);
+
+        let mut stopped = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(60));
+            let view = state.get_task_session_inner(&task_id).unwrap();
+            let has_skill = view
+                .slash_commands
+                .iter()
+                .any(|c| c.id == "skill:skill-sync-p128");
+            if view.active_run_id.is_none() && !has_skill {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(
+            stopped,
+            "Background monitor started from non-Tokio thread must consume version_revoked, disable binding, and stop active Run"
+        );
+
+        let (_installed, bindings) = state.list_installed_market_extensions_inner().unwrap();
+        let binding = bindings
+            .iter()
+            .find(|b| b.extension_id == "skill-sync-p128")
+            .expect("binding exists");
+        assert!(
+            !binding.enabled,
+            "revoked extension binding must be disabled"
+        );
+        let snap = state.tool_broker.run_snapshot(&run_id).unwrap();
+        assert!(snap.lease_revoked);
+        assert!(snap.stop_triggered);
+        let reg = state
+            .market
+            .load_registry(&ws_dir, "acc-p128-sync")
+            .unwrap();
+        assert!(reg.revoked_version_ids.contains("extv-sync-skill-1"));
+
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
+
+        // Logout must stop the monitor, and re-login + re-open project on a non-Tokio thread must restart it.
+        state.logout_inner().unwrap();
+        let logged_out_status = state.get_runtime_status_inner();
+        assert!(
+            !logged_out_status.market_monitor_running,
+            "logout_inner must stop the market monitor"
+        );
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p128-sync"), sample_tokens())
+            .unwrap();
+        *state.authorized_projects.write().unwrap() = vec![AuthorizedProject {
+            project_id: "proj-p128-sync".into(),
+            name: "Project proj-p128-sync".into(),
+            capabilities: vec!["knowledge.read".into()],
+            approval_mode_ceiling: "auto".into(),
+            external_network_enabled: false,
+            gitlab_instance_id: None,
+            canonical_repo_https_url: None,
+        }];
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("proj-p128-sync")
+            .unwrap();
+        let relogin_status = state.get_runtime_status_inner();
+        assert!(
+            relogin_status.market_monitor_running,
+            "re-login and re-opening project must restart market monitor"
+        );
+        state.logout_inner().unwrap();
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn p1_28_monitor_start_failure_is_not_silent_and_surfaces_in_runtime_status() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test thread must not have an active Tokio runtime"
+        );
+        let store = Arc::new(rj_managed_git::MemoryCredentialStore::new());
+        let state = AppState::with_credential_store(store).unwrap();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p128-fail"), sample_tokens())
+            .unwrap();
+        *state.authorized_projects.write().unwrap() = vec![AuthorizedProject {
+            project_id: "proj-p128-fail".into(),
+            name: "Project fail".into(),
+            capabilities: vec!["knowledge.read".into()],
+            approval_mode_ceiling: "auto".into(),
+            external_network_enabled: false,
+            gitlab_instance_id: None,
+            canonical_repo_https_url: None,
+        }];
+        let ws_dir = std::env::temp_dir().join(format!("rj-fix-fail-{}", Uuid::new_v4().simple()));
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .fail_market_monitor_spawn_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = state
+            .open_authorized_project_inner("proj-p128-fail")
+            .unwrap_err();
+        assert!(
+            err.contains("启动后台市场监视任务失败"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            state.active_project.read().unwrap().is_none(),
+            "active_project must be rolled back if monitor fails to start"
+        );
+        let status = state.get_runtime_status_inner();
+        assert!(!status.market_monitor_running);
+        assert!(
+            status
+                .market_monitor_error
+                .as_deref()
+                .is_some_and(|m| m.contains("启动后台市场监视任务失败")),
+            "get_runtime_status must surface monitor startup error: {:?}",
+            status.market_monitor_error
+        );
+
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
