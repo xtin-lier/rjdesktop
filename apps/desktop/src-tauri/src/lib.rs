@@ -14681,6 +14681,7 @@ signal.pause()
             .contains("skill-bid-compliance@1.0.0+"));
         assert!(installed_skill
             .install_dir
+            .replace('\\', "/")
             .contains(".rjdesktop/acc-s32/extensions"));
 
         let installed_mcp = state
@@ -15608,7 +15609,10 @@ for line in sys.stdin:
             })
             .await
             .unwrap();
-        assert!(inst_skill.install_dir.contains(".rjdesktop/"));
+        assert!(inst_skill
+            .install_dir
+            .replace('\\', "/")
+            .contains(".rjdesktop/"));
 
         let en_skill = state
             .enable_market_extension_inner(EnableMarketExtensionRequest {
