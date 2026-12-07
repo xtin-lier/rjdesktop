@@ -8,8 +8,9 @@ import {
   type AdminSession,
   type AuthConfig,
 } from "./auth";
+import { MarketAdminTab } from "./components/MarketAdminTab";
 
-type AdminTab = "modes" | "models" | "projects" | "knowledge" | "audit";
+type AdminTab = "modes" | "models" | "projects" | "knowledge" | "market" | "audit";
 type CliKind = "hermes" | "opencode" | "codex";
 
 interface ProviderItem {
@@ -143,6 +144,12 @@ interface BootstrapInfo {
   capabilities: string[];
 }
 
+interface AccountItem {
+  account_id: string;
+  display_name: string;
+  actor_type: string;
+}
+
 export function App() {
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [session, setSession] = useState<AdminSession | null>(() => loadStoredSession());
@@ -162,6 +169,8 @@ export function App() {
   const [policies, setPolicies] = useState<RetentionPolicy[]>([]);
   const [inferences, setInferences] = useState<InferenceLog[]>([]);
   const [audits, setAudits] = useState<AuditLogItem[]>([]);
+  const [accounts, setAccounts] = useState<AccountItem[]>([]);
+  const [marketRefreshToken, setMarketRefreshToken] = useState(0);
 
   // Quick model create form
   const [newModelId, setNewModelId] = useState("");
@@ -217,7 +226,7 @@ export function App() {
         const boot = await apiFetch<BootstrapInfo>("/desktop/v1/bootstrap");
         setIdentity(boot);
 
-        const [provRes, modRes, roleRes, projRes, snapRes, polRes, infRes, audRes] =
+        const [provRes, modRes, roleRes, projRes, snapRes, polRes, infRes, audRes, acctRes] =
           await Promise.all([
             apiFetch<{ providers: ProviderItem[] }>("/admin/v1/providers"),
             apiFetch<{ models: ModelItem[] }>("/admin/v1/models"),
@@ -227,6 +236,7 @@ export function App() {
             apiFetch<{ policies: RetentionPolicy[] }>("/admin/v1/archives/retention-policies"),
             apiFetch<{ inference_records: InferenceLog[] }>("/admin/v1/inference-records?limit=30"),
             apiFetch<{ audit_logs: AuditLogItem[] }>("/admin/v1/audit-logs?limit=30"),
+            apiFetch<{ accounts: AccountItem[] }>("/admin/v1/accounts"),
           ]);
 
         setProviders(provRes.providers);
@@ -237,6 +247,8 @@ export function App() {
         setPolicies(polRes.policies);
         setInferences(infRes.inference_records);
         setAudits(audRes.audit_logs);
+        setAccounts(acctRes.accounts);
+        setMarketRefreshToken((n) => n + 1);
 
         const pid = projectHint || selectedProjectId || projRes.projects[0]?.project_id || "";
         if (pid) {
@@ -526,11 +538,16 @@ export function App() {
     setBusy(true);
     setErrorMsg(null);
     try {
-      await apiFetch(`/admin/v1/roles/${encodeURIComponent(r.role_version_id)}`, {
-        method: "PUT",
-        body: JSON.stringify({ is_research_class: !r.is_research_class }),
-      });
-      setNoticeMsg(`角色 ${r.role_name} 调研类标记已更新`);
+      const updated = await apiFetch<RoleItem>(
+        `/admin/v1/roles/${encodeURIComponent(r.role_version_id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ is_research_class: !r.is_research_class }),
+        }
+      );
+      setNoticeMsg(
+        `已生成新角色版本 ${updated.role_version_id}（原版本 ${r.role_version_id} 保持不可变）`
+      );
       await loadAllAdminData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -649,6 +666,12 @@ export function App() {
             onClick={() => setTab("knowledge")}
           >
             知识索引与归档策略
+          </button>
+          <button
+            className={`tab-btn ${tab === "market" ? "active" : ""}`}
+            onClick={() => setTab("market")}
+          >
+            市场审核与管理
           </button>
           <button
             className={`tab-btn ${tab === "audit" ? "active" : ""}`}
@@ -1243,6 +1266,20 @@ export function App() {
               </table>
             </div>
           </>
+        )}
+
+        {tab === "market" && (
+          <MarketAdminTab
+            apiFetch={apiFetch}
+            identity={identity}
+            projects={projects.map((p) => ({ project_id: p.project_id, name: p.name }))}
+            accounts={accounts}
+            busy={busy}
+            setBusy={setBusy}
+            setErrorMsg={setErrorMsg}
+            setNoticeMsg={setNoticeMsg}
+            refreshToken={marketRefreshToken}
+          />
         )}
 
         {tab === "audit" && (

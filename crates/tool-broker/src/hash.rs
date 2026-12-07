@@ -56,6 +56,17 @@ pub fn hash_tools_list_result(result: &Value) -> String {
     format!("{digest:x}")
 }
 
+/// Computes the canonical SHA-256 hash of a sorted `tools` array (matching cloud `compute_tool_list_hash`).
+pub fn hash_tools_list_array(tools: &[Value]) -> String {
+    let mut normalized_tools: Vec<Value> = tools.iter().map(canonicalize_json).collect();
+    normalized_tools.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        an.cmp(bn)
+    });
+    hash_canonical_json(&Value::Array(normalized_tools))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

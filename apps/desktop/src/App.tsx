@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace";
+import { MarketWorkspace } from "./components/MarketWorkspace";
 import { RoleWorkspace } from "./components/RoleWorkspace";
 import { TaskWorkspace } from "./components/TaskWorkspace";
 
@@ -634,6 +635,16 @@ export function App() {
 
         {activeNav === "knowledge" && bound && activeProj && (
           <KnowledgeWorkspace
+            activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
+            localProject={activeProj}
+            busy={busy}
+            setBusy={setBusy}
+            setErrorMsg={setErrorMsg}
+          />
+        )}
+
+        {activeNav === "market" && bound && activeProj && (
+          <MarketWorkspace
             activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
             localProject={activeProj}
             busy={busy}

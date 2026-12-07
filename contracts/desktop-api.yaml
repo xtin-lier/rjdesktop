@@ -328,6 +328,9 @@ components:
           type: string
         artifact_version:
           type: integer
+        verified_sha256:
+          type: string
+          nullable: true
         decision:
           type: string
           enum: [accepted, rejected]
@@ -364,13 +367,37 @@ components:
           $ref: "#/components/schemas/ExtensionCategory"
         name:
           type: string
+        description:
+          type: string
         version:
           type: string
         content_sha256:
           type: string
         origin:
           type: string
+          enum: [preset, official, user_submitted, ai_generated_local]
           default: user_submitted
+        license_spdx:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        package_base64:
+          type: string
+          nullable: true
+          description: Optional base64-encoded zip/tar.gz/text bundle bytes verified against content_sha256 and statically scanned in quarantine.
+        target_scope:
+          type: object
+          additionalProperties: true
+        dependencies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        tool_list_hash:
+          type: string
+          nullable: true
         manifest:
           type: object
           additionalProperties: true
@@ -422,6 +449,49 @@ components:
                 type: string
               tool_list_hash:
                 type: string
+    RevocationEventType:
+      type: string
+      enum:
+        - version_revoked
+        - dependency_revoked_cascade
+        - visibility_shrunk
+        - version_withdrawn
+    MarketRevocationEvent:
+      type: object
+      required: [event_id, event_type, extension_id, extension_version_id]
+      properties:
+        event_id:
+          type: integer
+        event_type:
+          $ref: "#/components/schemas/RevocationEventType"
+        extension_id:
+          type: string
+        extension_version_id:
+          type: string
+        affected_version_ids:
+          type: array
+          items: { type: string }
+        affected_scope:
+          type: object
+          additionalProperties: true
+        affected_run_ids:
+          type: array
+          items: { type: string }
+        reason:
+          type: string
+        created_at:
+          type: string
+          nullable: true
+    MarketInstallationBindingRequest:
+      type: object
+      required: [project_id, extension_id, version]
+      properties:
+        project_id:
+          type: string
+        extension_id:
+          type: string
+        version:
+          type: string
 
 paths:
   /desktop/v1/bootstrap:
@@ -948,9 +1018,39 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
       responses:
         "200":
           description: Signed download metadata
+
+  /desktop/v1/market/extensions/{id}/versions/{version}/package:
+    get:
+      summary: Download raw package bytes via short-lived signed URL with live ACL check
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+        - name: expires
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: sig
+          in: query
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Package bytes
 
   /desktop/v1/market/versions/{id}/withdrawal-requests:
     post:
@@ -964,6 +1064,35 @@ paths:
         "200":
           description: Withdrawal request recorded
 
+  /desktop/v1/market/bindings:
+    post:
+      summary: Record explicit project installation binding when extension is enabled while published
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarketInstallationBindingRequest"
+      responses:
+        "200":
+          description: Installation binding recorded
+
+  /desktop/v1/market/bindings/{extension_id}:
+    delete:
+      summary: Disable/remove project installation binding on disable or uninstall
+      parameters:
+        - name: extension_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Installation binding disabled
+
   /desktop/v1/market/revocations:
     get:
       summary: Incremental polling for extension revocations and scope reductions
@@ -974,6 +1103,25 @@ paths:
       responses:
         "200":
           description: Revocation events and next cursor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cursor, next_cursor, full_resync_required, events, stop_run_ids]
+                properties:
+                  cursor: { type: string }
+                  next_cursor: { type: string }
+                  full_resync_required: { type: boolean }
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketRevocationEvent"
+                  revoked_versions_snapshot:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  stop_run_ids:
+                    type: array
+                    items: { type: string }
 
   /desktop/v1/tool-leases/sync:
     post:

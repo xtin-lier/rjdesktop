@@ -182,6 +182,7 @@ pub(crate) fn prepare_tool_broker_slots(
     };
     let policy = tb.take_run_policy_override(&req.run_id).unwrap_or_default();
     if req.mcp_servers.is_empty()
+        && policy.extra_stdio_slots.is_empty()
         && policy.controlled_egress_slots.is_empty()
         && policy.controlled_browser_slots.is_empty()
         && policy.controlled_computer_use_slots.is_empty()
@@ -196,6 +197,7 @@ pub(crate) fn prepare_tool_broker_slots(
 
     let mut slot_configs = Vec::with_capacity(
         req.mcp_servers.len()
+            + policy.extra_stdio_slots.len()
             + policy.controlled_egress_slots.len()
             + policy.controlled_browser_slots.len()
             + policy.controlled_computer_use_slots.len()
@@ -226,6 +228,16 @@ pub(crate) fn prepare_tool_broker_slots(
                 .cloned()
                 .unwrap_or_default(),
         });
+    }
+    for mut extra_slot in policy.extra_stdio_slots {
+        if let McpBackendConfig::Stdio { ref mut env, .. } = extra_slot.backend {
+            let mut merged = base_backend_env.clone();
+            for (k, v) in env.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+            *env = merged;
+        }
+        slot_configs.push(extra_slot);
     }
     for (name, required, egress_policy) in policy.controlled_egress_slots {
         slot_configs.push(McpSlotConfig {
@@ -300,6 +312,9 @@ pub(crate) fn prepare_tool_broker_slots(
 
     if !policy.tool_approval_metadata.is_empty() {
         tb.set_run_tool_approval_metadata(&req.run_id, policy.tool_approval_metadata);
+    }
+    if !policy.authorized_project_roots.is_empty() {
+        tb.set_run_authorized_project_roots(&req.run_id, policy.authorized_project_roots);
     }
 
     let prepared = tb.prepare_run(

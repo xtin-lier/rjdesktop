@@ -1506,6 +1506,35 @@ pub fn build_session_view(
     other_tasks: &[StoredTaskSession],
     can_read_knowledge: bool,
 ) -> TaskSessionView {
+    build_session_view_with_slash_skills(
+        session,
+        roles_by_id,
+        catalog,
+        project_ctx,
+        project_dir,
+        approval,
+        has_gitlab_pat,
+        requires_gitlab_pat,
+        other_tasks,
+        can_read_knowledge,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_view_with_slash_skills(
+    session: &StoredTaskSession,
+    roles_by_id: &BTreeMap<String, RoleBundle>,
+    catalog: &[ModelCatalogEntry],
+    project_ctx: &ProjectCapabilityContext,
+    project_dir: &LocalProjectDir,
+    approval: &ApprovalService,
+    has_gitlab_pat: bool,
+    requires_gitlab_pat: bool,
+    other_tasks: &[StoredTaskSession],
+    can_read_knowledge: bool,
+    market_slash_skills: &[SlashCommandOptionView],
+) -> TaskSessionView {
     let assignments = session
         .mode_config_session
         .frozen_assignments
@@ -1612,7 +1641,11 @@ pub fn build_session_view(
         cached_links,
         pinned_knowledge_snapshot_id,
         mention_items,
-        slash_commands: builtin_slash_commands(),
+        slash_commands: {
+            let mut cmds = builtin_slash_commands();
+            cmds.extend(market_slash_skills.iter().cloned());
+            cmds
+        },
         process_spawned: session.process_spawned,
         model_quota_consumed: session.model_quota_consumed,
         has_local_code: session.has_local_code,

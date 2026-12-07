@@ -42,8 +42,8 @@ use rj_roles::{
 };
 use rj_run_supervisor::{ControlledPointMonitor, LocalRunSupervisor};
 use rj_tool_broker::{
-    DeployMcpConfig, KnowledgeMcpConfig, RunSlotPolicyOverride, ToolApprovalMetadata,
-    ToolBrokerService,
+    AuthorizedProjectRoot, DeployMcpConfig, KnowledgeMcpConfig, McpBackendConfig, McpSlotConfig,
+    RunSlotPolicyOverride, ToolApprovalMetadata, ToolBrokerService,
 };
 use rj_workspace::{LocalProjectDir, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
@@ -292,7 +292,7 @@ pub async fn authorize_run_with_cloud(
         "{}/desktop/v1/runs/authorize",
         cloud_base_url.trim_end_matches('/')
     );
-    let client = rj_auth::build_cloud_http_client(None, Duration::from_secs(5), true)
+    let client = rj_auth::build_cloud_http_client(None, Duration::from_secs(15), true)
         .map_err(|e| e.to_string())?;
 
     let resp = client
@@ -448,7 +448,77 @@ pub async fn prepare_managed_cli_runtime(
     cli_binary: PathBuf,
     #[cfg(test)] skip_codex_prewarm: bool,
 ) -> Result<PreparedCliRuntime, String> {
-    let locked_skills = load_locked_skills_for_workspace(workspace, account_id);
+    prepare_managed_cli_runtime_with_market(
+        workspace,
+        account_id,
+        dir,
+        project_ctx,
+        knowledge_auth,
+        session,
+        participant,
+        role_bundle,
+        grant,
+        approval,
+        supervisor,
+        recheck_monitor,
+        model_broker,
+        broker_base_url,
+        upstream_model_url,
+        tool_broker,
+        egress_proxy,
+        _browser_bridge,
+        managed_git,
+        worktree_override,
+        cli_binary,
+        None,
+        None,
+        #[cfg(test)]
+        skip_codex_prewarm,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_managed_cli_runtime_with_market(
+    workspace: Option<&WorkspaceBinding>,
+    account_id: &str,
+    dir: &LocalProjectDir,
+    project_ctx: &ProjectCapabilityContext,
+    knowledge_auth: &KnowledgeAuthContext,
+    session: &StoredTaskSession,
+    participant: &TaskParticipantView,
+    role_bundle: &RoleBundle,
+    grant: &RunAuthorizationGrant,
+    approval: &Arc<ApprovalService>,
+    supervisor: &Arc<LocalRunSupervisor>,
+    recheck_monitor: &Arc<ControlledPointMonitor>,
+    model_broker: &Arc<ModelBrokerService>,
+    broker_base_url: &str,
+    upstream_model_url: &str,
+    tool_broker: &Arc<ToolBrokerService>,
+    egress_proxy: &Arc<EgressProxyService>,
+    _browser_bridge: &Arc<BrowserBridgeService>,
+    managed_git: Option<&Arc<ManagedGitService>>,
+    worktree_override: Option<&Path>,
+    cli_binary: PathBuf,
+    market: Option<&crate::market::DesktopMarketService>,
+    invoked_skill: Option<&crate::market::AuthorizedMarketSkill>,
+    #[cfg(test)] skip_codex_prewarm: bool,
+) -> Result<PreparedCliRuntime, String> {
+    let mut locked_skills = load_locked_skills_for_workspace(workspace, account_id);
+    if let (Some(mkt), Some(wb)) = (market, workspace) {
+        let mut roles_map = BTreeMap::new();
+        roles_map.insert(role_bundle.definition.role_id.clone(), role_bundle.clone());
+        crate::market::merge_locked_skills_with_market(
+            &mut locked_skills,
+            mkt,
+            &wb.root_path,
+            account_id,
+            &dir.project_id,
+            std::slice::from_ref(participant),
+            &roles_map,
+        );
+    }
 
     // Determine isolated cwd per mode, worktree, & no-source contract (01 §3, §4, §6).
     let (cwd, worktree_path) = if let Some(wt) = worktree_override {
@@ -505,6 +575,69 @@ pub async fn prepare_managed_cli_runtime(
 
     // Configure ToolBroker slots (`ControlledKnowledge`, `ControlledDeploy`, `ControlledEgress`, `ControlledBrowser`).
     let mut slot_override: RunSlotPolicyOverride = conv.tool_broker_override.clone();
+    // M08 / 05 §2: `roots/list` only exposes the authorized project directory, never host home or other projects.
+    slot_override.authorized_project_roots = vec![AuthorizedProjectRoot {
+        uri: format!("file://{}", dir.project_dir.to_string_lossy()),
+        name: dir.name.clone(),
+    }];
+
+    // M08: Inject enabled market MCP servers into ToolBroker with OS credentials + canonical tools/list hash.
+    // Backend commands & OS credentials stay strictly inside ToolBroker and never enter CLI config/model.
+    // P1-29 (fail-closed): Any enabled market MCP without an approved tool_list_hash / tools result hash
+    // MUST abort run preparation rather than falling back to runtime discovery.
+    if let (Some(mkt), Some(wb)) = (market, workspace) {
+        let enabled = mkt
+            .enabled_installations_for_project(&wb.root_path, account_id, &dir.project_id)
+            .map_err(|e| format!("读取项目扩展绑定失败：{e}"))?;
+        for (_binding, inst) in enabled {
+            if inst.category != "mcp" {
+                continue;
+            }
+            if inst
+                .tool_list_hash
+                .as_deref()
+                .is_none_or(|h| h.trim().is_empty())
+            {
+                return Err(format!(
+                    "市场 MCP 扩展 {}@{} 缺少经审批的 tool_list_hash，拒绝启动（fail-closed）",
+                    inst.extension_id, inst.version
+                ));
+            }
+            let approved_hash = inst
+                .approved_mcp_tools_result_hash
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "市场 MCP 扩展 {}@{} 缺少经审批的 approved_tool_list_hash，拒绝启动（fail-closed）",
+                        inst.extension_id, inst.version
+                    )
+                })?;
+            if let Some((cmd, args)) =
+                crate::market::DesktopMarketService::mcp_stdio_command_from_manifest(&inst)
+            {
+                let slot_name = format!("mkt-{}", inst.extension_id);
+                let env = mkt.load_mcp_credential_env(account_id, &inst);
+                let meta_map = mkt.collect_tool_approval_metadata_for_mcp(&inst, &slot_name);
+                for (k, v) in meta_map {
+                    slot_override.tool_approval_metadata.insert(k, v);
+                }
+                slot_override.extra_stdio_slots.push(McpSlotConfig {
+                    name: slot_name,
+                    required: true,
+                    backend: McpBackendConfig::Stdio {
+                        command: cmd,
+                        args,
+                        env,
+                        cwd: Some(cwd.clone()),
+                    },
+                    approved_tool_list_hash: Some(approved_hash),
+                    remote_side_effect_tools: BTreeSet::new(),
+                });
+            }
+        }
+    }
+
     // Replace placeholder `rj-codegraph` & `rj-ci-deploy` stdio entries with built-in controlled slots.
     let had_deploy_slot = conv
         .adapter_request
@@ -604,10 +737,35 @@ pub async fn prepare_managed_cli_runtime(
     }
 
     let has_mcp_slots = !conv.adapter_request.mcp_servers.is_empty()
+        || !slot_override.extra_stdio_slots.is_empty()
         || !slot_override.controlled_knowledge_slots.is_empty()
         || !slot_override.controlled_deploy_slots.is_empty()
         || !slot_override.controlled_egress_slots.is_empty()
         || !slot_override.controlled_browser_slots.is_empty();
+
+    if let Some(sk) = invoked_skill {
+        let constraint_note = if conv.effective.effective_shell == rj_roles::RoleShellPolicy::Off {
+            "\n[安全约束] 当前角色已关闭 Shell，严禁执行该技能中的任何 Shell 脚本或提权动作。"
+        } else {
+            "\n[安全约束] 该技能严格受当前角色第 3 层实际能力与审批模式限制。"
+        };
+        conv.adapter_request.managed_instructions.push_str(&format!(
+            "\n\n已调用已授权市场技能 {}@{}：\n{}{}",
+            sk.name, sk.version, sk.skill_md, constraint_note
+        ));
+        if participant.cli == CliEngine::Hermes
+            && !conv
+                .hermes_approved_skills
+                .iter()
+                .any(|s| s.name == sk.name)
+        {
+            conv.hermes_approved_skills
+                .push(rj_agent_adapter::ApprovedHermesSkill {
+                    name: sk.name.clone(),
+                    skill_md: sk.skill_md.clone(),
+                });
+        }
+    }
 
     tool_broker.set_run_policy_override(&grant.run_id, slot_override);
     tool_broker.set_run_egress_policy(

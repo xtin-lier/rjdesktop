@@ -25,10 +25,12 @@ pub use deploy::{
     DeployReleaseRequest, DeployStatusResponse, ManagedDeployConnector, RemoteDeployState,
 };
 pub use error::{RejectionReason, ToolBrokerError};
-pub use hash::{canonicalize_json, hash_canonical_json, hash_tools_list_result};
+pub use hash::{
+    canonicalize_json, hash_canonical_json, hash_tools_list_array, hash_tools_list_result,
+};
 pub use types::{
-    BridgeLostHook, KnowledgeMcpConfig, McpBackendConfig, McpSlotConfig, PreparedMcpSlot,
-    PreparedToolBrokerRun, RemoteSideEffectRecord, RemoteSideEffectStatus, RunToolBrokerSnapshot,
-    SlotAuditSnapshot, ToolApprovalMetadata, ToolBrokerEvent, ToolBrokerRunConfig, ToolLease,
-    MAX_TOOL_LEASE_TTL_SECS,
+    AuthorizedProjectRoot, BridgeLostHook, KnowledgeMcpConfig, McpBackendConfig, McpSlotConfig,
+    PreparedMcpSlot, PreparedToolBrokerRun, RemoteSideEffectRecord, RemoteSideEffectStatus,
+    RunToolBrokerSnapshot, SlotAuditSnapshot, ToolApprovalMetadata, ToolBrokerEvent,
+    ToolBrokerRunConfig, ToolLease, MAX_TOOL_LEASE_TTL_SECS,
 };

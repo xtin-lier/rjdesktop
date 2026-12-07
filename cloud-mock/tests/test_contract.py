@@ -751,3 +751,26 @@ def test_runs_authorize_p1_24_adversarial_probes() -> None:
     caps = set(ok_tpl.json()["granted_capabilities"])
     assert "environment.deploy" not in caps
     assert "repository.write" not in caps
+
+
+def test_p1_28_revocation_event_type_enum_and_shrink_parity() -> None:
+    from app.market import REVOCATION_EVENT_TYPES
+
+    spec = yaml.safe_load(CONTRACT_PATH.read_text(encoding="utf-8"))
+    contract_enum = set(spec["components"]["schemas"]["RevocationEventType"]["enum"])
+    assert set(REVOCATION_EVENT_TYPES) == contract_enum
+    assert "visibility_shrunk" in contract_enum
+    assert "visibility_shrink" not in contract_enum
+
+    shrink_resp = client.post(
+        "/admin/v1/market/versions/extv-mcp-enterprise-docs-1.0.0/visibility-changes",
+        json={
+            "action": "shrink",
+            "to_scope": {"scope_type": "restricted", "project_ids": ["proj-demo-1"], "account_ids": []},
+        },
+    )
+    assert shrink_resp.status_code == 200
+    revs = client.get("/desktop/v1/market/revocations?cursor=0").json()
+    assert any(ev["event_type"] == "visibility_shrunk" for ev in revs["events"])
+    for ev in revs["events"]:
+        assert ev["event_type"] in contract_enum

@@ -10,9 +10,9 @@ pub mod mode_config;
 pub mod types;
 
 pub use builtins::{
-    approve_role_version_as_admin, builtin_and_preset_roles, default_mode_config,
-    default_model_catalog, fork_role_as_personal, update_personal_role, LocalRoleStore,
-    LockedSkillRegistry, BUILTIN_RESEARCH_SPEC_SKILL_MD,
+    approve_role_version_as_admin, build_role_version, builtin_and_preset_roles,
+    default_mode_config, default_model_catalog, fork_role_as_personal, update_personal_role,
+    LocalRoleStore, LockedSkillRegistry, BUILTIN_RESEARCH_SPEC_SKILL_MD,
 };
 pub use capability::compute_effective_capabilities;
 pub use convert::{

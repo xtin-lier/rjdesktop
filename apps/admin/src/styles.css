@@ -222,3 +222,21 @@ th {
   color: var(--muted);
   font-size: 12px;
 }
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.subcard {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.subcard h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}

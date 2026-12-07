@@ -15,8 +15,11 @@ serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 base64 = "0.22"
+crc32fast = "1"
+flate2 = "1"
 open = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
 rj-auth = { path = "../../../crates/auth" }
 rj-workspace = { path = "../../../crates/workspace" }
 rj-coordinator = { path = "../../../crates/coordinator" }

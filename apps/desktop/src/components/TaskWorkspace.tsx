@@ -584,6 +584,7 @@ export function TaskWorkspace({
   const [titleInput, setTitleInput] = useState("");
 
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [blockedLeaseExtensions, setBlockedLeaseExtensions] = useState<string[]>([]);
   const [pendingModeConfigConfirm, setPendingModeConfigConfirm] = useState<ModeConfigChangeNotice | null>(
     null,
   );
@@ -1367,6 +1368,7 @@ export function TaskWorkspace({
         setTargetRoleId(null);
         setPendingModeConfigConfirm(null);
         setPendingNoVisionConfirm(null);
+        setBlockedLeaseExtensions([]);
         setPopup(null);
         setSessionNotice(
           res.registered_run_id
@@ -1374,6 +1376,28 @@ export function TaskWorkspace({
             : "消息已发送",
         );
       }
+    } catch (err) {
+      const msg = String(err);
+      setErrorMsg(msg);
+      if (msg.includes("工具租约")) {
+        const matches = Array.from(msg.matchAll(/([a-zA-Z0-9._-]+)@[a-zA-Z0-9._-]+/g)).map(
+          (m) => m[1],
+        );
+        setBlockedLeaseExtensions(Array.from(new Set(matches)));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDisableBlockedExtension(extId: string) {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      await invoke("disable_market_extension", { extensionId: extId });
+      setBlockedLeaseExtensions((prev) => prev.filter((id) => id !== extId));
+      setSessionNotice(`已在本项目禁用受限/已下架扩展 ${extId}，可重新发送任务消息。`);
+      await loadSessions();
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -2398,6 +2422,28 @@ export function TaskWorkspace({
                     }
                   }}
                 />
+              )}
+
+              {blockedLeaseExtensions.length > 0 && (
+                <div className="warn-banner" style={{ marginTop: 6 }}>
+                  <div>
+                    <strong>检测到已撤销/受限市场扩展阻断了 Run 启动：</strong>
+                    可单扩展禁用以恢复项目继续使用（其余项目扩展不受影响）。
+                  </div>
+                  <div className="inline-row" style={{ marginTop: 6 }}>
+                    {blockedLeaseExtensions.map((extId) => (
+                      <button
+                        key={extId}
+                        type="button"
+                        className="btn-inline"
+                        disabled={busy}
+                        onClick={() => void handleDisableBlockedExtension(extId)}
+                      >
+                        禁用 {extId}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
 
               {sessionNotice && <div className="info-box">{sessionNotice}</div>}

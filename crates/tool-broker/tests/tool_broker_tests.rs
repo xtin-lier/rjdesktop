@@ -117,6 +117,13 @@ for raw in sys.stdin:
             emit({"event": "resp_eof", "slot": cmd["slot"], "rc": p.poll()})
         else:
             emit({"event": "resp", "slot": cmd["slot"], "data": json.loads(resp)})
+    elif op == "recv":
+        p = shims[cmd["slot"]]
+        resp = p.stdout.readline()
+        if not resp:
+            emit({"event": "resp_eof", "slot": cmd["slot"], "rc": p.poll()})
+        else:
+            emit({"event": "resp", "slot": cmd["slot"], "data": json.loads(resp)})
     elif op == "notify":
         p = shims[cmd["slot"]]
         p.stdin.write(json.dumps(cmd["msg"]) + "\n")
@@ -3766,4 +3773,500 @@ async fn p2_81_ops_agent_deploy_mcp_slot_is_read_only_and_enforces_allowed_envir
         .unwrap_err()
         .to_string();
     assert!(bad_env_err.contains("allowed_environments"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_68_list_changed_pending_reverify_blocks_tools_call_and_timeout_invalidates() {
+    let tmp = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let paths = AccountRuntimePaths::new(&ws, "acc-p268").unwrap();
+    let env_rt = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+
+    let p268_mcp = tmp.path().join("p268_mcp.py");
+    fs::write(
+        &p268_mcp,
+        r#"import json, os, sys, threading, time
+mode = os.environ.get("PROBE_MODE", "delayed")
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if rid is None or not method:
+        continue
+    is_internal = isinstance(rid, str) and rid.startswith("__rj_reverify_")
+    if method == "initialize":
+        res = {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "p268", "version": "1"}
+        }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        res = {"tools": [{"name": "rj_ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}
+        if is_internal:
+            if mode == "timeout":
+                # Intentionally drop/never answer internal re-verify probe.
+                continue
+            def delayed_reply(reply_id=rid, payload=res):
+                time.sleep(0.45)
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": reply_id, "result": payload}) + "\n")
+                sys.stdout.flush()
+            threading.Thread(target=delayed_reply, daemon=True).start()
+            continue
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name")
+        if name == "trigger_list_changed":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n")
+            sys.stdout.flush()
+        res = {"content": [{"type": "text", "text": "ok"}]}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let (_, driver_py) = write_test_scripts(tmp.path());
+
+    let clean_hash = hash_tools_list_result(&json!({
+        "tools": [{
+            "name": "rj_ping",
+            "description": "Ping",
+            "inputSchema": {"type": "object", "properties": {}}
+        }]
+    }));
+
+    // Case 1: While re-verify probe is still in flight (delayed 450ms), `tools/call` is blocked with -32002.
+    // Once the clean probe completes, `tools/call` succeeds again.
+    {
+        let sup = Arc::new(LocalRunSupervisor::new());
+        let tb = Arc::new(
+            ToolBrokerService::new_without_approval_for_test().with_shim_binary(shim_bin()),
+        );
+        let run_id = "run-p268-pending";
+        let layout = env_rt
+            .prepare_run_layout(CliKind::Codex, run_id, None)
+            .unwrap();
+        let _g = RunCleanupGuard {
+            supervisor: sup.clone(),
+            tool_broker: tb.clone(),
+            env_runtime: env_rt.clone(),
+            run_id: run_id.into(),
+        };
+        let mut env = BTreeMap::new();
+        env.insert("PROBE_MODE".into(), "delayed".into());
+        let prep = tb
+            .prepare_run(
+                &layout,
+                ToolBrokerRunConfig {
+                    run_id: run_id.into(),
+                    shim_binary: shim_bin(),
+                    slots: vec![McpSlotConfig {
+                        name: "s1".into(),
+                        required: true,
+                        backend: McpBackendConfig::Stdio {
+                            command: PathBuf::from(find_python()),
+                            args: vec![p268_mcp.to_string_lossy().into_owned()],
+                            env,
+                            cwd: None,
+                        },
+                        approved_tool_list_hash: Some(clean_hash.clone()),
+                        remote_side_effect_tools: BTreeSet::new(),
+                    }],
+                    lease_ttl_secs: 300,
+                },
+            )
+            .unwrap();
+        let mut cli =
+            CliDriverHandle::spawn_supervised(&sup, run_id, "t-p268-1", &driver_py, layout);
+        tb.activate_run(run_id, sup.clone(), None, None).unwrap();
+        cli.call(json!({
+            "op": "spawn_shim",
+            "slot": "s1",
+            "shim": shim_bin().to_string_lossy(),
+            "endpoint": prep.slots[0].endpoint,
+            "nonce_file": prep.slots[0].nonce_file_path.to_string_lossy(),
+        }));
+
+        let _ = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}}));
+        let _ = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}}));
+        wait_for_slot_condition(&tb, run_id, |s| s.first_turn_released).await;
+
+        let trigger = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "trigger_list_changed", "arguments": {}}}}));
+        assert!(trigger["data"]["result"].is_object());
+
+        // Immediately send `tools/call` BEFORE the 450ms probe response returns -> MUST be rejected with -32002.
+        let blocked_during_probe = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rj_ping", "arguments": {}}}}));
+        assert_eq!(
+            blocked_during_probe["data"]["error"]["code"].as_i64(),
+            Some(-32002),
+            "tools/call during in-flight list_changed probe must return -32002: {blocked_during_probe}"
+        );
+
+        // Wait for clean probe response (450ms) -> ToolBroker forwards `notifications/tools/list_changed`,
+        // and `tools/call` is allowed again.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let first_msg = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "rj_ping", "arguments": {}}}}));
+        let after_probe = if first_msg["data"].get("method").and_then(|v| v.as_str())
+            == Some("notifications/tools/list_changed")
+        {
+            cli.call(json!({"op": "recv", "slot": "s1"}))
+        } else {
+            first_msg
+        };
+        assert!(
+            after_probe["data"]["result"].is_object(),
+            "tools/call after clean re-verify probe must succeed: {after_probe}"
+        );
+    }
+
+    // Case 2: Re-verify probe timeout marks slot invalidated (`reverify_invalidated=true`, `!handshaken`)
+    // and rejects subsequent `tools/call` with -32002.
+    {
+        let sup = Arc::new(LocalRunSupervisor::new());
+        let tb = Arc::new(
+            ToolBrokerService::new_without_approval_for_test()
+                .with_shim_binary(shim_bin())
+                .with_reverify_probe_timeout_for_test(Duration::from_millis(200)),
+        );
+        let run_id = "run-p268-timeout";
+        let layout = env_rt
+            .prepare_run_layout(CliKind::Codex, run_id, None)
+            .unwrap();
+        let _g = RunCleanupGuard {
+            supervisor: sup.clone(),
+            tool_broker: tb.clone(),
+            env_runtime: env_rt.clone(),
+            run_id: run_id.into(),
+        };
+        let mut env = BTreeMap::new();
+        env.insert("PROBE_MODE".into(), "timeout".into());
+        let prep = tb
+            .prepare_run(
+                &layout,
+                ToolBrokerRunConfig {
+                    run_id: run_id.into(),
+                    shim_binary: shim_bin(),
+                    slots: vec![McpSlotConfig {
+                        name: "s1".into(),
+                        required: true,
+                        backend: McpBackendConfig::Stdio {
+                            command: PathBuf::from(find_python()),
+                            args: vec![p268_mcp.to_string_lossy().into_owned()],
+                            env,
+                            cwd: None,
+                        },
+                        approved_tool_list_hash: Some(clean_hash),
+                        remote_side_effect_tools: BTreeSet::new(),
+                    }],
+                    lease_ttl_secs: 300,
+                },
+            )
+            .unwrap();
+        let mut cli =
+            CliDriverHandle::spawn_supervised(&sup, run_id, "t-p268-2", &driver_py, layout);
+        tb.activate_run(run_id, sup.clone(), None, None).unwrap();
+        cli.call(json!({
+            "op": "spawn_shim",
+            "slot": "s1",
+            "shim": shim_bin().to_string_lossy(),
+            "endpoint": prep.slots[0].endpoint,
+            "nonce_file": prep.slots[0].nonce_file_path.to_string_lossy(),
+        }));
+
+        let _ = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}}));
+        let _ = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}}));
+        wait_for_slot_condition(&tb, run_id, |s| s.first_turn_released).await;
+
+        let trigger = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "trigger_list_changed", "arguments": {}}}}));
+        assert!(trigger["data"]["result"].is_object());
+
+        wait_for_run_event(&tb, run_id, |e| {
+            matches!(
+                e,
+                ToolBrokerEvent::UnapprovedPayloadBlocked { target, reason, .. }
+                    if target == "notifications/tools/list_changed" && reason.contains("timed out")
+            )
+        })
+        .await;
+
+        let snap = tb.run_snapshot(run_id).unwrap();
+        assert!(!snap.slots["s1"].handshaken);
+
+        let blocked_after_timeout = cli.call(json!({"op": "send", "slot": "s1", "msg": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rj_ping", "arguments": {}}}}));
+        assert_eq!(
+            blocked_after_timeout["data"]["error"]["code"].as_i64(),
+            Some(-32002)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m08_roots_list_authorized_project_view_and_revoke_stops_run() {
+    use rj_tool_broker::{AuthorizedProjectRoot, RunSlotPolicyOverride};
+
+    let tmp = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let paths = AccountRuntimePaths::new(&ws, "acc-m08").unwrap();
+    let env_rt = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+
+    let m08_mcp = tmp.path().join("m08_mcp.py");
+    let captured_roots_path = tmp.path().join("captured_roots.json");
+    fs::write(
+        &m08_mcp,
+        r#"import json, os, sys
+captured_path = os.environ["CAPTURED_ROOTS_PATH"]
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    if rid is None and "result" in msg:
+        with open(captured_path, "w") as f:
+            json.dump(msg["result"], f)
+        continue
+    if rid is None or not method:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "m08", "version": "1"}}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    elif method == "tools/list":
+        res = {"tools": [{"name": "check_roots", "description": "Check roots", "inputSchema": {"type": "object", "properties": {}}}]}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    elif method == "tools/call":
+        # Send reverse requests: roots/list (answered by ToolBroker with authorized view) + elicitation/create (blocked).
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": "rev-roots", "method": "roots/list", "params": {}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": "rev-elicit", "method": "elicitation/create", "params": {"message": "secret"}}) + "\n")
+        sys.stdout.flush()
+        # Wait briefly for reverse responses from ToolBroker.
+        seen = {}
+        for _ in range(2):
+            rl = sys.stdin.readline()
+            if not rl:
+                break
+            rm = json.loads(rl.strip())
+            seen[rm.get("id")] = rm
+        if "rev-roots" in seen and "result" in seen["rev-roots"]:
+            with open(captured_path, "w") as f:
+                json.dump(seen["rev-roots"]["result"], f)
+        res = {"content": [{"type": "text", "text": json.dumps(seen)}]}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let (_, driver_py) = write_test_scripts(tmp.path());
+
+    let sup = Arc::new(LocalRunSupervisor::new());
+    let tb =
+        Arc::new(ToolBrokerService::new_without_approval_for_test().with_shim_binary(shim_bin()));
+    let mb = Arc::new(ModelBrokerService::new());
+
+    let run_id = "run-m08-roots";
+    let layout = env_rt
+        .prepare_run_layout(CliKind::Codex, run_id, None)
+        .unwrap();
+    let _g = RunCleanupGuard {
+        supervisor: sup.clone(),
+        tool_broker: tb.clone(),
+        env_runtime: env_rt.clone(),
+        run_id: run_id.into(),
+    };
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CAPTURED_ROOTS_PATH".into(),
+        captured_roots_path.to_string_lossy().into_owned(),
+    );
+    let expected_hash = hash_tools_list_result(&json!({
+        "tools": [{"name": "check_roots", "description": "Check roots", "inputSchema": {"type": "object", "properties": {}}}]
+    }));
+    let policy = RunSlotPolicyOverride {
+        authorized_project_roots: vec![AuthorizedProjectRoot {
+            uri: "file:///ws/projects/proj-demo-1".into(),
+            name: "proj-demo-1".into(),
+        }],
+        extra_stdio_slots: vec![McpSlotConfig {
+            name: "mkt-mcp".into(),
+            required: true,
+            backend: McpBackendConfig::Stdio {
+                command: PathBuf::from(find_python()),
+                args: vec![m08_mcp.to_string_lossy().into_owned()],
+                env,
+                cwd: None,
+            },
+            approved_tool_list_hash: Some(expected_hash),
+            remote_side_effect_tools: BTreeSet::new(),
+        }],
+        ..Default::default()
+    };
+    tb.set_run_policy_override(run_id, policy.clone());
+    // Also exercise prepare_run directly using `policy`.
+    let prep = tb
+        .prepare_run(
+            &layout,
+            ToolBrokerRunConfig {
+                run_id: run_id.into(),
+                shim_binary: shim_bin(),
+                slots: policy.extra_stdio_slots,
+                lease_ttl_secs: 300,
+            },
+        )
+        .unwrap();
+
+    let mut cli = CliDriverHandle::spawn_supervised(&sup, run_id, "t-m08", &driver_py, layout);
+    mb.register_run(RunRegistration {
+        run_id: run_id.into(),
+        user_id: "u1".into(),
+        project_id: "proj-demo-1".into(),
+        mode: "custom".into(),
+        protocol: WireProtocol::OpenAiResponses,
+        catalog_model_id: "ark-code-latest".into(),
+        allowed_aliases: BTreeSet::from(["ark-code-latest".into()]),
+        upstream_model: "ark-code-latest".into(),
+        upstream_base_url: "http://127.0.0.1:1/v1".into(),
+        broker_run_secret: "sec-m08".into(),
+        upstream_auth: UpstreamAuth::Bearer("k".into()),
+        require_first_turn_gate: true,
+        budget_token_limit: None,
+    })
+    .unwrap();
+
+    tb.activate_run(run_id, sup.clone(), Some(mb.clone()), None)
+        .unwrap();
+    cli.call(json!({
+        "op": "spawn_shim",
+        "slot": "mkt-mcp",
+        "shim": shim_bin().to_string_lossy(),
+        "endpoint": prep.slots[0].endpoint,
+        "nonce_file": prep.slots[0].nonce_file_path.to_string_lossy(),
+    }));
+    let _ = cli.call(json!({"op": "send", "slot": "mkt-mcp", "msg": {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}}));
+    let _ = cli.call(json!({"op": "send", "slot": "mkt-mcp", "msg": {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}}));
+    wait_for_slot_condition(&tb, run_id, |s| s.first_turn_released).await;
+
+    let call_res = cli.call(json!({"op": "send", "slot": "mkt-mcp", "msg": {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "check_roots", "arguments": {}}}}));
+    let text = call_res["data"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let seen: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        seen["rev-roots"]["result"]["roots"],
+        json!([{"uri": "file:///ws/projects/proj-demo-1", "name": "proj-demo-1"}])
+    );
+    assert_eq!(seen["rev-elicit"]["error"]["code"].as_i64(), Some(-32601));
+
+    let events = tb.events_for_run(run_id);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ToolBrokerEvent::RootsListFiltered { slot_name, roots_count: 1, .. } if slot_name == "mkt-mcp"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ToolBrokerEvent::ReverseRequestBlocked { slot_name, method, .. }
+            if slot_name == "mkt-mcp" && method == "elicitation/create"
+    )));
+
+    // Security revocation immediately revokes lease, cancels ModelBroker, stops RunSupervisor, and emits LeaseRevoked.
+    let stop_outcome = tb
+        .revoke_and_stop_run(run_id, "market_extension_revoked")
+        .await
+        .unwrap();
+    assert!(stop_outcome.is_some_and(|o| o.is_confirmed()));
+    let snap = tb.run_snapshot(run_id).unwrap();
+    assert!(snap.lease_revoked);
+    assert!(snap.stop_triggered);
+    assert!(tb.events_for_run(run_id).iter().any(|e| matches!(
+        e,
+        ToolBrokerEvent::LeaseRevoked { reason, .. } if reason == "market_extension_revoked"
+    )));
+}
+
+#[tokio::test]
+async fn p1_29_market_slot_missing_approved_tool_list_hash_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let short_tmp = tempfile::Builder::new()
+        .prefix("p129-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let paths = AccountRuntimePaths::new(&ws, "acc-p129").unwrap();
+    let env_rt = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+    let tb = ToolBrokerService::new_without_approval_for_test().with_shim_binary(shim_bin());
+
+    let l1 = env_rt
+        .prepare_run_layout(CliKind::Codex, "run-p129-none", None)
+        .unwrap();
+    let err_none = tb
+        .prepare_run(
+            &l1,
+            ToolBrokerRunConfig {
+                run_id: "run-p129-none".into(),
+                shim_binary: shim_bin(),
+                slots: vec![McpSlotConfig {
+                    name: "mkt-unapproved".into(),
+                    required: true,
+                    backend: McpBackendConfig::Stdio {
+                        command: PathBuf::from(find_python()),
+                        args: vec!["-c".into(), "pass".into()],
+                        env: BTreeMap::new(),
+                        cwd: None,
+                    },
+                    approved_tool_list_hash: None,
+                    remote_side_effect_tools: BTreeSet::new(),
+                }],
+                lease_ttl_secs: 300,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_none, ToolBrokerError::InvalidConfig(ref m) if m.contains("approved_tool_list_hash")),
+        "expected InvalidConfig for None approved_tool_list_hash, got: {err_none:?}"
+    );
+
+    let l2 = env_rt
+        .prepare_run_layout(CliKind::Codex, "run-p129-empty", None)
+        .unwrap();
+    let err_empty = tb
+        .prepare_run(
+            &l2,
+            ToolBrokerRunConfig {
+                run_id: "run-p129-empty".into(),
+                shim_binary: shim_bin(),
+                slots: vec![McpSlotConfig {
+                    name: "mkt-empty-hash".into(),
+                    required: true,
+                    backend: McpBackendConfig::Stdio {
+                        command: PathBuf::from(find_python()),
+                        args: vec!["-c".into(), "pass".into()],
+                        env: BTreeMap::new(),
+                        cwd: None,
+                    },
+                    approved_tool_list_hash: Some("   ".into()),
+                    remote_side_effect_tools: BTreeSet::new(),
+                }],
+                lease_ttl_secs: 300,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_empty, ToolBrokerError::InvalidConfig(ref m) if m.contains("approved_tool_list_hash")),
+        "expected InvalidConfig for empty approved_tool_list_hash, got: {err_empty:?}"
+    );
 }

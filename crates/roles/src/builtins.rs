@@ -78,6 +78,26 @@ impl LockedSkillRegistry {
             if !skill_md_path.is_file() {
                 continue;
             }
+            let manifest_path = path.join("rj-manifest.json");
+            let mut manifest_revoked = false;
+            let mut manifest_skill_hash: Option<String> = None;
+            if manifest_path.is_file() {
+                if let Ok(raw_m) = fs::read_to_string(&manifest_path) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_m) {
+                        if val.get("status").and_then(|v| v.as_str()) == Some("revoked") {
+                            manifest_revoked = true;
+                        }
+                        if let Some(sh) = val.get("skill_md_sha256").and_then(|v| v.as_str()) {
+                            if !sh.trim().is_empty() {
+                                manifest_skill_hash = Some(sh.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if manifest_revoked {
+                continue;
+            }
             let skill_md = fs::read_to_string(&skill_md_path)?;
             let name = skill_md
                 .lines()
@@ -92,7 +112,7 @@ impl LockedSkillRegistry {
                 skill_id: skill_id.to_string(),
                 name,
                 version: version.to_string(),
-                content_sha256: declared_hash.to_string(),
+                content_sha256: manifest_skill_hash.unwrap_or_else(|| declared_hash.to_string()),
                 skill_md,
             });
         }
@@ -104,10 +124,33 @@ impl LockedSkillRegistry {
             .insert((item.skill_id.clone(), item.version.clone()), item);
     }
 
+    pub fn remove(&mut self, skill_id: &str, version: &str) {
+        self.entries
+            .remove(&(skill_id.to_string(), version.to_string()));
+    }
+
     pub fn get(&self, skill_id: &str, version: &str) -> Option<&LockedSkillContent> {
         self.entries
             .get(&(skill_id.to_string(), version.to_string()))
     }
+}
+
+pub fn build_role_version(
+    role_id: &str,
+    role_version_id: &str,
+    version: &str,
+    source: RoleSource,
+    approval_status: RoleApprovalStatus,
+    content: RoleVersionContent,
+) -> RoleVersion {
+    build_version(
+        role_id,
+        role_version_id,
+        version,
+        source,
+        approval_status,
+        content,
+    )
 }
 
 fn build_version(
@@ -1465,6 +1508,8 @@ fn validate_ai_generated_sanitized(content: &RoleVersionContent) -> Result<(), R
 pub struct LocalRoleStore {
     root_dir: Option<PathBuf>,
     personal_roles: BTreeMap<String, RoleBundle>,
+    market_roles: BTreeMap<String, RoleBundle>,
+    revoked_role_versions: BTreeSet<String>,
 }
 
 impl Default for LocalRoleStore {
@@ -1478,6 +1523,8 @@ impl LocalRoleStore {
         Self {
             root_dir: None,
             personal_roles: BTreeMap::new(),
+            market_roles: BTreeMap::new(),
+            revoked_role_versions: BTreeSet::new(),
         }
     }
 
@@ -1490,6 +1537,8 @@ impl LocalRoleStore {
         let mut store = Self {
             root_dir: Some(root_dir.clone()),
             personal_roles: BTreeMap::new(),
+            market_roles: BTreeMap::new(),
+            revoked_role_versions: BTreeSet::new(),
         };
         for entry in fs::read_dir(&root_dir)? {
             let entry = entry?;
@@ -1505,19 +1554,82 @@ impl LocalRoleStore {
         Ok(store)
     }
 
+    pub fn upsert_market_role(&mut self, bundle: RoleBundle) -> Result<(), RoleError> {
+        if bundle.definition.source != RoleSource::Market {
+            return Err(RoleError::ReadOnlyRole(
+                bundle.definition.role_id,
+                "cannot register non-market role into market catalog".into(),
+            ));
+        }
+        if self
+            .revoked_role_versions
+            .contains(&bundle.version.role_version_id)
+            || bundle.version.approval_status == RoleApprovalStatus::Revoked
+        {
+            return Err(RoleError::ReadOnlyRole(
+                bundle.definition.role_id,
+                "cannot register revoked market role version".into(),
+            ));
+        }
+        self.market_roles
+            .insert(bundle.definition.role_id.clone(), bundle);
+        Ok(())
+    }
+
+    pub fn revoke_market_role_version(&mut self, role_version_id: &str) {
+        self.revoked_role_versions
+            .insert(role_version_id.to_string());
+        self.market_roles
+            .retain(|_, b| b.version.role_version_id != role_version_id);
+    }
+
+    pub fn remove_market_role(&mut self, role_id: &str) {
+        self.market_roles.remove(role_id);
+    }
+
     pub fn all_roles(&self) -> Vec<RoleBundle> {
-        let mut out = builtin_and_preset_roles();
-        out.extend(self.personal_roles.values().cloned());
-        out
+        let mut by_id: BTreeMap<String, RoleBundle> = BTreeMap::new();
+        for b in builtin_and_preset_roles() {
+            if !self
+                .revoked_role_versions
+                .contains(&b.version.role_version_id)
+            {
+                by_id.insert(b.definition.role_id.clone(), b);
+            }
+        }
+        for (id, b) in &self.market_roles {
+            if !self
+                .revoked_role_versions
+                .contains(&b.version.role_version_id)
+            {
+                by_id.insert(id.clone(), b.clone());
+            }
+        }
+        for (id, b) in &self.personal_roles {
+            by_id.insert(id.clone(), b.clone());
+        }
+        by_id.into_values().collect()
     }
 
     pub fn get_role(&self, role_id: &str) -> Option<RoleBundle> {
         if let Some(p) = self.personal_roles.get(role_id) {
             return Some(p.clone());
         }
-        builtin_and_preset_roles()
-            .into_iter()
-            .find(|b| b.definition.role_id == role_id)
+        if let Some(m) = self.market_roles.get(role_id) {
+            if !self
+                .revoked_role_versions
+                .contains(&m.version.role_version_id)
+            {
+                return Some(m.clone());
+            }
+            return None;
+        }
+        builtin_and_preset_roles().into_iter().find(|b| {
+            b.definition.role_id == role_id
+                && !self
+                    .revoked_role_versions
+                    .contains(&b.version.role_version_id)
+        })
     }
 
     pub fn save_personal(&mut self, bundle: RoleBundle) -> Result<RoleBundle, RoleError> {

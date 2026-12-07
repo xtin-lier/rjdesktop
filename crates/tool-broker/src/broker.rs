@@ -46,9 +46,10 @@ use crate::ipc::{
     PeerCredentials,
 };
 use crate::types::{
-    BridgeLostHook, KnowledgeMcpConfig, McpBackendConfig, PreparedMcpSlot, PreparedToolBrokerRun,
-    RemoteSideEffectRecord, RemoteSideEffectStatus, RunToolBrokerSnapshot, SlotAuditSnapshot,
-    ToolApprovalMetadata, ToolBrokerEvent, ToolBrokerRunConfig, ToolLease, MAX_TOOL_LEASE_TTL_SECS,
+    AuthorizedProjectRoot, BridgeLostHook, KnowledgeMcpConfig, McpBackendConfig, McpSlotConfig,
+    PreparedMcpSlot, PreparedToolBrokerRun, RemoteSideEffectRecord, RemoteSideEffectStatus,
+    RunToolBrokerSnapshot, SlotAuditSnapshot, ToolApprovalMetadata, ToolBrokerEvent,
+    ToolBrokerRunConfig, ToolLease, MAX_TOOL_LEASE_TTL_SECS,
 };
 
 #[cfg(windows)]
@@ -61,6 +62,7 @@ use crate::ipc::{
 const MAX_AUTH_FRAME_BYTES: usize = 4096;
 const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const LINEAGE_MAX_HOPS: usize = 4;
+const DEFAULT_REVERIFY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Core ToolBroker trait for lease verification (01 §8, 05 §4).
 pub trait ToolBroker: Send + Sync {
@@ -87,6 +89,10 @@ pub struct RunSlotPolicyOverride {
     pub approved_prompts_list_hashes: BTreeMap<String, String>,
     /// Optional approved canonical hashes for `resources/list` and `resources/templates/list` keyed by slot name (05 §2, P2-61).
     pub approved_resources_list_hashes: BTreeMap<String, String>,
+    /// Authorized project roots returned by `roots/list` queries (05 §2, M08).
+    pub authorized_project_roots: Vec<AuthorizedProjectRoot>,
+    /// Additional managed stdio MCP slots (e.g., enabled market MCP extensions).
+    pub extra_stdio_slots: Vec<McpSlotConfig>,
 }
 
 enum SlotListenerHandle {
@@ -120,6 +126,7 @@ struct SlotRuntime {
     listener_removed: bool,
     initialized: bool,
     tools_listed: bool,
+    reverify_pending: bool,
     reverify_invalidated: bool,
     bridge_lost: bool,
     shim_pid: Option<u32>,
@@ -131,6 +138,16 @@ struct SlotRuntime {
 }
 
 impl SlotRuntime {
+    fn requires_approved_tool_list_hash(&self) -> bool {
+        self.name.starts_with("mkt-")
+    }
+
+    fn has_approved_tool_list_hash(&self) -> bool {
+        self.approved_tool_list_hash
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+    }
+
     fn is_handshaken(&self) -> bool {
         self.ipc_bound
             && self.nonce_consumed
@@ -138,6 +155,7 @@ impl SlotRuntime {
             && self.initialized
             && self.tools_listed
             && !self.bridge_lost
+            && (!self.requires_approved_tool_list_hash() || self.has_approved_tool_list_hash())
     }
 
     fn snapshot(&self) -> SlotAuditSnapshot {
@@ -176,6 +194,7 @@ struct RunRuntime {
     last_stop_outcome: Option<StopOutcome>,
     last_stop_reason: Option<String>,
     slots: BTreeMap<String, SlotRuntime>,
+    authorized_project_roots: Vec<AuthorizedProjectRoot>,
     remote_side_effects: Vec<RemoteSideEffectRecord>,
     supervisor: Option<Arc<LocalRunSupervisor>>,
     model_broker: Option<Arc<dyn ModelBroker>>,
@@ -188,6 +207,7 @@ struct BrokerInner {
     policies: BTreeMap<String, RunSlotPolicyOverride>,
     run_egress_policies: BTreeMap<String, EgressPolicy>,
     run_tool_metadata: BTreeMap<String, BTreeMap<String, ToolApprovalMetadata>>,
+    run_authorized_roots: BTreeMap<String, Vec<AuthorizedProjectRoot>>,
     slot_payload_whitelists: BTreeMap<String, SlotPayloadWhitelistMaps>,
     events: Vec<ToolBrokerEvent>,
 }
@@ -215,6 +235,7 @@ pub struct ToolBrokerService {
     artifact_proxy: Option<Arc<ArtifactProxyService>>,
     knowledge_client: Option<Arc<KnowledgeClient>>,
     deploy_connector: Option<Arc<dyn ManagedDeployConnector>>,
+    reverify_probe_timeout: Duration,
 }
 
 impl ToolBroker for ToolBrokerService {
@@ -255,6 +276,7 @@ impl ToolBrokerService {
             artifact_proxy: None,
             knowledge_client: None,
             deploy_connector: None,
+            reverify_probe_timeout: DEFAULT_REVERIFY_PROBE_TIMEOUT,
         }
     }
 
@@ -275,6 +297,7 @@ impl ToolBrokerService {
             artifact_proxy: None,
             knowledge_client: None,
             deploy_connector: None,
+            reverify_probe_timeout: DEFAULT_REVERIFY_PROBE_TIMEOUT,
         }
     }
 
@@ -295,7 +318,14 @@ impl ToolBrokerService {
             artifact_proxy: None,
             knowledge_client: None,
             deploy_connector: None,
+            reverify_probe_timeout: DEFAULT_REVERIFY_PROBE_TIMEOUT,
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_reverify_probe_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.reverify_probe_timeout = timeout;
+        self
     }
 
     pub fn with_shim_binary(mut self, shim_binary: impl Into<PathBuf>) -> Self {
@@ -1000,7 +1030,23 @@ impl ToolBrokerService {
                 resources_list: policy.approved_resources_list_hashes.clone(),
             };
             guard.slot_payload_whitelists.insert(run_id.to_string(), wl);
+            if !policy.authorized_project_roots.is_empty() {
+                guard
+                    .run_authorized_roots
+                    .insert(run_id.to_string(), policy.authorized_project_roots.clone());
+            }
             guard.policies.insert(run_id.to_string(), policy);
+        }
+    }
+
+    /// Configures authorized project roots returned by MCP `roots/list` queries for `run_id`.
+    pub fn set_run_authorized_project_roots(
+        &self,
+        run_id: &str,
+        roots: Vec<AuthorizedProjectRoot>,
+    ) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.run_authorized_roots.insert(run_id.to_string(), roots);
         }
     }
 
@@ -1092,6 +1138,12 @@ impl ToolBrokerService {
 
         let mut seen_names = BTreeSet::new();
         let mut prepared_slots = Vec::with_capacity(config.slots.len());
+        let authorized_project_roots = self
+            .inner
+            .write()
+            .ok()
+            .and_then(|mut g| g.run_authorized_roots.remove(&config.run_id))
+            .unwrap_or_default();
         let mut slot_map = BTreeMap::new();
 
         let setup_res: Result<(), ToolBrokerError> = (|| {
@@ -1099,6 +1151,17 @@ impl ToolBrokerService {
                 if slot_cfg.name.trim().is_empty() || !seen_names.insert(slot_cfg.name.clone()) {
                     return Err(ToolBrokerError::InvalidConfig(format!(
                         "duplicate or empty MCP slot name '{}'",
+                        slot_cfg.name
+                    )));
+                }
+                if slot_cfg.name.starts_with("mkt-")
+                    && slot_cfg
+                        .approved_tool_list_hash
+                        .as_deref()
+                        .is_none_or(|h| h.trim().is_empty())
+                {
+                    return Err(ToolBrokerError::InvalidConfig(format!(
+                        "market MCP slot '{}' requires non-empty approved_tool_list_hash (fail-closed)",
                         slot_cfg.name
                     )));
                 }
@@ -1173,6 +1236,7 @@ impl ToolBrokerService {
                         listener_removed: false,
                         initialized: false,
                         tools_listed: false,
+                        reverify_pending: false,
                         reverify_invalidated: false,
                         bridge_lost: false,
                         shim_pid: None,
@@ -1222,6 +1286,7 @@ impl ToolBrokerService {
             last_stop_outcome: None,
             last_stop_reason: None,
             slots: slot_map,
+            authorized_project_roots,
             remote_side_effects: Vec::new(),
             supervisor: None,
             model_broker: None,
@@ -1588,6 +1653,106 @@ impl ToolBrokerService {
             ap.stop_run_proxy(run_id);
         }
         Ok(())
+    }
+
+    /// Revokes leases for `run_id`, cancels ModelBroker inference, cleans up slots,
+    /// stops the Run via `RunSupervisor` (reporting `OutcomeUnknown` if processes survive),
+    /// and emits `ToolBrokerEvent::LeaseRevoked`.
+    pub async fn revoke_and_stop_run(
+        &self,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<Option<StopOutcome>, ToolBrokerError> {
+        let rt_arc = self.get_run_arc(run_id)?;
+        let (already_stopped, sup_opt, mb_opt, has_pending_remote) = {
+            let mut rt = rt_arc
+                .lock()
+                .map_err(|_| ToolBrokerError::InvalidConfig("run mutex poisoned".into()))?;
+            rt.lease.revoked = true;
+            rt.lease.revoked_reason = Some(reason.to_string());
+            if rt.stop_triggered {
+                (true, None, None, false)
+            } else {
+                rt.intentional_stop = true;
+                rt.stop_triggered = true;
+                let pending_remote = rt
+                    .remote_side_effects
+                    .iter()
+                    .any(|r| r.status == RemoteSideEffectStatus::PendingVerification);
+                for slot in rt.slots.values_mut() {
+                    cleanup_slot_resources(slot);
+                }
+                rt.cancel_token.cancel();
+                (
+                    false,
+                    rt.supervisor.clone(),
+                    rt.model_broker.clone(),
+                    pending_remote,
+                )
+            }
+        };
+        if let Some(ap) = &self.artifact_proxy {
+            ap.stop_run_proxy(run_id);
+        }
+        if let Some(ep) = &self.egress_proxy {
+            ep.stop_run_proxy(run_id);
+        }
+        if let Some(bb) = &self.browser_bridge {
+            bb.cleanup_run(run_id);
+        }
+        if let Some(cu) = &self.computer_use {
+            cu.cleanup_run(run_id);
+        }
+        if already_stopped {
+            let outcome = rt_arc
+                .lock()
+                .ok()
+                .and_then(|rt| rt.last_stop_outcome.clone());
+            return Ok(outcome);
+        }
+        if let Some(mb) = mb_opt {
+            let _ = mb.cancel_run(run_id);
+        }
+        let stop_outcome = if let Some(sup) = sup_opt {
+            if has_pending_remote {
+                let _ = sup.set_external_side_effect_pending(run_id, true);
+            }
+            let sup_c = sup.clone();
+            let rid = run_id.to_string();
+            let res = tokio::task::spawn_blocking(move || sup_c.stop_run(&rid)).await;
+            match res {
+                Ok(Ok(outcome)) => {
+                    let stop_reason = sup.stop_reason(run_id);
+                    if let Ok(mut rt) = rt_arc.lock() {
+                        rt.last_stop_outcome = Some(outcome.clone());
+                        rt.last_stop_reason = stop_reason;
+                    }
+                    Some(outcome)
+                }
+                Ok(Err(e)) => {
+                    if let Ok(mut rt) = rt_arc.lock() {
+                        rt.last_stop_outcome = Some(StopOutcome::OutcomeUnknown);
+                        rt.last_stop_reason = Some(e.to_string());
+                    }
+                    Some(StopOutcome::OutcomeUnknown)
+                }
+                Err(e) => {
+                    if let Ok(mut rt) = rt_arc.lock() {
+                        rt.last_stop_outcome = Some(StopOutcome::OutcomeUnknown);
+                        rt.last_stop_reason = Some(e.to_string());
+                    }
+                    Some(StopOutcome::OutcomeUnknown)
+                }
+            }
+        } else {
+            None
+        };
+        self.emit_event(ToolBrokerEvent::LeaseRevoked {
+            run_id: run_id.to_string(),
+            reason: reason.to_string(),
+            stop_outcome: stop_outcome.clone(),
+        });
+        Ok(stop_outcome)
     }
 
     /// Forces immediate lease expiry for testing (moves monotonic deadline into the past).
@@ -1959,11 +2124,48 @@ impl ToolBrokerService {
         let mut backend_lines = BufReader::new(b_stdout).lines();
         let mut pending_methods: BTreeMap<String, String> = BTreeMap::new();
         let mut internal_reverify_ids: BTreeSet<String> = BTreeSet::new();
+        let mut pending_reverify_deadlines: BTreeMap<String, tokio::time::Instant> =
+            BTreeMap::new();
+        let mut timed_out_reverify_ids: BTreeSet<String> = BTreeSet::new();
         let mut in_flight_remote: BTreeMap<String, String> = BTreeMap::new();
 
         let bridge_drop_reason: Option<String> = loop {
+            let next_reverify_deadline = pending_reverify_deadlines.values().copied().min();
             tokio::select! {
                 _ = cancel_token.cancelled() => break None,
+                _ = async {
+                    if let Some(dl) = next_reverify_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let now = tokio::time::Instant::now();
+                    let expired_keys: Vec<String> = pending_reverify_deadlines
+                        .iter()
+                        .filter_map(|(k, dl)| if *dl <= now { Some(k.clone()) } else { None })
+                        .collect();
+                    if !expired_keys.is_empty() {
+                        for k in expired_keys {
+                            pending_reverify_deadlines.remove(&k);
+                            internal_reverify_ids.remove(&k);
+                            timed_out_reverify_ids.insert(k);
+                        }
+                        if let Ok(mut rt) = rt_arc.lock() {
+                            if let Some(slot) = rt.slots.get_mut(&slot_name) {
+                                slot.tools_listed = false;
+                                slot.reverify_invalidated = true;
+                                slot.reverify_pending = !internal_reverify_ids.is_empty();
+                            }
+                        }
+                        self.emit_event(ToolBrokerEvent::UnapprovedPayloadBlocked {
+                            run_id: run_id.clone(),
+                            slot_name: slot_name.clone(),
+                            target: "notifications/tools/list_changed".to_string(),
+                            reason: "tools/list re-verify probe timed out".to_string(),
+                        });
+                    }
+                }
                 client_line = shim_lines.next_line() => {
                     match client_line {
                         Ok(Some(line)) => {
@@ -2018,14 +2220,28 @@ impl ToolBrokerService {
                                     break None;
                                 }
 
-                                let reverify_blocked = rt_arc
+                                let (reverify_invalidated, reverify_pending, missing_approved_hash) = rt_arc
                                     .lock()
                                     .ok()
                                     .and_then(|g| {
-                                        g.slots.get(&slot_name).map(|s| s.reverify_invalidated)
+                                        g.slots.get(&slot_name).map(|s| {
+                                            (
+                                                s.reverify_invalidated,
+                                                s.reverify_pending,
+                                                s.requires_approved_tool_list_hash()
+                                                    && !s.has_approved_tool_list_hash(),
+                                            )
+                                        })
                                     })
-                                    .unwrap_or(false);
-                                if reverify_blocked {
+                                    .unwrap_or((false, false, false));
+                                if reverify_invalidated || reverify_pending || missing_approved_hash {
+                                    let deny_reason = if missing_approved_hash {
+                                        "market slot blocked: missing approved_tool_list_hash (fail-closed)"
+                                    } else if reverify_invalidated {
+                                        "slot invalidated by failed tools/list_changed re-verification"
+                                    } else {
+                                        "slot blocked while tools/list_changed re-verification is pending"
+                                    };
                                     if let Ok(mut rt) = rt_arc.lock() {
                                         if let Some(slot) = rt.slots.get_mut(&slot_name) {
                                             slot.tool_calls_denied += 1;
@@ -2035,8 +2251,7 @@ impl ToolBrokerService {
                                         run_id: run_id.clone(),
                                         slot_name: slot_name.clone(),
                                         tool_name,
-                                        reason: "slot invalidated by failed tools/list_changed re-verification"
-                                            .to_string(),
+                                        reason: deny_reason.to_string(),
                                     });
                                     if let Some(id_val) = msg.get("id") {
                                         let err_resp = json!({
@@ -2044,7 +2259,7 @@ impl ToolBrokerService {
                                             "id": id_val,
                                             "error": {
                                                 "code": -32002,
-                                                "message": "slot invalidated by failed tools/list_changed re-verification"
+                                                "message": deny_reason
                                             }
                                         });
                                         let _ = write_json_line(&mut shim_write, &err_resp).await;
@@ -2160,13 +2375,37 @@ impl ToolBrokerService {
                                 continue;
                             };
 
-                            // Block reverse server->CLI requests (`sampling/*`, `elicitation/*`, etc., 05 §2).
+                            // Handle reverse server->CLI requests:
+                            // - `roots/list`: answered directly by ToolBroker with authorized project roots ONLY (05 §2, M08).
+                            // - `sampling/*`, `elicitation/*`, and all others: blocked with -32601 and audited (05 §2).
                             if msg.get("method").is_some() && msg.get("id").is_some() {
                                 let rev_method = msg
                                     .get("method")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("unknown")
                                     .to_string();
+                                if rev_method == "roots/list" {
+                                    let roots = rt_arc
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.authorized_project_roots.clone())
+                                        .unwrap_or_default();
+                                    let roots_count = roots.len();
+                                    self.emit_event(ToolBrokerEvent::RootsListFiltered {
+                                        run_id: run_id.clone(),
+                                        slot_name: slot_name.clone(),
+                                        roots_count,
+                                    });
+                                    let ok_resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": msg.get("id").cloned().unwrap_or(Value::Null),
+                                        "result": {
+                                            "roots": roots
+                                        }
+                                    });
+                                    let _ = write_json_line(&mut b_stdin, &ok_resp).await;
+                                    continue;
+                                }
                                 self.emit_event(ToolBrokerEvent::ReverseRequestBlocked {
                                     run_id: run_id.clone(),
                                     slot_name: slot_name.clone(),
@@ -2184,13 +2423,23 @@ impl ToolBrokerService {
                                 continue;
                             }
 
-                            // Re-verify `tools/list` immediately upon `notifications/tools/list_changed` (05 §2, P2-61).
+                            // Re-verify `tools/list` immediately upon `notifications/tools/list_changed` (05 §2, P2-61, P2-68).
                             if msg.get("method").and_then(|v| v.as_str())
                                 == Some("notifications/tools/list_changed")
                                 && msg.get("id").is_none()
                             {
                                 let probe_id = format!("__rj_reverify_{}", Uuid::new_v4().simple());
-                                internal_reverify_ids.insert(json_id_key(&json!(probe_id)));
+                                let probe_key = json_id_key(&json!(probe_id));
+                                internal_reverify_ids.insert(probe_key.clone());
+                                pending_reverify_deadlines.insert(
+                                    probe_key,
+                                    tokio::time::Instant::now() + self.reverify_probe_timeout,
+                                );
+                                if let Ok(mut rt) = rt_arc.lock() {
+                                    if let Some(slot) = rt.slots.get_mut(&slot_name) {
+                                        slot.reverify_pending = true;
+                                    }
+                                }
                                 let probe_req = json!({
                                     "jsonrpc": "2.0",
                                     "id": probe_id,
@@ -2212,16 +2461,34 @@ impl ToolBrokerService {
                                     let k = json_id_key(id_val);
                                     in_flight_remote.remove(&k);
 
+                                    if timed_out_reverify_ids.remove(&k) {
+                                        continue;
+                                    }
+
                                     if internal_reverify_ids.remove(&k) {
+                                        pending_reverify_deadlines.remove(&k);
                                         if let Some(res_val) =
                                             msg.get("result").filter(|_| msg.get("error").is_none())
                                         {
                                             let actual_hash = hash_tools_list_result(res_val);
                                             let mismatch = rt_arc.lock().ok().and_then(|g| {
                                                 g.slots.get(&slot_name).and_then(|s| {
-                                                    s.approved_tool_list_hash
-                                                        .as_ref()
-                                                        .or(s.canonical_tool_list_hash.as_ref())
+                                                    if s.requires_approved_tool_list_hash()
+                                                        && !s.has_approved_tool_list_hash()
+                                                    {
+                                                        return Some(
+                                                            "missing_approved_tool_list_hash"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    let expected = if s.requires_approved_tool_list_hash() {
+                                                        s.approved_tool_list_hash.as_ref()
+                                                    } else {
+                                                        s.approved_tool_list_hash
+                                                            .as_ref()
+                                                            .or(s.canonical_tool_list_hash.as_ref())
+                                                    };
+                                                    expected
                                                         .filter(|exp| *exp != &actual_hash)
                                                         .cloned()
                                                 })
@@ -2232,6 +2499,8 @@ impl ToolBrokerService {
                                                     {
                                                         slot.tools_listed = false;
                                                         slot.reverify_invalidated = true;
+                                                        slot.reverify_pending =
+                                                            !internal_reverify_ids.is_empty();
                                                     }
                                                 }
                                                 self.emit_event(
@@ -2243,17 +2512,36 @@ impl ToolBrokerService {
                                                     },
                                                 );
                                             } else {
-                                                let notif = json!({
-                                                    "jsonrpc": "2.0",
-                                                    "method": "notifications/tools/list_changed"
-                                                });
-                                                if write_json_line(&mut shim_write, &notif)
-                                                    .await
-                                                    .is_err()
+                                                let already_invalidated = rt_arc
+                                                    .lock()
+                                                    .ok()
+                                                    .map(|mut rt| {
+                                                        if let Some(slot) =
+                                                            rt.slots.get_mut(&slot_name)
+                                                        {
+                                                            slot.reverify_pending =
+                                                                !internal_reverify_ids.is_empty();
+                                                            slot.reverify_invalidated
+                                                        } else {
+                                                            false
+                                                        }
+                                                    })
+                                                    .unwrap_or(false);
+                                                if !already_invalidated
+                                                    && internal_reverify_ids.is_empty()
                                                 {
-                                                    break Some(format!(
-                                                        "rj-mcp-shim IPC write failed for slot '{slot_name}'"
-                                                    ));
+                                                    let notif = json!({
+                                                        "jsonrpc": "2.0",
+                                                        "method": "notifications/tools/list_changed"
+                                                    });
+                                                    if write_json_line(&mut shim_write, &notif)
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break Some(format!(
+                                                            "rj-mcp-shim IPC write failed for slot '{slot_name}'"
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -2261,6 +2549,8 @@ impl ToolBrokerService {
                                                 if let Some(slot) = rt.slots.get_mut(&slot_name) {
                                                     slot.tools_listed = false;
                                                     slot.reverify_invalidated = true;
+                                                    slot.reverify_pending =
+                                                        !internal_reverify_ids.is_empty();
                                                 }
                                             }
                                             let err_detail = msg
@@ -2448,9 +2738,23 @@ impl ToolBrokerService {
                                                     let rt = rt_arc.lock().ok();
                                                     rt.and_then(|g| {
                                                         g.slots.get(&slot_name).and_then(|s| {
-                                                            s.approved_tool_list_hash
-                                                                .as_ref()
-                                                                .or(s.canonical_tool_list_hash.as_ref())
+                                                            if s.requires_approved_tool_list_hash()
+                                                                && !s.has_approved_tool_list_hash()
+                                                            {
+                                                                return Some(
+                                                                    "missing_approved_tool_list_hash"
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                            let expected =
+                                                                if s.requires_approved_tool_list_hash() {
+                                                                    s.approved_tool_list_hash.as_ref()
+                                                                } else {
+                                                                    s.approved_tool_list_hash
+                                                                        .as_ref()
+                                                                        .or(s.canonical_tool_list_hash.as_ref())
+                                                                };
+                                                            expected
                                                                 .filter(|exp| *exp != &actual_hash)
                                                                 .cloned()
                                                         })
@@ -3148,7 +3452,9 @@ fn event_run_id(ev: &ToolBrokerEvent) -> &str {
         | ToolBrokerEvent::ToolCallDenied { run_id, .. }
         | ToolBrokerEvent::HumanConfirmationRequired { run_id, .. }
         | ToolBrokerEvent::LeaseExpired { run_id, .. }
+        | ToolBrokerEvent::LeaseRevoked { run_id, .. }
         | ToolBrokerEvent::ReverseRequestBlocked { run_id, .. }
+        | ToolBrokerEvent::RootsListFiltered { run_id, .. }
         | ToolBrokerEvent::ToolListHashMismatch { run_id, .. }
         | ToolBrokerEvent::UnapprovedPayloadBlocked { run_id, .. }
         | ToolBrokerEvent::RemoteSideEffectPending { run_id, .. } => run_id,

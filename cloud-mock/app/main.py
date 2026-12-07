@@ -12,11 +12,13 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 
 from app.knowledge import KnowledgeMockStore
+from app.market import register_market_mock_routes
 from app.oidc import MockAccount, resolve_bearer_account
 from app.oidc import router as oidc_router
 
 app = FastAPI(title="RJDeskTop Cloud Mock", version="0.1.0")
 app.include_router(oidc_router)
+register_market_mock_routes(app)
 _KNOWLEDGE = KnowledgeMockStore()
 
 _ACCOUNT_PROJECTS: dict[str, list[dict[str, Any]]] = {
@@ -841,12 +843,17 @@ def upload_artifact(payload: dict[str, Any]) -> dict:
         return existing
 
     rec = {
+        "project_id": str(project_id),
         "artifact_id": str(artifact_id),
         "version": int(version),
         "verified_sha256": computed_sha,
     }
     _SHARED_ARTIFACTS[str(idempotency_key)] = rec
-    return rec
+    return {
+        "artifact_id": rec["artifact_id"],
+        "version": rec["version"],
+        "verified_sha256": rec["verified_sha256"],
+    }
 
 
 @app.post("/desktop/v1/acceptances")
@@ -857,12 +864,44 @@ def record_acceptance(payload: dict[str, Any] | None = None) -> dict:
             status_code=403,
             detail="agent_acceptance_forbidden: acceptance must bind to a human user (01 §4)",
         )
+    project_id = str(body.get("project_id", "")).strip()
+    artifact_id = str(body.get("artifact_id", "")).strip()
+    artifact_version = body.get("artifact_version")
     decision = body.get("decision", "accepted")
+    if not project_id or not artifact_id or artifact_version is None:
+        raise HTTPException(status_code=400, detail="missing_required_acceptance_fields")
     if decision not in {"accepted", "rejected"}:
         raise HTTPException(status_code=400, detail=f"invalid_decision: {decision}")
+    art_ver = int(artifact_version)
+    matched_art = next(
+        (
+            a
+            for a in _SHARED_ARTIFACTS.values()
+            if a.get("project_id", project_id) == project_id
+            and a.get("artifact_id") == artifact_id
+            and int(a.get("version", -1)) == art_ver
+        ),
+        None,
+    )
+    if matched_art is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"artifact_version_not_found: {artifact_id}@v{art_ver}",
+        )
+    supplied_sha = (
+        body.get("verified_sha256")
+        or body.get("artifact_sha256")
+        or body.get("content_sha256")
+    )
+    if (
+        supplied_sha is not None
+        and str(supplied_sha).strip().lower() != str(matched_art["verified_sha256"]).lower()
+    ):
+        raise HTTPException(status_code=409, detail="artifact_sha256_mismatch")
     rec = {
         "acceptance_id": f"acc-rec-{len(_ACCEPTANCES) + 1}",
         "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "verified_sha256": matched_art["verified_sha256"],
     }
     _ACCEPTANCES.append({**rec, **body})
     return rec
@@ -879,141 +918,3 @@ def list_releases() -> dict:
             }
         ]
     }
-
-
-@app.get("/desktop/v1/market/extensions")
-def market_extensions(
-    category: str | None = Query(None),
-    q: str | None = Query(None),
-) -> dict:
-    items = [
-        {
-            "extension_id": "ext-role-researcher",
-            "category": "role",
-            "name": "Market Researcher",
-            "description": "Read-only research role",
-            "latest_version": "1.0.0",
-            "origin": "preset",
-            "tags": ["research"],
-        },
-        {
-            "extension_id": "wt-bid-mutual-review",
-            "category": "workflow_template",
-            "name": "标书编写 + 独立审查互审交付",
-            "description": "标书编写师与标书审查师互审模板（仅引用角色 ID + 版本）",
-            "latest_version": "1.0.0",
-            "origin": "preset",
-            "tags": ["writing", "review"],
-        },
-        {
-            "extension_id": "wt-market-parallel-synth",
-            "category": "workflow_template",
-            "name": "市场调研 + 响应并行分析模板",
-            "description": "市场调研专家与技术响应并行分析模板",
-            "latest_version": "1.0.0",
-            "origin": "preset",
-            "tags": ["parallel", "research"],
-        },
-    ]
-    if category:
-        items = [i for i in items if i["category"] == category]
-    if q:
-        items = [i for i in items if q.lower() in i["name"].lower()]
-    return {"extensions": items}
-
-
-@app.post("/desktop/v1/market/submissions", status_code=201)
-def create_submission() -> dict:
-    return {"submission_id": "sub-1", "status": "draft"}
-
-
-@app.post("/desktop/v1/market/submissions/{id}/finalize")
-def finalize_submission(id: str) -> dict:
-    return {"submission_id": id, "status": "pending_review"}
-
-
-@app.post("/desktop/v1/market/submissions/{id}/withdraw")
-def withdraw_submission(id: str) -> dict:
-    return {"submission_id": id, "status": "submission_withdrawn"}
-
-
-@app.get("/desktop/v1/market/submissions/mine")
-def my_submissions() -> dict:
-    return {"submissions": []}
-
-
-@app.get("/desktop/v1/market/submissions/{id}/check-reports")
-def author_check_reports(id: str) -> dict:
-    return {"submission_id": id, "passed": True, "findings": []}
-
-
-@app.post("/desktop/v1/market/extensions/{id}/versions", status_code=201)
-def submit_new_version(id: str) -> dict:
-    return {"extension_id": id, "submission_id": "sub-2", "status": "draft"}
-
-
-@app.get("/desktop/v1/market/extensions/{id}/versions/{version}/download")
-def download_extension_version(id: str, version: str) -> dict:
-    return {"extension_id": id, "version": version, "sha256": "mock-sha256"}
-
-
-@app.post("/desktop/v1/market/versions/{id}/withdrawal-requests")
-def request_version_withdrawal(id: str) -> dict:
-    return {"version_id": id, "status": "withdrawal_requested"}
-
-
-@app.get("/desktop/v1/market/revocations")
-def list_revocations(cursor: str | None = Query(None)) -> dict:
-    return {"cursor": cursor or "0", "next_cursor": "1", "events": []}
-
-
-@app.post("/desktop/v1/tool-leases/sync")
-def sync_tool_leases(payload: dict[str, Any]) -> dict:
-    return {"run_id": payload.get("run_id", "run-1"), "ttl_seconds": 300, "revoked": []}
-
-
-@app.get("/admin/v1/market/submissions")
-def admin_list_submissions(status: str | None = Query(None)) -> dict:
-    return {"status_filter": status, "submissions": []}
-
-
-@app.get("/admin/v1/market/submissions/{id}/check-reports")
-def admin_check_reports(id: str) -> dict:
-    return {"submission_id": id, "passed": True, "findings": []}
-
-
-@app.post("/admin/v1/market/submissions/{id}/decision")
-def admin_submission_decision(id: str) -> dict:
-    return {"submission_id": id, "status": "published"}
-
-
-@app.post("/admin/v1/market/submissions/{id}/publish-retry")
-def admin_publish_retry(id: str) -> dict:
-    return {"submission_id": id, "status": "published"}
-
-
-@app.post("/admin/v1/market/versions/{id}/withdraw")
-def admin_withdraw_version(id: str) -> dict:
-    return {"version_id": id, "status": "withdrawn"}
-
-
-@app.post("/admin/v1/market/versions/{id}/revoke")
-def admin_revoke_version(id: str) -> dict:
-    return {"version_id": id, "status": "revoked"}
-
-
-@app.post("/admin/v1/market/versions/{id}/visibility-changes")
-def admin_create_visibility_change(id: str, payload: dict[str, Any]) -> dict:
-    if payload.get("mixed"):
-        raise HTTPException(status_code=400, detail="mixed_shrink_and_expand_forbidden")
-    return {"version_id": id, "status": "pending_review"}
-
-
-@app.get("/admin/v1/market/visibility-changes")
-def admin_list_visibility_changes(status: str | None = Query(None)) -> dict:
-    return {"status_filter": status, "visibility_changes": []}
-
-
-@app.post("/admin/v1/market/visibility-changes/{id}/decision")
-def admin_visibility_decision(id: str) -> dict:
-    return {"visibility_change_id": id, "status": "approved"}

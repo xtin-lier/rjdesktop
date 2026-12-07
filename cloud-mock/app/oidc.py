@@ -44,6 +44,12 @@ MOCK_ACCOUNTS: dict[str, MockAccount] = {
         display_name="ReadOnly Researcher",
         capabilities=("knowledge.read",),
     ),
+    "acc-admin-1": MockAccount(
+        user_id="user-admin-1",
+        account_id="acc-admin-1",
+        display_name="Independent Market Reviewer",
+        capabilities=("knowledge.read", "knowledge.source_snippet.read", "market.review", "market.revoke", "admin.mode_config"),
+    ),
 }
 
 # In-memory authorization code & token stores for local development only.

@@ -90,6 +90,13 @@ pub struct ToolBrokerRunConfig {
     pub lease_ttl_secs: u64,
 }
 
+/// Authorized project root entry exposed to `roots/list` MCP queries (05 §2, M08).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthorizedProjectRoot {
+    pub uri: String,
+    pub name: String,
+}
+
 /// Prepared shim launch info returned to `AgentAdapter` (contains only endpoint + nonce file path,
 /// never the nonce secret value or backend command/credentials).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,10 +219,20 @@ pub enum ToolBrokerEvent {
         run_id: String,
         stop_outcome: Option<StopOutcome>,
     },
+    LeaseRevoked {
+        run_id: String,
+        reason: String,
+        stop_outcome: Option<StopOutcome>,
+    },
     ReverseRequestBlocked {
         run_id: String,
         slot_name: String,
         method: String,
+    },
+    RootsListFiltered {
+        run_id: String,
+        slot_name: String,
+        roots_count: usize,
     },
     ToolListHashMismatch {
         run_id: String,
