@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "matrix_version": "2026.12.07-step36",
+  "notes": "Per-platform CLI capability & Stage C verification matrix (P2-72, 06 §6.3, §7.2, C1 §3). Clean-machine entries remain provisional until Step 38 platform testing completes; override files can disable any failed combination without recompiling.",
+  "targets": {
+    "macos-arm64": {
+      "codex_os_sandbox_verified": true,
+      "codex_writable_dev_ops_admitted": true,
+      "opencode_writable_dev_ops_admitted": true,
+      "hermes_writable_dev_ops_admitted": false,
+      "codex_stage_c_passed": true,
+      "opencode_stage_c_passed": true,
+      "hermes_stage_c_passed": true,
+      "stage_c_block_reasons": {},
+      "sandbox_mechanism": "macos_seatbelt",
+      "verification_status": "provisional_pending_step38_clean_machine"
+    },
+    "macos-x86_64": {
+      "codex_os_sandbox_verified": true,
+      "codex_writable_dev_ops_admitted": true,
+      "opencode_writable_dev_ops_admitted": true,
+      "hermes_writable_dev_ops_admitted": false,
+      "codex_stage_c_passed": true,
+      "opencode_stage_c_passed": true,
+      "hermes_stage_c_passed": true,
+      "stage_c_block_reasons": {},
+      "sandbox_mechanism": "macos_seatbelt",
+      "verification_status": "provisional_pending_step38_clean_machine"
+    },
+    "windows-x64": {
+      "codex_os_sandbox_verified": true,
+      "codex_writable_dev_ops_admitted": true,
+      "opencode_writable_dev_ops_admitted": true,
+      "hermes_writable_dev_ops_admitted": false,
+      "codex_stage_c_passed": true,
+      "opencode_stage_c_passed": true,
+      "hermes_stage_c_passed": true,
+      "stage_c_block_reasons": {},
+      "sandbox_mechanism": "windows_restricted_token",
+      "verification_status": "provisional_pending_step38_clean_machine"
+    },
+    "linux-x86_64": {
+      "codex_os_sandbox_verified": true,
+      "codex_writable_dev_ops_admitted": true,
+      "opencode_writable_dev_ops_admitted": true,
+      "hermes_writable_dev_ops_admitted": false,
+      "codex_stage_c_passed": true,
+      "opencode_stage_c_passed": true,
+      "hermes_stage_c_passed": true,
+      "stage_c_block_reasons": {},
+      "sandbox_mechanism": "linux_bubblewrap",
+      "verification_status": "c1_docker_verified"
+    }
+  }
+}

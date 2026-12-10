@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rjdesktop.local/contracts/runtime-manifest.schema.json",
+  "title": "RJDeskTop Runtime Manifest",
+  "description": "Machine-readable manifest pinning versions, upstream URLs, SHA-256 digests, SPDX licenses, and bundled installation paths across macos-arm64, macos-x86_64, and windows-x64.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "manifest_version",
+    "generated_at",
+    "components"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "manifest_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "components": {
+      "type": "array",
+      "minItems": 10,
+      "items": {
+        "$ref": "#/$defs/component"
+      }
+    }
+  },
+  "$defs": {
+    "platformSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "source_url",
+        "sha256",
+        "license",
+        "install_path",
+        "entrypoint",
+        "verify_mode"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1
+        },
+        "install_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*\\.\\.).+"
+        },
+        "entrypoint": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?!/)(?!.*\\.\\.).+"
+        },
+        "verify_mode": {
+          "type": "string",
+          "enum": [
+            "file_sha256",
+            "bundle_tree"
+          ]
+        },
+        "wrapper_source_url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "wrapper_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "display_name",
+        "required",
+        "targets"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": [
+            "codex",
+            "opencode",
+            "hermes",
+            "python",
+            "hermes_closure",
+            "node",
+            "opencode_plugin_deps",
+            "chromium",
+            "pdf_font",
+            "git"
+          ]
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "targets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "macos-arm64",
+            "macos-x86_64",
+            "windows-x64"
+          ],
+          "properties": {
+            "macos-arm64": {
+              "$ref": "#/$defs/platformSpec"
+            },
+            "macos-x86_64": {
+              "$ref": "#/$defs/platformSpec"
+            },
+            "windows-x64": {
+              "$ref": "#/$defs/platformSpec"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,158 @@
+/* RJDeskTop Shared Design System Tokens (v2.1)
+ * Used by both apps/desktop (Step 37a) and apps/admin (Step 37f).
+ * Source of truth: prototypes/phase-b-v2.1/styles.css & README.md
+ */
+:root {
+  color-scheme: light;
+  --font: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+
+  /* Type scale (px) */
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-body: 13px;
+  --fs-lead: 14px;
+  --fs-h3: 13.5px;
+  --fs-h2: 15px;
+  --fs-h1: 18px;
+  --fs-display: 22px;
+
+  /* Spacing scale (4px base) */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+
+  /* Neutral surfaces & text (Light) */
+  --bg: #ffffff;
+  --bg-side: #f7f7f8;
+  --surface: #ffffff;
+  --surface-2: #f9f9fa;
+  --sunken: #f3f3f5;
+  --hover: rgba(24, 24, 27, 0.045);
+  --active: rgba(24, 24, 27, 0.075);
+  --line: #ececef;
+  --line-strong: #dcdce1;
+  --text: #18181b;
+  --text-2: #52525b;
+  --text-3: #6a6a73;
+
+  /* Accent & focus ring */
+  --accent: #3e5bd8;
+  --accent-hover: #3550c4;
+  --accent-soft: #eef1fc;
+  --accent-text: #ffffff;
+  --ring: rgba(62, 91, 216, 0.35);
+
+  /* Semantic statuses */
+  --ok: #1d7a5a;
+  --ok-soft: #ebf6f1;
+  --warn: #9a5700;
+  --warn-soft: #fcf4e6;
+  --bad: #c4312f;
+  --bad-soft: #fcefee;
+  --info: #2a62b8;
+  --info-soft: #edf3fb;
+
+  /* CLI identity colors */
+  --a-hermes: #7357c9;
+  --a-opencode: #1f8060;
+  --a-claude: #a9562a;
+  --a-codex: #3f4652;
+  --a-agy: #3b6fd1;
+  --agbg-hermes: #6a4fc0;
+  --agbg-opencode: #1c7656;
+  --agbg-claude: #a9562a;
+  --agbg-codex: #3f4652;
+  --agbg-agy: #3463c2;
+
+  /* Radii & elevation */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r: 8px;
+  --r-lg: 10px;
+  --r-xl: 14px;
+  --shadow: 0 1px 2px rgba(24, 24, 27, 0.05);
+  --shadow-pop: 0 0 0 1px rgba(24, 24, 27, 0.06), 0 8px 24px rgba(24, 24, 27, 0.12);
+  --shadow-lg: 0 0 0 1px rgba(24, 24, 27, 0.06), 0 24px 60px rgba(24, 24, 27, 0.2);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #131315;
+    --bg-side: #0e0e10;
+    --surface: #131315;
+    --surface-2: #19191c;
+    --sunken: #0f0f11;
+    --hover: rgba(255, 255, 255, 0.05);
+    --active: rgba(255, 255, 255, 0.085);
+    --line: #232327;
+    --line-strong: #313137;
+    --text: #ededef;
+    --text-2: #a8a8b1;
+    --text-3: #8a8a94;
+    --accent: #7590f0;
+    --accent-hover: #8aa1f3;
+    --accent-soft: #1b2140;
+    --accent-text: #0c0f1d;
+    --ring: rgba(117, 144, 240, 0.4);
+    --ok: #4fbf8f;
+    --ok-soft: #13261e;
+    --warn: #dca253;
+    --warn-soft: #2a2010;
+    --bad: #ef7d74;
+    --bad-soft: #2c1615;
+    --info: #79a6e6;
+    --info-soft: #141f30;
+    --a-hermes: #a38cf0;
+    --a-opencode: #4fbf8f;
+    --a-claude: #e0905f;
+    --a-codex: #a7afbd;
+    --a-agy: #7aa2ee;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 10px 30px rgba(0, 0, 0, 0.55);
+    --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 24px 70px rgba(0, 0, 0, 0.7);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #131315;
+  --bg-side: #0e0e10;
+  --surface: #131315;
+  --surface-2: #19191c;
+  --sunken: #0f0f11;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active: rgba(255, 255, 255, 0.085);
+  --line: #232327;
+  --line-strong: #313137;
+  --text: #ededef;
+  --text-2: #a8a8b1;
+  --text-3: #8a8a94;
+  --accent: #7590f0;
+  --accent-hover: #8aa1f3;
+  --accent-soft: #1b2140;
+  --accent-text: #0c0f1d;
+  --ring: rgba(117, 144, 240, 0.4);
+  --ok: #4fbf8f;
+  --ok-soft: #13261e;
+  --warn: #dca253;
+  --warn-soft: #2a2010;
+  --bad: #ef7d74;
+  --bad-soft: #2c1615;
+  --info: #79a6e6;
+  --info-soft: #141f30;
+  --a-hermes: #a38cf0;
+  --a-opencode: #4fbf8f;
+  --a-claude: #e0905f;
+  --a-codex: #a7afbd;
+  --a-agy: #7aa2ee;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 10px 30px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 24px 70px rgba(0, 0, 0, 0.7);
+}

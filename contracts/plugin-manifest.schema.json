@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rjdesktop.local/contracts/plugin-manifest.schema.json",
+  "title": "RJDeskTop Pure Declarative Plugin Manifest (05 §2 P1-P8)",
+  "description": "Single authoritative whitelist schema shared by cloud static checks and the desktop declarative plugin loader. Rejects unknown fields, forbidden execution/egress permissions, executable entries/files, and active web payloads.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "extension_id",
+    "category",
+    "version",
+    "license_spdx",
+    "declaration_format_version",
+    "permissions"
+  ],
+  "x-supported-declaration-versions": ["1.0.0"],
+  "x-supported-host-version-range": {
+    "min": "0.1.0",
+    "max": "0.99.0"
+  },
+  "x-forbidden-top-level-keys": [
+    "entrypoint",
+    "main",
+    "bin",
+    "scripts",
+    "tools",
+    "tool_list_hash",
+    "stdio_command",
+    "stdio_args",
+    "remote_url",
+    "transport",
+    "wasm",
+    "native_binary",
+    "install_script",
+    "postinstall",
+    "runtime_closure",
+    "executable",
+    "hooks",
+    "ipc_handlers",
+    "custom_protocol",
+    "html",
+    "raw_html",
+    "css",
+    "arbitrary_css",
+    "eval",
+    "expression",
+    "$ref",
+    "$dynamicRef"
+  ],
+  "x-forbidden-permission-keys": [
+    "network",
+    "file_write",
+    "shell",
+    "browser",
+    "computer_use",
+    "ipc",
+    "exec",
+    "spawn",
+    "command_exec",
+    "capabilities",
+    "max_capabilities",
+    "requested_capabilities",
+    "human_approval_actions",
+    "mcp_whitelist",
+    "credential_slots"
+  ],
+  "x-forbidden-capability-tokens": [
+    "network",
+    "external.send",
+    "web.search",
+    "browser",
+    "computer_use",
+    "file_write",
+    "shell",
+    "exec",
+    "ipc",
+    "repository.checkout",
+    "repository.write",
+    "environment.deploy",
+    "knowledge.source_snippet.read"
+  ],
+  "x-allowed-asset-extensions": [".png", ".jpg", ".jpeg", ".webp", ".md", ".json"],
+  "x-forbidden-archive-extensions": [
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".pyc", ".pyo",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd", ".vbs",
+    ".wasm", ".exe", ".dll", ".so", ".dylib", ".bin", ".app", ".msi", ".dmg", ".pkg",
+    ".html", ".htm", ".svg", ".xhtml", ".css", ".php", ".rb", ".pl"
+  ],
+  "properties": {
+    "extension_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "category": { "type": "string", "const": "plugin" },
+    "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "license_spdx": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "declaration_format_version": { "type": "string", "enum": ["1.0.0"] },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "description": { "type": "string", "maxLength": 2000 },
+    "origin": { "type": "string", "enum": ["preset", "user_submitted"] },
+    "tags": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string", "minLength": 1, "maxLength": 48 }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_host_version": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "max_host_version": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "macos-arm64",
+              "macos-x86_64",
+              "windows-x64",
+              "linux-x86_64",
+              "darwin-aarch64",
+              "darwin-x86_64",
+              "windows-x86_64"
+            ]
+          }
+        },
+        "webview_features": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "enum": ["css_variables", "static_png", "static_webp", "readonly_table"]
+          }
+        },
+        "requires_clis": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["hermes", "opencode", "codex"] }
+        },
+        "requires_model_capabilities": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["display_capabilities", "readonly_data_views"],
+      "properties": {
+        "display_capabilities": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "enum": [
+              "markdown_doc",
+              "theme_tokens",
+              "layout_panel",
+              "readonly_data_view",
+              "static_asset"
+            ]
+          }
+        },
+        "readonly_data_views": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "enum": [
+              "project_summary",
+              "task_status_list",
+              "artifact_metadata_list",
+              "knowledge_overview_summary"
+            ]
+          }
+        },
+        "include_body_views": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "enum": ["task_status_list", "artifact_metadata_list"]
+          }
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accent_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "badge_color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "surface_tone": { "type": "string", "enum": ["light", "neutral", "slate"] },
+        "density": { "type": "string", "enum": ["compact", "comfortable", "spacious"] }
+      }
+    },
+    "layout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "placement", "sections"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "placement": {
+          "type": "string",
+          "enum": ["sidebar_panel", "workspace_card", "status_badge"]
+        },
+        "sections": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "component_type"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "component_type": {
+                "type": "string",
+                "enum": [
+                  "heading",
+                  "markdown_card",
+                  "key_value_list",
+                  "status_badge",
+                  "data_table",
+                  "static_image"
+                ]
+              },
+              "title": { "type": "string", "maxLength": 128 },
+              "data_view": {
+                "type": "string",
+                "enum": [
+                  "project_summary",
+                  "task_status_list",
+                  "artifact_metadata_list",
+                  "knowledge_overview_summary"
+                ]
+              },
+              "asset_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "props": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "text": { "type": "string", "maxLength": 8000 },
+                  "level": { "type": "integer", "enum": [1, 2, 3, 4] },
+                  "badge_label": { "type": "string", "maxLength": 64 },
+                  "badge_tone": { "type": "string", "enum": ["info", "ok", "warn"] },
+                  "columns": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": { "type": "string", "maxLength": 48 }
+                  },
+                  "items": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["label", "value"],
+                      "properties": {
+                        "label": { "type": "string", "maxLength": 64 },
+                        "value": { "type": "string", "maxLength": 256 }
+                      }
+                    }
+                  },
+                  "alt": { "type": "string", "maxLength": 256 },
+                  "max_width_px": { "type": "integer", "minimum": 16, "maximum": 1024 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "markdown_docs": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "content"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "content": { "type": "string", "maxLength": 32000 }
+        }
+      }
+    },
+    "static_assets": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "path", "media_type", "sha256"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "path": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/webp",
+              "text/markdown",
+              "application/json"
+            ]
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["extension_id", "version"],
+        "properties": {
+          "extension_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "extension_version_id": { "type": "string", "maxLength": 128 },
+          "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "content_sha256": { "type": "string", "maxLength": 64 },
+          "category": { "type": "string", "enum": ["skill", "mcp"] }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1465 @@
+openapi: 3.1.0
+info:
+  title: RJDeskTop Control Plane & Marketplace API
+  version: 0.1.0-draft
+  description: >
+    Proposed contract single source of truth for RJDeskTop desktop client,
+    cloud-mock, and cloud backend. Covers 01 §10, 05 §5, and 06 §5.3 / §9.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local cloud-mock development server
+  - url: https://{server}:18443/api
+    description: Cloud gateway (HTTPS via port 18443)
+    variables:
+      server:
+        default: localhost
+
+security:
+  - bearerAuth: []
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+
+    ExtensionCategory:
+      type: string
+      enum: [skill, mcp, plugin, role, workflow_template]
+
+    ApprovalMode:
+      type: string
+      enum: [manual, auto, full_access]
+
+    CliEngine:
+      type: string
+      enum: [codex, opencode, hermes]
+
+    GitLabInstanceMeta:
+      type: object
+      required: [gitlab_instance_id, canonical_https_host]
+      properties:
+        gitlab_instance_id:
+          type: string
+        canonical_https_host:
+          type: string
+        port:
+          type: integer
+          default: 443
+
+    BootstrapResponse:
+      type: object
+      required: [user_id, account_id, capabilities, server_time, min_client_version, gitlab_instances]
+      properties:
+        user_id:
+          type: string
+        account_id:
+          type: string
+        display_name:
+          type: string
+        is_admin:
+          type: boolean
+        capabilities:
+          type: array
+          items:
+            type: string
+        server_time:
+          type: string
+          format: date-time
+        min_client_version:
+          type: string
+        gitlab_instances:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitLabInstanceMeta"
+
+    ProjectItem:
+      type: object
+      required: [project_id, name, capabilities, approval_mode_ceiling, external_network_enabled]
+      properties:
+        project_id:
+          type: string
+        name:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        approval_mode_ceiling:
+          $ref: "#/components/schemas/ApprovalMode"
+        external_network_enabled:
+          type: boolean
+        gitlab_instance_id:
+          type: string
+          nullable: true
+        canonical_repo_https_url:
+          type: string
+          nullable: true
+
+    ModeRoleAssignment:
+      type: object
+      required: [role_id, role_version_id, cli, model_id, available]
+      properties:
+        role_id:
+          type: string
+        role_version_id:
+          type: string
+        role_name:
+          type: string
+        cli:
+          $ref: "#/components/schemas/CliEngine"
+        model_id:
+          type: string
+        available:
+          type: boolean
+        unavailable_reason:
+          type: string
+          nullable: true
+
+    ModeConfigResponse:
+      type: object
+      required: [project_id, mode_config_revision, modes]
+      properties:
+        project_id:
+          type: string
+        mode_config_revision:
+          type: string
+        modes:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/ModeRoleAssignment"
+
+    PutModeConfigRequest:
+      type: object
+      required: [project_id, base_revision, modes]
+      properties:
+        project_id:
+          type: string
+        base_revision:
+          type: string
+        modes:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/ModeRoleAssignment"
+
+    RunAuthorizeRequest:
+      type: object
+      required: [project_id, task_id, mode, mode_config_revision, cli, model_id, approval_mode]
+      properties:
+        project_id:
+          type: string
+        task_id:
+          type: string
+        mode:
+          type: string
+        mode_config_revision:
+          type: string
+          description: Frozen mode_config_revision for this task (first Run must match current project revision; subsequent Runs must match frozen revision).
+        role_source:
+          type: string
+          enum: [builtin, market, local_personal]
+          nullable: true
+        role_version_id:
+          type: string
+          nullable: true
+        local_role_hash:
+          type: string
+          nullable: true
+        requires_os_sandbox:
+          type: boolean
+          default: false
+        cli:
+          $ref: "#/components/schemas/CliEngine"
+        model_id:
+          type: string
+        workflow_template_version_id:
+          type: string
+          nullable: true
+        approval_mode:
+          $ref: "#/components/schemas/ApprovalMode"
+        requested_capabilities:
+          type: array
+          items:
+            type: string
+        is_research_class:
+          type: boolean
+          description: Informational client hint only; server strictly computes research-class status from registered role definitions (P2-74).
+
+    RunAuthorizeResponse:
+      type: object
+      required: [run_id, run_inference_token, expires_at, catalog_revision, policy_revision, granted_capabilities]
+      properties:
+        run_id:
+          type: string
+        run_inference_token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        catalog_revision:
+          type: string
+        policy_revision:
+          type: string
+        granted_capabilities:
+          type: array
+          items:
+            type: string
+
+    KnowledgeSearchRequest:
+      type: object
+      required: [project_id, query]
+      properties:
+        project_id:
+          type: string
+        knowledge_snapshot_id:
+          type: string
+          nullable: true
+        evidence_types:
+          type: array
+          items:
+            type: string
+        query:
+          type: string
+        limit:
+          type: integer
+          default: 10
+        cursor:
+          type: string
+          nullable: true
+          description: Opaque keyset pagination cursor returned by a previous search response (next_cursor).
+
+    KnowledgeSnippetRequest:
+      type: object
+      required: [project_id, knowledge_snapshot_id, evidence_id, purpose]
+      properties:
+        project_id:
+          type: string
+        knowledge_snapshot_id:
+          type: string
+        evidence_id:
+          type: string
+        purpose:
+          type: string
+
+    GraphQueryRequest:
+      type: object
+      required: [project_id, template_id]
+      properties:
+        project_id:
+          type: string
+        template_id:
+          type: string
+        params:
+          type: object
+          additionalProperties: true
+        max_depth:
+          type: integer
+          default: 2
+        max_rows:
+          type: integer
+          default: 50
+
+    CheckoutGrantRequest:
+      type: object
+      required: [project_id, run_id, gitlab_instance_id, canonical_repo_https_url, ref, action]
+      properties:
+        project_id:
+          type: string
+        run_id:
+          type: string
+        gitlab_instance_id:
+          type: string
+        canonical_repo_https_url:
+          type: string
+        ref:
+          type: string
+        action:
+          type: string
+          enum: [checkout, write]
+
+    ArtifactUploadRequest:
+      type: object
+      required: [project_id, task_id, artifact_id, version, content_sha256, content_base64, idempotency_key]
+      properties:
+        project_id:
+          type: string
+        task_id:
+          type: string
+        artifact_id:
+          type: string
+        version:
+          type: integer
+        content_sha256:
+          type: string
+        content_base64:
+          type: string
+          description: Base64-encoded immutable artifact payload bytes for server-side SHA-256 recomputation and storage (P2-74).
+        content_type:
+          type: string
+          default: application/json
+        title:
+          type: string
+          nullable: true
+        kind:
+          type: string
+          nullable: true
+        idempotency_key:
+          type: string
+
+    AcceptanceRequest:
+      type: object
+      required: [project_id, artifact_id, artifact_version, decision]
+      properties:
+        project_id:
+          type: string
+        artifact_id:
+          type: string
+        artifact_version:
+          type: integer
+        verified_sha256:
+          type: string
+          nullable: true
+        decision:
+          type: string
+          enum: [accepted, rejected]
+        comment:
+          type: string
+          nullable: true
+
+    ExtensionSummary:
+      type: object
+      required: [extension_id, category, name, description, latest_version, origin]
+      properties:
+        extension_id:
+          type: string
+        category:
+          $ref: "#/components/schemas/ExtensionCategory"
+        name:
+          type: string
+        description:
+          type: string
+        latest_version:
+          type: string
+        origin:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+
+    SubmissionCreateRequest:
+      type: object
+      required: [category, name, version, content_sha256, manifest]
+      properties:
+        category:
+          $ref: "#/components/schemas/ExtensionCategory"
+        name:
+          type: string
+        description:
+          type: string
+        version:
+          type: string
+        content_sha256:
+          type: string
+        origin:
+          type: string
+          enum: [preset, official, user_submitted, ai_generated_local]
+          default: user_submitted
+        license_spdx:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        package_base64:
+          type: string
+          nullable: true
+          description: Optional base64-encoded zip/tar.gz/text bundle bytes verified against content_sha256 and statically scanned in quarantine.
+        target_scope:
+          type: object
+          additionalProperties: true
+        dependencies:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        tool_list_hash:
+          type: string
+          nullable: true
+        manifest:
+          type: object
+          additionalProperties: true
+
+    DecisionRequest:
+      type: object
+      required: [decision, expected_candidate_hash, concurrency_version]
+      properties:
+        decision:
+          type: string
+          enum: [approved, request_changes, rejected]
+        expected_candidate_hash:
+          type: string
+        concurrency_version:
+          type: integer
+        reason:
+          type: string
+          nullable: true
+
+    VisibilityChangeRequest:
+      type: object
+      required: [base_visibility_revision, version_hash, to_scope]
+      properties:
+        base_visibility_revision:
+          type: integer
+        version_hash:
+          type: string
+        to_scope:
+          type: object
+          additionalProperties: true
+
+    ToolLeaseSyncRequest:
+      type: object
+      required: [project_id, run_id, bindings]
+      properties:
+        project_id:
+          type: string
+        run_id:
+          type: string
+        bindings:
+          type: array
+          items:
+            type: object
+            required: [extension_id, version, tool_list_hash]
+            properties:
+              extension_id:
+                type: string
+              version:
+                type: string
+              tool_list_hash:
+                type: string
+    RevocationEventType:
+      type: string
+      enum:
+        - version_revoked
+        - dependency_revoked_cascade
+        - visibility_shrunk
+        - version_withdrawn
+    MarketRevocationEvent:
+      type: object
+      required: [event_id, event_type, extension_id, extension_version_id]
+      properties:
+        event_id:
+          type: integer
+        event_type:
+          $ref: "#/components/schemas/RevocationEventType"
+        extension_id:
+          type: string
+        extension_version_id:
+          type: string
+        affected_version_ids:
+          type: array
+          items: { type: string }
+        affected_scope:
+          type: object
+          additionalProperties: true
+        affected_run_ids:
+          type: array
+          items: { type: string }
+        reason:
+          type: string
+        created_at:
+          type: string
+          nullable: true
+    MarketInstallationBindingRequest:
+      type: object
+      required: [project_id, extension_id, version]
+      properties:
+        project_id:
+          type: string
+        extension_id:
+          type: string
+        version:
+          type: string
+    UsageMonthByModelItem:
+      type: object
+      required: [model_id, provider_name, input_tokens, output_tokens, total_tokens]
+      properties:
+        model_id:
+          type: string
+        provider_name:
+          type: string
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+    UsageMonthByProjectItem:
+      type: object
+      required: [project_id, project_name, total_tokens]
+      properties:
+        project_id:
+          type: string
+        project_name:
+          type: string
+        total_tokens:
+          type: integer
+    UsageUserSummary:
+      type: object
+      required:
+        - account_id
+        - employee_no
+        - display_name
+        - status
+        - today_tokens
+        - week_tokens
+        - month_tokens
+        - total_tokens
+        - month_runs
+        - month_by_model
+        - month_by_project
+      properties:
+        account_id:
+          type: string
+        employee_no:
+          type: string
+        display_name:
+          type: string
+        status:
+          type: string
+        today_tokens:
+          type: integer
+        week_tokens:
+          type: integer
+        month_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        month_runs:
+          type: integer
+        month_by_model:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageMonthByModelItem"
+        month_by_project:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageMonthByProjectItem"
+    UsageSummaryResponse:
+      type: object
+      required: [timezone, week_starts_on, project_id, totals, users]
+      properties:
+        timezone:
+          type: string
+        week_starts_on:
+          type: string
+        project_id:
+          type: string
+        totals:
+          type: object
+          required: [today_tokens, week_tokens, month_tokens, total_tokens]
+          properties:
+            today_tokens:
+              type: integer
+            week_tokens:
+              type: integer
+            month_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageUserSummary"
+
+paths:
+  /desktop/v1/bootstrap:
+    get:
+      summary: Bootstrap identity, capabilities, server time, and GitLab metadata
+      responses:
+        "200":
+          description: Bootstrap metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BootstrapResponse"
+
+  /desktop/v1/projects:
+    get:
+      summary: List authorized projects and registered GitLab metadata
+      responses:
+        "200":
+          description: Authorized projects
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProjectItem"
+
+  /desktop/v1/models:
+    get:
+      summary: Model catalog (admin and diagnostic only per 06 §5.3)
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+        - name: agent_id
+          in: query
+          schema: { type: string }
+        - name: mode
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Model catalog with revision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [catalog_revision, models]
+                properties:
+                  catalog_revision: { type: string }
+                  models:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+
+  /desktop/v1/mode-config:
+    get:
+      summary: Fetch project mode/role/CLI/model configuration (06 §5.3)
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Mode configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModeConfigResponse"
+
+  /admin/v1/mode-config:
+    put:
+      summary: Update project mode configuration (admin, optimistic concurrency)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutModeConfigRequest"
+      responses:
+        "200":
+          description: Updated mode configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModeConfigResponse"
+
+  /desktop/v1/runs/authorize:
+    post:
+      summary: Authorize a Run and issue short-lived run_inference_token (01 §10 + 06 §5.3)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunAuthorizeRequest"
+      responses:
+        "200":
+          description: Run authorization granted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunAuthorizeResponse"
+
+  /desktop/v1/knowledge/status:
+    get:
+      summary: Get project knowledge index status, pinned snapshot metadata, and quota summary
+      parameters:
+        - name: project_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: knowledge_snapshot_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Knowledge status and quota summary
+
+  /desktop/v1/knowledge/search:
+    post:
+      summary: Search project knowledge with per-call ACL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KnowledgeSearchRequest"
+      responses:
+        "200":
+          description: Search results
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hits]
+                properties:
+                  hits:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                      properties:
+                        layer:
+                          type: string
+                          enum: [project, product]
+                          description: Snapshot layer owning this evidence (project or shared product).
+                        product_index_id:
+                          type: string
+                          nullable: true
+                          description: Referenced shared product index ID when layer is product.
+                        module_dir:
+                          type: string
+                          description: Matched product module directory relative to repo root (empty when repo root).
+                  next_cursor:
+                    type: string
+                    nullable: true
+                  has_more:
+                    type: boolean
+                  total_hits:
+                    type: integer
+                  total_is_approx:
+                    type: boolean
+                  type_counts:
+                    type: object
+                    additionalProperties:
+                      type: integer
+                  overview_grouped:
+                    type: boolean
+
+  /desktop/v1/knowledge/snippets:
+    post:
+      summary: Fetch authorized source snippet with rolling 30-day quota ledger
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KnowledgeSnippetRequest"
+      responses:
+        "200":
+          description: Snippet payload and remaining quota
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [evidence_id, content, remaining_quota]
+                properties:
+                  evidence_id: { type: string }
+                  content: { type: string }
+                  remaining_quota: { type: integer }
+
+  /desktop/v1/knowledge/evidence/{evidence_id}:
+    get:
+      summary: Cloud Evidence Viewer (summary-only for knowledge.read; shared snippet quota when include_snippet=true)
+      parameters:
+        - name: evidence_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: knowledge_snapshot_id
+          in: query
+          schema: { type: string }
+        - name: include_snippet
+          in: query
+          schema: { type: boolean, default: false }
+        - name: purpose
+          in: query
+          schema: { type: string }
+        - name: run_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Evidence viewer payload
+
+  /desktop/v1/graph/query:
+    post:
+      summary: Execute template-constrained code/database semantic graph query
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GraphQueryRequest"
+      responses:
+        "200":
+          description: Graph query result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nodes, edges]
+                properties:
+                  nodes: { type: array, items: { type: object, additionalProperties: true } }
+                  edges: { type: array, items: { type: object, additionalProperties: true } }
+
+  /desktop/v1/repositories/checkout-grants:
+    post:
+      summary: Request on-demand repository checkout or write grant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckoutGrantRequest"
+      responses:
+        "200":
+          description: Short-lived repository grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, action, expires_at]
+                properties:
+                  grant_id: { type: string }
+                  action: { type: string }
+                  expires_at: { type: string, format: date-time }
+
+  /desktop/v1/artifacts:
+    post:
+      summary: Idempotently upload immutable artifact version
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ArtifactUploadRequest"
+      responses:
+        "200":
+          description: Artifact stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [artifact_id, version, verified_sha256]
+                properties:
+                  artifact_id: { type: string }
+                  version: { type: integer }
+                  verified_sha256: { type: string }
+
+  /desktop/v1/acceptances:
+    post:
+      summary: Record human acceptance decision on an artifact version
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcceptanceRequest"
+      responses:
+        "200":
+          description: Acceptance recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [acceptance_id, recorded_at]
+                properties:
+                  acceptance_id: { type: string }
+                  recorded_at: { type: string, format: date-time }
+
+  /desktop/v1/releases:
+    get:
+      summary: List signed release manifests, platform artifacts (hash/size/signing_status), and minimum compatible versions
+      responses:
+        "200":
+          description: Release manifests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [releases]
+                properties:
+                  releases:
+                    type: array
+                    items:
+                      type: object
+                      required: [version, min_compatible_version, platforms]
+                      properties:
+                        version: { type: string }
+                        min_compatible_version: { type: string }
+                        target_schema_version: { type: integer }
+                        min_compatible_schema_version: { type: integer }
+                        rollback_compatible_schema_version: { type: integer }
+                        min_rollback_app_version: { type: string }
+                        platforms:
+                          type: array
+                          items: { type: string }
+                        artifacts:
+                          type: object
+                          additionalProperties:
+                            type: object
+                            required: [platform, filename, sha256, size_bytes, signing_status, download_url]
+                            properties:
+                              platform: { type: string }
+                              filename: { type: string }
+                              sha256: { type: string }
+                              size_bytes: { type: integer }
+                              signing_status: { type: string }
+                              signature: { type: string, nullable: true }
+                              download_url: { type: string }
+                      additionalProperties: true
+
+  /desktop/v1/releases/{version}/artifacts/{platform}:
+    get:
+      summary: Download release artifact binary for a specific version and platform
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+        - name: platform
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Release artifact payload
+        "404":
+          description: Release or artifact not found
+
+  /desktop/v1/archives/chats:
+    get:
+      summary: List authorized read-only legacy web chat archives (01 §9, A13)
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+        - name: source_system
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Read-only archived chats
+
+  /desktop/v1/archives/chats/{archive_chat_id}:
+    get:
+      summary: View read-only archived chat detail with author, timestamps, citations, attachments, and retention policy
+      parameters:
+        - name: archive_chat_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Read-only archived chat detail
+
+  /desktop/v1/archives/chats/{archive_chat_id}/export:
+    get:
+      summary: Export authorized read-only archived chat bundle (json or markdown)
+      parameters:
+        - name: archive_chat_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, markdown], default: json }
+      responses:
+        "200":
+          description: Exported read-only archive bundle
+
+  /desktop/v1/archives/chats/{archive_chat_id}/restore:
+    post:
+      summary: Closed execution entrypoint; always rejects restoring legacy chats into tasks (403)
+      parameters:
+        - name: archive_chat_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "403":
+          description: Read-only archive restore forbidden
+
+  /desktop/v1/archives/artifacts:
+    get:
+      summary: List authorized read-only archived artifacts and BookStack/RAGFlow historical records
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+        - name: source_system
+          in: query
+          schema: { type: string }
+        - name: archive_chat_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Read-only archived artifacts
+
+  /desktop/v1/archives/artifacts/{archive_artifact_id}:
+    get:
+      summary: Get read-only archived artifact metadata
+      parameters:
+        - name: archive_artifact_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Archived artifact metadata
+
+  /desktop/v1/archives/artifacts/{archive_artifact_id}/download:
+    get:
+      summary: Download authorized read-only archived artifact/attachment bytes
+      parameters:
+        - name: archive_artifact_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Immutable archived attachment bytes
+
+  /desktop/v1/market/extensions:
+    get:
+      summary: List published marketplace extensions (supports category=skill|mcp|plugin|role|workflow_template)
+      parameters:
+        - name: category
+          in: query
+          schema:
+            $ref: "#/components/schemas/ExtensionCategory"
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Extension list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [extensions]
+                properties:
+                  extensions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ExtensionSummary"
+
+  /desktop/v1/market/submissions:
+    post:
+      summary: Create a draft marketplace submission
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmissionCreateRequest"
+      responses:
+        "201":
+          description: Submission draft created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [submission_id, status]
+                properties:
+                  submission_id: { type: string }
+                  status: { type: string }
+
+  /desktop/v1/market/submissions/{id}/finalize:
+    post:
+      summary: Finalize submission upload and trigger static checks
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Submission finalized
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [submission_id, status]
+                properties:
+                  submission_id: { type: string }
+                  status: { type: string }
+
+  /desktop/v1/market/submissions/{id}/withdraw:
+    post:
+      summary: Author withdraws pending submission
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Submission withdrawn
+
+  /desktop/v1/market/submissions/mine:
+    get:
+      summary: List current user submissions
+      responses:
+        "200":
+          description: User submissions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [submissions]
+                properties:
+                  submissions:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+
+  /desktop/v1/market/submissions/{id}/check-reports:
+    get:
+      summary: Fetch static check reports for author's own submission
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Static check report
+
+  /desktop/v1/market/extensions/{id}/versions:
+    post:
+      summary: Submit a new immutable version for an existing extension_id
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubmissionCreateRequest"
+      responses:
+        "201":
+          description: New version submission created
+
+  /desktop/v1/market/extensions/{id}/versions/{version}/download:
+    get:
+      summary: Obtain signed download URL or package metadata for authorized version
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Signed download metadata
+
+  /desktop/v1/market/extensions/{id}/versions/{version}/package:
+    get:
+      summary: Download raw package bytes via short-lived signed URL with live ACL check
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+        - name: expires
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: sig
+          in: query
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Package bytes
+
+  /desktop/v1/market/versions/{id}/withdrawal-requests:
+    post:
+      summary: Author requests withdrawal of a published version
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Withdrawal request recorded
+
+  /desktop/v1/market/bindings:
+    post:
+      summary: Record explicit project installation binding when extension is enabled while published
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarketInstallationBindingRequest"
+      responses:
+        "200":
+          description: Installation binding recorded
+
+  /desktop/v1/market/bindings/{extension_id}:
+    delete:
+      summary: Disable/remove project installation binding on disable or uninstall
+      parameters:
+        - name: extension_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: project_id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Installation binding disabled
+
+  /desktop/v1/market/revocations:
+    get:
+      summary: Incremental polling for extension revocations and scope reductions
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Revocation events and next cursor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cursor, next_cursor, full_resync_required, events, stop_run_ids]
+                properties:
+                  cursor: { type: string }
+                  next_cursor: { type: string }
+                  full_resync_required: { type: boolean }
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MarketRevocationEvent"
+                  revoked_versions_snapshot:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  stop_run_ids:
+                    type: array
+                    items: { type: string }
+
+  /desktop/v1/tool-leases/sync:
+    post:
+      summary: Sync and renew short-lived (<= 5 min) tool leases
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToolLeaseSyncRequest"
+      responses:
+        "200":
+          description: Lease sync result
+
+  /admin/v1/market/submissions:
+    get:
+      summary: Admin moderation queue
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Moderation queue
+
+  /admin/v1/market/submissions/{id}/check-reports:
+    get:
+      summary: Admin static check report inspection
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Admin static check report
+
+  /admin/v1/market/submissions/{id}/decision:
+    post:
+      summary: Independent reviewer decision on submission (self-approval forbidden)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+      responses:
+        "200":
+          description: Decision recorded
+
+  /admin/v1/market/submissions/{id}/publish-retry:
+    post:
+      summary: Retry publish for approved_publish_pending submission
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Publish retry triggered
+
+  /admin/v1/market/versions/{id}/withdraw:
+    post:
+      summary: Admin ordinary withdrawal of a published version
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Version withdrawn
+
+  /admin/v1/market/versions/{id}/revoke:
+    post:
+      summary: Admin security revocation of a published version
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Version revoked
+
+  /admin/v1/market/versions/{id}/visibility-changes:
+    post:
+      summary: Initiate version-level scope change (shrink applies immediately; expand enters review; mixed 400)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VisibilityChangeRequest"
+      responses:
+        "200":
+          description: Visibility change created or applied immediately
+
+  /admin/v1/market/visibility-changes:
+    get:
+      summary: List pending visibility expansion requests
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Visibility change queue
+
+  /admin/v1/market/visibility-changes/{id}/decision:
+    post:
+      summary: Independent reviewer decision on visibility expansion
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+      responses:
+        "200":
+          description: Visibility decision recorded
+
+  /desktop/v1/usage/me:
+    get:
+      summary: Current authenticated user's own token usage summary (counts only, filtered by token account_id)
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Personal token usage summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageSummaryResponse"
+        "403":
+          description: Project not authorized for this account
+
+  /desktop/v1/usage/me/export.csv:
+    get:
+      summary: Export current authenticated user's own token usage summary as CSV
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: UTF-8 CSV containing only the authenticated user's token counts
+          content:
+            text/csv:
+              schema:
+                type: string
+        "403":
+          description: Project not authorized for this account
