@@ -21,6 +21,7 @@ pub enum BrowserAuditAction {
     UserHandback,
     UserStopped,
     PersonalInfoBlocked,
+    ConnectionClosed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
