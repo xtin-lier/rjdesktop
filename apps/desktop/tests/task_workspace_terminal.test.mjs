@@ -431,11 +431,13 @@ function makeSession(state) {
 
 test("formatters identify terminal task states and return Chinese hints", async () => {
   const { fmt } = await loadModules();
+  assert.equal(fmt.getTaskStateMeta("outcome_unknown").label, "结果待确认");
   for (const st of ["cancelled", "succeeded", "failed", "outcome_unknown"]) {
     assert.equal(fmt.isTerminalTaskState(st), true);
     const hint = fmt.getTerminalTaskComposerHint(st);
     assert.ok(hint && !hint.includes(st), `hint for ${st} leaked raw state: ${hint}`);
   }
+  assert.match(fmt.getTerminalTaskComposerHint("outcome_unknown"), /结果待确认/);
   for (const st of ["draft", "waiting_user", "running"]) {
     assert.equal(fmt.isTerminalTaskState(st), false);
     assert.equal(fmt.getTerminalTaskComposerHint(st), null);
@@ -605,6 +607,79 @@ test("TaskWorkspace disables composer on cancelled task without optimistic inser
     await act(async () => {
       await flushTicks(4);
     });
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.HTMLElement = prevHTMLElement;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+    globalThis.__TAURI_INVOKE_MOCK__ = prevInvoke;
+  }
+});
+
+test("TaskWorkspace uses unified '结果待确认' wording for outcome_unknown", async () => {
+  const { document, window } = createMiniDom();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevHTMLElement = globalThis.HTMLElement;
+  const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+  const prevInvoke = globalThis.__TAURI_INVOKE_MOCK__;
+
+  globalThis.window = window;
+  globalThis.document = document;
+  globalThis.HTMLElement = window.HTMLElement;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  try {
+    const React = await import("react");
+    const { act } = React;
+    const { createRoot } = await import("react-dom/client");
+    const { tw } = await loadModules();
+    const { TaskWorkspace } = tw;
+
+    const unknownSession = makeSession("outcome_unknown");
+    unknownSession.write_lock_held = true;
+
+    globalThis.__TAURI_INVOKE_MOCK__ = async (cmd) => {
+      if (cmd === "list_task_sessions") return [unknownSession];
+      if (cmd === "list_browser_sessions") return [];
+      throw new Error(`unexpected invoke: ${cmd}`);
+    };
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        React.createElement(TaskWorkspace, {
+          activeProject: null,
+          localProject: {
+            project_id: "proj-1",
+            name: "测试项目",
+            workspace_dir: "/tmp/ws",
+          },
+          userDisplayName: "Demo User",
+          busy: false,
+          setBusy: () => {},
+          setErrorMsg: () => {},
+          shellSidebarManaged: true,
+          externalSessions: [unknownSession],
+          setExternalSessions: () => {},
+          externalSelectedTaskId: unknownSession.task_id,
+          setExternalSelectedTaskId: () => {},
+        }),
+      );
+      await flushTicks(6);
+    });
+
+    assert.match(container.textContent, /结果待确认/);
+    assert.match(container.textContent, /部署或停止结果待确认/);
+    assert.match(container.textContent, /任务结果待确认，请先完成结果核查/);
+    assert.ok(!container.textContent.includes("结果未知"));
 
     await act(async () => {
       root.unmount();

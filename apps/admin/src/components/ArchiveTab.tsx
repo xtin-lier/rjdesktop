@@ -5,7 +5,7 @@ import type {
   ArchivedChatSummary,
   RetentionPolicy,
 } from "../types";
-import { formatRelativeTime, RESOURCE_CATEGORY_LABELS } from "../utils/formatters";
+import { formatRelativeTime, formatResourceCategoryLabel } from "../utils/formatters";
 import { Button, KeyValueList, Modal, Pill, Section } from "./ui";
 
 interface ArchiveTabProps {
@@ -84,7 +84,7 @@ export function ArchiveTab({
         }
       );
       setNoticeMsg(
-        `「${RESOURCE_CATEGORY_LABELS[pol.resource_category] || pol.resource_category}」保留期限已更新`
+        `「${formatResourceCategoryLabel(pol.resource_category)}」保留期限已更新`
       );
       await onRefresh();
     } catch (err) {
@@ -176,7 +176,7 @@ export function ArchiveTab({
                 <tr key={pol.resource_category}>
                   <td>
                     <strong>
-                      {RESOURCE_CATEGORY_LABELS[pol.resource_category] || pol.resource_category}
+                      {formatResourceCategoryLabel(pol.resource_category)}
                     </strong>
                     <div className="small muted">{pol.retention_note}</div>
                   </td>

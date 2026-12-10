@@ -79,11 +79,20 @@ export const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export const RESOURCE_CATEGORY_LABELS: Record<string, string> = {
+  legacy_chat: "旧版 Web 聊天只读归档",
+  legacy_artifact: "旧版产物与附件只读归档",
+  bookstack_ragflow_history: "BookStack / RAGFlow 历史知识只读归档",
+  shared_artifact: "桌面端显式共享成果",
+  audit_log: "云端最小操作审计日志",
   legacy_chat_archive: "旧聊天记录与附件归档",
   run_audit_events: "运行与审计事件日志",
   task_artifacts: "任务成果与导出产物",
   knowledge_snapshots: "知识索引历史快照",
 };
+
+export function formatResourceCategoryLabel(category: string): string {
+  return RESOURCE_CATEGORY_LABELS[category] ?? "其他归档数据";
+}
 
 export function cliDisplayName(cli: string | null | undefined): string {
   switch (cli) {
@@ -100,6 +109,27 @@ export function cliDisplayName(cli: string | null | undefined): string {
     default:
       return cli || "—";
   }
+}
+
+export function getCompatibleClisForRole(
+  roleMeta: { allowed_clis?: string[]; requires_os_sandbox?: boolean } | null | undefined,
+  modeKey: string,
+  currentCli: string
+): Array<"hermes" | "opencode" | "codex"> {
+  const allClis: Array<"hermes" | "opencode" | "codex"> = ["hermes", "opencode", "codex"];
+  let list = roleMeta?.allowed_clis?.length
+    ? allClis.filter((c) => roleMeta.allowed_clis!.includes(c))
+    : [...allClis];
+  if (roleMeta?.requires_os_sandbox) {
+    list = list.filter((c) => c === "codex");
+  }
+  if (modeKey === "ops") {
+    list = list.filter((c) => c !== "hermes");
+  }
+  if (list.length === 0 && (currentCli === "hermes" || currentCli === "opencode" || currentCli === "codex")) {
+    return [currentCli];
+  }
+  return list;
 }
 
 export function cliShortCode(cli: string | null | undefined): string {
@@ -283,6 +313,24 @@ export function formatAdminError(detail: string): string {
   }
   if (msg === "account_not_found_or_inactive") {
     return "账号不存在或已停用";
+  }
+  if (/^incompatibl[e]_cli(?::|$)/i.test(msg)) {
+    return "所选 CLI 与该角色不兼容，请改选该角色支持的执行引擎";
+  }
+  if (/^protocol_incompatibl[e](?::|$)/i.test(msg)) {
+    return "所选模型不支持该 CLI 所需的接口协议（Codex 需支持 Responses 协议）";
+  }
+  if (/^dual_layer_rule_violation(?::|$)/i.test(msg)) {
+    return "当前模式或角色安全规则不允许该配置";
+  }
+  if (/^model_unavailable(?::|$)/i.test(msg)) {
+    return "所选模型当前不可用或已停用";
+  }
+  if (/^provider_inactive(?::|$)/i.test(msg)) {
+    return "所选模型所属供应商已停用";
+  }
+  if (/^revision_conflict(?::|$)/i.test(msg)) {
+    return "配置版本已变化，请刷新页面后重试";
   }
   return msg;
 }

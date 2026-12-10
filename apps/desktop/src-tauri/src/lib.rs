@@ -1262,6 +1262,8 @@ impl AppState {
             cred_store,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
     }
 
@@ -1272,12 +1274,22 @@ impl AppState {
         Self::with_credential_store_internal(
             cred_store,
             Some(Arc::new(InMemoryDeployConnector::new())),
+            None,
         )
+    }
+
+    #[cfg(test)]
+    pub fn with_credential_store_and_staging_dir_for_test(
+        cred_store: Arc<dyn CredentialStore>,
+        staging_dir: PathBuf,
+    ) -> Result<Self, AuthError> {
+        Self::with_credential_store_internal(cred_store, None, Some(staging_dir))
     }
 
     fn with_credential_store_internal(
         cred_store: Arc<dyn CredentialStore>,
         #[cfg(test)] test_deploy_connector: Option<Arc<InMemoryDeployConnector>>,
+        #[cfg(test)] test_update_staging_dir: Option<PathBuf>,
     ) -> Result<Self, AuthError> {
         let strict_release = !cfg!(debug_assertions);
         let (oidc_config, deployment_config_error) = if strict_release {
@@ -1375,6 +1387,21 @@ impl AppState {
             resolve_default_deny_binary(),
             ipc_base,
         ));
+        #[cfg(test)]
+        let app_update_staging_dir = test_update_staging_dir.unwrap_or_else(|| {
+            std::env::var("RJ_UPDATE_STAGING_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("rj-update-staging")))
+                        .unwrap_or_else(|| std::env::temp_dir().join("rjdesktop-update-staging"))
+                })
+        });
+        #[cfg(not(test))]
         let app_update_staging_dir = std::env::var("RJ_UPDATE_STAGING_DIR")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1736,6 +1763,13 @@ impl AppState {
     pub fn set_test_cli_search_path(&self, dir: Option<&std::path::Path>) {
         if let Ok(mut reg) = self.cli_registry.write() {
             reg.test_bundled_bin_dir = dir.map(|d| d.to_path_buf());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_bundled_runtime_target(&self, target: Option<&str>) {
+        if let Ok(mut reg) = self.cli_registry.write() {
+            reg.test_target_id_override = target.map(str::to_string);
         }
     }
 
@@ -11891,13 +11925,13 @@ mod tests {
                 for &(pid, pgid) in &targets {
                     if pgid == pid && pgid > 1 {
                         let _ = std::process::Command::new("kill")
-                            .args(["-TERM", &format!("-{pgid}")])
+                            .args(["-TERM", "--", &format!("-{pgid}")])
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status();
                     }
                     let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
+                        .args(["-TERM", "--", &pid.to_string()])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
@@ -11913,13 +11947,13 @@ mod tests {
                 for &(pid, pgid) in &targets {
                     if pgid == pid && pgid > 1 {
                         let _ = std::process::Command::new("kill")
-                            .args(["-KILL", &format!("-{pgid}")])
+                            .args(["-KILL", "--", &format!("-{pgid}")])
                             .stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null())
                             .status();
                     }
                     let _ = std::process::Command::new("kill")
-                        .args(["-KILL", &pid.to_string()])
+                        .args(["-KILL", "--", &pid.to_string()])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
@@ -22684,12 +22718,26 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&sub_ws);
     }
 
+    static BUNDLE_HASH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_manifest_target_for_host(manifest: &rj_update_manager::RuntimeManifest) -> String {
+        let host = rj_update_manager::host_target_id();
+        if manifest.spec_for("codex", &host).is_some() {
+            host
+        } else {
+            rj_update_manager::TARGET_MACOS_X86_64.to_string()
+        }
+    }
+
     #[test]
     fn step35_runtime_self_check_verifies_manifest_prioritizes_chromium_and_rejects_tamper() {
+        let _bundle_hash_guard = BUNDLE_HASH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("rj-step35-app-{}", Uuid::new_v4().simple()));
         let runtime_root = root.join("runtime");
         let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
-        let target = rj_update_manager::host_target_id();
+        let target = test_manifest_target_for_host(&manifest);
 
         for comp in &manifest.components {
             let spec = comp.targets.get(&target).unwrap();
@@ -22751,6 +22799,21 @@ for line in sys.stdin:
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_bundled_runtime_target(Some("linux-x86_64"));
+        state.set_test_bundled_runtime_root(Some(&runtime_root));
+        let unsupported_status = state.get_runtime_status_inner();
+        assert!(!unsupported_status.runtime_self_check.overall_ok);
+        assert!(
+            !unsupported_status.runtime_self_check.components.is_empty()
+                && unsupported_status
+                    .runtime_self_check
+                    .components
+                    .iter()
+                    .all(|c| c.status == "unsupported_platform"),
+            "undeclared platform must report unsupported_platform for all components"
+        );
+
+        state.set_test_bundled_runtime_target(Some(&target));
         state.set_test_bundled_runtime_root(Some(&runtime_root));
 
         let status = state.get_runtime_status_inner();
@@ -23052,23 +23115,6 @@ for line in sys.stdin:
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        struct EnvVarRestore {
-            key: &'static str,
-            prev: Option<std::ffi::OsString>,
-        }
-        impl Drop for EnvVarRestore {
-            fn drop(&mut self) {
-                match &self.prev {
-                    Some(v) => std::env::set_var(self.key, v),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
-        let _staging_guard = EnvVarRestore {
-            key: "RJ_UPDATE_STAGING_DIR",
-            prev: std::env::var_os("RJ_UPDATE_STAGING_DIR"),
-        };
-
         let root = std::env::temp_dir().join(format!("rj-p1-34-app-{}", Uuid::new_v4().simple()));
         let staging_dir = root.join("app-update-staging");
         let ws_dir = root.join("workspace");
@@ -23104,11 +23150,12 @@ for line in sys.stdin:
             .unwrap(),
         )
         .unwrap();
-        std::env::set_var("RJ_UPDATE_STAGING_DIR", &staging_dir);
 
-        let state1 =
-            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
-                .unwrap();
+        let state1 = AppState::with_credential_store_and_staging_dir_for_test(
+            Arc::new(rj_managed_git::MemoryCredentialStore::new()),
+            staging_dir.clone(),
+        )
+        .unwrap();
         let st1 = state1.get_runtime_status_inner();
         assert!(
             st1.startup_recovery_status
@@ -23298,13 +23345,7 @@ for line in sys.stdin:
         evil_zip.extend_from_slice(&0u16.to_le_bytes());
         let evil_sha = market::sha256_hex(&evil_zip);
 
-        let host_plat = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            "macos-arm64"
-        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-            "macos-x86_64"
-        } else {
-            "windows-x64"
-        };
+        let host_plat = rj_update_manager::host_target_id();
 
         let good_zip_clone = good_zip.clone();
         let evil_zip_clone = evil_zip.clone();
@@ -23318,7 +23359,9 @@ for line in sys.stdin:
                 let ez = evil_zip_clone.clone();
                 let gs = good_sha_clone.clone();
                 let es = evil_sha_clone.clone();
+                let hp = host_plat.clone();
                 tokio::spawn(async move {
+                    let host_plat = hp.as_str();
                     let mut buf = [0u8; 4096];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
@@ -23469,6 +23512,9 @@ for line in sys.stdin:
 
     #[test]
     fn p1_35_managed_git_rejects_path_fallback_and_requires_verified_bundled_git() {
+        let _bundle_hash_guard = BUNDLE_HASH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         struct EnvVarRestore {
             key: &'static str,
             prev: Option<std::ffi::OsString>,
@@ -23510,9 +23556,24 @@ for line in sys.stdin:
         }
         std::env::set_var("PATH", &fake_path_dir);
 
+        let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
+        let target = test_manifest_target_for_host(&manifest);
+
         let state =
             AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
                 .unwrap();
+        state.set_test_bundled_runtime_target(Some("linux-x86_64"));
+        state.set_test_bundled_runtime_root(Some(&runtime_missing_git));
+        let git_unsupported = state
+            .get_runtime_status_inner()
+            .runtime_self_check
+            .components
+            .into_iter()
+            .find(|c| c.component_id == "git")
+            .expect("git component must exist in runtime manifest");
+        assert_eq!(git_unsupported.status, "unsupported_platform");
+
+        state.set_test_bundled_runtime_target(Some(&target));
         state.set_test_bundled_runtime_root(Some(&runtime_missing_git));
 
         let status = state.get_runtime_status_inner();
@@ -23538,8 +23599,6 @@ for line in sys.stdin:
         assert!(!fake_git_marker.exists());
 
         // Stage a valid `git` component inside runtime_root with valid `.rj-bundle-integrity.json`
-        let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
-        let target = rj_update_manager::host_target_id();
         let git_spec = manifest.spec_for("git", &target).unwrap();
         let ep_abs = runtime_missing_git.join(&git_spec.entrypoint);
         std::fs::create_dir_all(ep_abs.parent().unwrap()).unwrap();
@@ -24331,12 +24390,15 @@ for line in sys.stdin:
 
     #[test]
     fn p1_37_cached_self_check_no_tree_hash_on_status_and_fast_resolve() {
+        let _bundle_hash_guard = BUNDLE_HASH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("rj-p1-37-{}", Uuid::new_v4().simple()));
         let runtime_root = root.join("runtime");
         std::fs::create_dir_all(&runtime_root).unwrap();
 
         let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
-        let target = rj_update_manager::host_target_id();
+        let target = test_manifest_target_for_host(&manifest);
         // Pass 1: create all entrypoints
         for comp in &manifest.components {
             let spec = comp.targets.get(&target).unwrap();
@@ -24414,6 +24476,7 @@ for line in sys.stdin:
         );
 
         // Configure test runtime root (runs initial self-check once)
+        state.set_test_bundled_runtime_target(Some(&target));
         state.set_test_bundled_runtime_root(Some(&runtime_root));
         let c2 = rj_update_manager::bundle_tree_hash_call_count();
         assert!(

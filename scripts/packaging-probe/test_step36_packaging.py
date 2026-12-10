@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import sys
 import tempfile
@@ -17,6 +18,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import build_runtime_bundle  # noqa: E402
 import generate_sbom  # noqa: E402
 import package_installer  # noqa: E402
+import probe  # noqa: E402
 import signing_scaffold  # noqa: E402
 
 
@@ -152,6 +154,41 @@ class Step36PackagingTests(unittest.TestCase):
             base_env={"SystemRoot": "ignored", "HOME": "/Users/dev"},
         )
         self.assertEqual(set(env_unix.keys()), {"PATH", "NODE_PATH"})
+
+    def test_find_standalone_python_windows_flat_root_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            py_root = Path(td) / "python"
+            py_root.mkdir()
+            win_exe = py_root / "python.exe"
+            win_exe.write_bytes(b"MZ-python")
+            self.assertEqual(probe.find_standalone_python(py_root), win_exe)
+
+    def test_find_standalone_python_unix_bin_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            py_root = Path(td) / "python"
+            bin_dir = py_root / "bin"
+            bin_dir.mkdir(parents=True)
+            py_bin = bin_dir / "python3"
+            py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(py_bin, 0o755)
+            py_alt = bin_dir / "python"
+            py_alt.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(py_alt, 0o755)
+            self.assertEqual(probe.find_standalone_python(py_root), py_bin)
+
+    def test_find_standalone_python_raises_when_missing_or_deeply_nested(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty_root = Path(td) / "empty"
+            empty_root.mkdir()
+            with self.assertRaises(RuntimeError):
+                probe.find_standalone_python(empty_root)
+
+            deep_root = Path(td) / "deep"
+            nested = deep_root / "a" / "b" / "c" / "python.exe"
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"MZ-nested")
+            with self.assertRaises(RuntimeError):
+                probe.find_standalone_python(deep_root)
 
 
 if __name__ == "__main__":

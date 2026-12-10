@@ -1363,7 +1363,7 @@ export function TaskWorkspace({
       });
       upsertSessionInList(updated);
       if (updated.state === "outcome_unknown") {
-        setSessionNotice("部署结果未知，已锁定写入；请先查询实际状态，不要自动重试。");
+        setSessionNotice("部署结果待确认，已锁定写入；请先查询实际状态，不要自动重试。");
       } else {
         setSessionNotice(approved ? "已批准并完成部署。" : "你拒绝了这次部署，不会自动再次发起。");
       }
@@ -3911,7 +3911,7 @@ export function TaskWorkspace({
                   style={{ background: "var(--bad-soft)", color: "var(--bad)" }}
                 >
                   <Icon name="alert" size="sm" />
-                  <span>部署或停止结果未知</span>
+                  <span>部署或停止结果待确认</span>
                 </div>
                 <div className="card-b col" style={{ gap: 8 }}>
                   <p style={{ margin: 0 }}>

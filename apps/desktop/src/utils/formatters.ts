@@ -156,7 +156,7 @@ export function getTaskStateMeta(state: string): TaskStateMeta {
     case "reviewing":
       return { label: "审查中", tone: "info", pulse: true, needsAttention: true };
     case "outcome_unknown":
-      return { label: "结果未知", tone: "bad", needsAttention: true };
+      return { label: "结果待确认", tone: "bad", needsAttention: true };
     case "succeeded":
       return { label: "已完成", tone: "ok", needsAttention: false };
     case "failed":

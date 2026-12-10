@@ -60,6 +60,7 @@ import {
   cliDisplayName,
   formatAdminError,
   formatCapabilityLabel,
+  getCompatibleClisForRole,
   readStoredTheme,
   statusDisplay,
   type UiThemeMode,
@@ -740,7 +741,24 @@ export function App() {
                           </thead>
                           <tbody>
                             {entries.map((entry, idx) => {
-                              const roleMeta = roleById.get(entry.role_id) || null;
+                              const roleMeta =
+                                roles.find((r) => r.role_version_id === entry.role_version_id) ||
+                                roleById.get(entry.role_id) ||
+                                null;
+                              const compatibleClis = getCompatibleClisForRole(
+                                roleMeta,
+                                modeKey,
+                                entry.cli
+                              );
+                              const rev2SharesDevModel =
+                                modeKey === "dev" &&
+                                entry.role_id === "r-reviewer2" &&
+                                entries.some(
+                                  (other) =>
+                                    other.position === "author" &&
+                                    Boolean(other.model_id) &&
+                                    other.model_id === entry.model_id
+                                );
                               return (
                                 <tr key={`${modeKey}-${entry.role_id}-${idx}`}>
                                   <td>
@@ -752,6 +770,14 @@ export function App() {
                                         </Pill>
                                       )}
                                     </div>
+                                    {rev2SharesDevModel && (
+                                      <div
+                                        className="small"
+                                        style={{ color: "var(--warn)", marginTop: 2 }}
+                                      >
+                                        与开发者同模型，建议改选其他模型以保证独立审查
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="small muted">
                                     {POSITION_LABELS[entry.position] || entry.position}
@@ -768,9 +794,11 @@ export function App() {
                                         })
                                       }
                                     >
-                                      <option value="hermes">Hermes</option>
-                                      <option value="opencode">OpenCode</option>
-                                      <option value="codex">Codex</option>
+                                      {compatibleClis.map((cli) => (
+                                        <option key={cli} value={cli}>
+                                          {cliDisplayName(cli)}
+                                        </option>
+                                      ))}
                                     </Select>
                                   </td>
                                   <td>

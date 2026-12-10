@@ -88,6 +88,8 @@ pub struct CliBinaryRegistry {
     pub skip_codex_prewarm: bool,
     #[cfg(test)]
     pub test_platform_capabilities_override: Option<rj_roles::CliPlatformCapabilities>,
+    #[cfg(test)]
+    pub test_target_id_override: Option<String>,
 }
 
 impl Default for CliBinaryRegistry {
@@ -113,8 +115,14 @@ pub fn cli_engine_manifest_component_id(cli: CliEngine) -> &'static str {
 }
 
 impl CliBinaryRegistry {
-    pub fn from_bundled_runtime(runtime_root: Option<PathBuf>) -> Self {
+    fn from_bundled_runtime_inner(
+        runtime_root: Option<PathBuf>,
+        #[cfg(test)] target_override: Option<String>,
+    ) -> Self {
         let runtime_manifest = default_embedded_runtime_manifest().ok();
+        #[cfg(test)]
+        let target = target_override.clone().unwrap_or_else(host_target_id);
+        #[cfg(not(test))]
         let target = host_target_id();
         let rel_or_default = |cid: &str, fallback: &str| -> PathBuf {
             let rel = runtime_manifest
@@ -162,7 +170,25 @@ impl CliBinaryRegistry {
             skip_codex_prewarm: false,
             #[cfg(test)]
             test_platform_capabilities_override: None,
+            #[cfg(test)]
+            test_target_id_override: target_override,
         }
+    }
+
+    pub fn from_bundled_runtime(runtime_root: Option<PathBuf>) -> Self {
+        Self::from_bundled_runtime_inner(
+            runtime_root,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn effective_target_id(&self) -> String {
+        #[cfg(test)]
+        if let Some(ref target) = self.test_target_id_override {
+            return target.clone();
+        }
+        host_target_id()
     }
 
     /// Resolves host CLI platform capabilities from the embedded baseline monotonically
@@ -241,7 +267,13 @@ impl CliBinaryRegistry {
     }
 
     pub fn set_runtime_root(&mut self, runtime_root: Option<PathBuf>) {
-        let rebuilt = Self::from_bundled_runtime(runtime_root);
+        #[cfg(test)]
+        let target_override = self.test_target_id_override.clone();
+        let rebuilt = Self::from_bundled_runtime_inner(
+            runtime_root,
+            #[cfg(test)]
+            target_override,
+        );
         self.hermes = rebuilt.hermes;
         self.opencode = rebuilt.opencode;
         self.codex = rebuilt.codex;
@@ -259,7 +291,7 @@ impl CliBinaryRegistry {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| RuntimeSelfCheckReport {
-                target: host_target_id(),
+                target: self.effective_target_id(),
                 runtime_root: self.runtime_root.as_ref().map(|p| p.display().to_string()),
                 manifest_version: "invalid".to_string(),
                 check_state: "completed".to_string(),
@@ -305,7 +337,7 @@ impl CliBinaryRegistry {
     }
 
     pub fn run_self_check(&self) -> RuntimeSelfCheckReport {
-        let target = host_target_id();
+        let target = self.effective_target_id();
         let report = match &self.runtime_manifest {
             Some(manifest) => {
                 verify_bundled_runtime(manifest, self.runtime_root.as_deref(), &target)
@@ -341,7 +373,7 @@ impl CliBinaryRegistry {
         resolve_bundled_component(
             manifest,
             self.runtime_root.as_deref(),
-            &host_target_id(),
+            &self.effective_target_id(),
             component_id,
         )
     }
@@ -410,7 +442,7 @@ impl CliBinaryRegistry {
             let Some(ref manifest) = self.runtime_manifest else {
                 return Err("随包运行时清单不可用，禁止回退系统 PATH".to_string());
             };
-            let target = host_target_id();
+            let target = self.effective_target_id();
             for &cid in required_ids {
                 if let Some(comp) = cached.components.iter().find(|c| c.component_id == cid) {
                     if !comp.exists || !comp.sha256_verified {

@@ -371,14 +371,36 @@ def download_hermes_source(dest_dir: Path, tarball_override: Path | None) -> Pat
 
 
 def find_standalone_python(python_root: Path) -> Path:
+    def _is_exec(p: Path) -> bool:
+        return p.is_file() and (
+            p.name == "python.exe" or sys.platform == "win32" or os.access(p, os.X_OK)
+        )
+
+    def _allowed_nested(m: Path) -> bool:
+        return (
+            "install" in m.parts
+            or m.parent.name in ("bin", "Scripts")
+            or m.parent.parent == python_root
+        )
+
+    if sys.platform != "win32":
+        direct_unix = python_root / "bin" / "python3"
+        if _is_exec(direct_unix):
+            return direct_unix
+        for m in sorted(python_root.rglob("python3")):
+            if _is_exec(m) and _allowed_nested(m):
+                return m
+
+    direct_win = python_root / "python.exe"
+    if _is_exec(direct_win):
+        return direct_win
+
     patterns = ["python.exe", "python3", "python"]
     for pat in patterns:
-        matches = list(python_root.rglob(pat))
+        matches = sorted(python_root.rglob(pat))
         for m in matches:
-            if m.is_file() and (sys.platform == "win32" or os.access(m, os.X_OK)):
-                # Avoid venv/Scripts or test fixtures if multiple
-                if "install" in m.parts or m.parent.name in ("bin", "Scripts") or m.parent.parent == python_root:
-                    return m
+            if _is_exec(m) and _allowed_nested(m):
+                return m
     raise RuntimeError(f"Could not locate standalone python executable under {python_root}")
 
 
