@@ -26325,17 +26325,18 @@ for line in sys.stdin:
             .await
             .unwrap();
 
-        let mut pids = Vec::new();
+        #[cfg(unix)]
+        let mut pids: Vec<u32> = Vec::new();
+        #[cfg(unix)]
         for _ in 0..150 {
-            #[cfg(unix)]
-            {
-                pids = fake_cli.active_pids();
-                if !pids.is_empty() {
-                    break;
-                }
+            pids = fake_cli.active_pids();
+            if !pids.is_empty() {
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        #[cfg(not(unix))]
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         #[cfg(unix)]
         assert!(
             !pids.is_empty(),
@@ -26466,6 +26467,7 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
+    #[cfg(unix)]
     #[ignore = "requires built macos-x86_64 RJDeskTop.app bundle and .env.model.key"]
     #[tokio::test]
     async fn p1_52_installed_bundle_real_hermes_volcengine_chat_probe() {
@@ -26505,20 +26507,13 @@ for line in sys.stdin:
             std::env::temp_dir().join(format!("rj-p153-bundle-copy-{}", Uuid::new_v4().simple()));
         let runtime_copy = runtime_copy_root.join("runtime");
         std::fs::create_dir_all(&runtime_copy_root).unwrap();
-        #[cfg(unix)]
-        {
-            let cp_status = std::process::Command::new("cp")
-                .args(["-a"])
-                .arg(&bundled_runtime)
-                .arg(&runtime_copy)
-                .status()
-                .expect("cp -a bundled runtime");
-            assert!(cp_status.success(), "cp -a bundled runtime failed");
-        }
-        #[cfg(not(unix))]
-        {
-            panic!("bundle probe only runs on macOS/Unix");
-        }
+        let cp_status = std::process::Command::new("cp")
+            .args(["-a"])
+            .arg(&bundled_runtime)
+            .arg(&runtime_copy)
+            .status()
+            .expect("cp -a bundled runtime");
+        assert!(cp_status.success(), "cp -a bundled runtime failed");
         let mut before_tree = BTreeMap::new();
         snapshot_tree(&runtime_copy, &runtime_copy, &mut before_tree);
 

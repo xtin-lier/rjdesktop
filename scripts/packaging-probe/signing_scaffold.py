@@ -57,8 +57,15 @@ def is_macho_file(path: Path) -> bool:
     except OSError:
         return False
     if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-        res = subprocess.run(["file", "-b", str(path)], capture_output=True, text=True, check=False)
-        return "Mach-O" in res.stdout
+        res = subprocess.run(
+            ["file", "-b", str(path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        return "Mach-O" in (res.stdout or "")
     return True
 
 
@@ -157,7 +164,14 @@ def sign_macos_app_and_dmg(
         if use_entitlements and entitlements_path.is_file():
             cmd.extend(["--entitlements", str(entitlements_path)])
         cmd.append(str(target_path))
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if res.returncode != 0:
             raise RuntimeError(
                 f"codesign failed for {target_path}: {res.stderr.strip() or res.stdout.strip()}"
@@ -198,6 +212,8 @@ def sign_macos_app_and_dmg(
         ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_bundle)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if verify_res.returncode != 0:

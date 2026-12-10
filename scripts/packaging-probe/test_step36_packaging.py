@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import os
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -189,6 +191,55 @@ class Step36PackagingTests(unittest.TestCase):
             nested.write_bytes(b"MZ-nested")
             with self.assertRaises(RuntimeError):
                 probe.find_standalone_python(deep_root)
+
+    def test_collect_rust_dependencies_decodes_utf8_with_non_ascii_bytes_and_handles_errors(self) -> None:
+        # Simulate cargo metadata stdout containing UTF-8 bytes including 0x81 (invalid in cp1252)
+        payload = {
+            "packages": [
+                {
+                    "name": "utf8-sample-crate",
+                    "version": "1.2.3",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "license": "MIT",
+                    "repository": "https://example.com/Ł/丁/测试",
+                }
+            ]
+        }
+        raw_utf8 = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.assertIn(0x81, raw_utf8)
+
+        def fake_utf8_run(cmd, **kwargs):
+            enc = kwargs.get("encoding") or "cp1252"
+            stdout_str = raw_utf8.decode(enc)
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout_str, stderr="")
+
+        with mock.patch.object(generate_sbom.subprocess, "run", side_effect=fake_utf8_run) as m_run:
+            deps = generate_sbom.collect_rust_dependencies(REPO_ROOT)
+            self.assertEqual(m_run.call_args.kwargs.get("encoding"), "utf-8")
+            self.assertEqual(len(deps), 1)
+            self.assertEqual(deps[0]["name"], "utf8-sample-crate")
+            self.assertEqual(deps[0]["source"], "https://example.com/Ł/丁/测试")
+
+        # Empty stdout or CalledProcessError must raise readable RuntimeError instead of json.loads(None) TypeError
+        with mock.patch.object(
+            generate_sbom.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout=None, stderr="decode error"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_empty:
+                generate_sbom.collect_rust_dependencies(REPO_ROOT)
+            self.assertIn("empty stdout", str(ctx_empty.exception))
+            self.assertIn("decode error", str(ctx_empty.exception))
+
+        with mock.patch.object(
+            generate_sbom.subprocess,
+            "run",
+            side_effect=subprocess.CalledProcessError(101, ["cargo", "metadata"], output="", stderr="lockfile mismatch"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_err:
+                generate_sbom.collect_rust_dependencies(REPO_ROOT)
+            self.assertIn("exit code 101", str(ctx_err.exception))
+            self.assertIn("lockfile mismatch", str(ctx_err.exception))
 
 
 if __name__ == "__main__":

@@ -31,14 +31,33 @@ def sha256_file(path: Path) -> str:
 
 
 def collect_rust_dependencies(repo_root: Path) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    meta = json.loads(proc.stdout)
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr_excerpt = (exc.stderr or "").strip()[:500]
+        raise RuntimeError(
+            f"command {cmd!r} failed with exit code {exc.returncode}: {stderr_excerpt}"
+        ) from exc
+    if proc.returncode != 0:
+        stderr_excerpt = (proc.stderr or "").strip()[:500]
+        raise RuntimeError(
+            f"command {cmd!r} failed with exit code {proc.returncode}: {stderr_excerpt}"
+        )
+    stdout_text = proc.stdout or ""
+    if not stdout_text.strip():
+        stderr_excerpt = (proc.stderr or "").strip()[:500]
+        raise RuntimeError(
+            f"command {cmd!r} produced empty stdout (exit code {proc.returncode}): {stderr_excerpt}"
+        )
+    meta = json.loads(stdout_text)
     items: list[dict[str, Any]] = []
     for pkg in meta.get("packages", []):
         if not pkg.get("source"):
