@@ -440,7 +440,7 @@ pub fn validate_custom_orchestration(
         // 06 §7.1 / §9: Builtin fixed-mode roles must be forked as personal copies before custom orchestration.
         if bundle.definition.source == RoleSource::Builtin {
             blocking_errors.push(format!(
-                "06 §7.1 / §9：内置固定模式角色「{}」不能直接加入自定义编排，请先复制为个人副本",
+                "内置固定模式角色「{}」不能直接加入自定义编排，请先复制为个人副本",
                 bundle.version.content.guidance.name
             ));
         }
@@ -448,7 +448,7 @@ pub fn validate_custom_orchestration(
         // 06 §7.2 / A16: Stage C CLI × platform gate.
         if let Some(reason) = cli_platform.stage_c_block_reason(p.cli) {
             blocking_errors.push(format!(
-                "06 §7.2 / A16：参与者「{}」所选引擎未通过当前平台实测（{reason}）",
+                "参与者「{}」所选引擎暂不可用：{reason}",
                 bundle.version.content.guidance.name
             ));
         }
@@ -457,7 +457,7 @@ pub fn validate_custom_orchestration(
         let expected_model = resolve_custom_cli_default_model(mode_config, p.cli);
         if p.model_id != expected_model {
             blocking_errors.push(format!(
-                "D17：参与者「{}」的模型必须采用管理员配置的 '{}'（当前为 '{}'）",
+                "参与者「{}」的模型必须采用管理员配置的「{}」（当前为「{}」）",
                 bundle.version.content.guidance.name, expected_model, p.model_id
             ));
         }
@@ -499,7 +499,7 @@ pub fn validate_custom_orchestration(
         // 06 §7.2: Custom mode NEVER opens environment.deploy.
         if eff.granted_capabilities.contains(CAP_ENVIRONMENT_DEPLOY) {
             blocking_errors.push(format!(
-                "06 §7.2 Violation：自定义模式严禁开放 environment.deploy（参与者「{}」）",
+                "自定义模式不开放部署权限（参与者「{}」）",
                 bundle.version.content.guidance.name
             ));
         }
@@ -511,7 +511,7 @@ pub fn validate_custom_orchestration(
             .contains(CAP_ENVIRONMENT_DEPLOY)
         {
             warnings.push(format!(
-                "06 §7.2：角色「{}」申请了 environment.deploy，自定义模式首版不开放部署，已自动剥离",
+                "角色「{}」申请了部署权限，自定义模式暂不开放部署，已自动移除",
                 bundle.version.content.guidance.name
             ));
         }
@@ -521,7 +521,7 @@ pub fn validate_custom_orchestration(
             && eff.granted_capabilities.contains(CAP_REPOSITORY_WRITE)
         {
             blocking_errors.push(format!(
-                "06 §8Violation：Hermes 与调研类角色严禁获得 repository.write（参与者「{}」）",
+                "当前引擎或调研类角色禁止获得仓库写入权限（参与者「{}」）",
                 bundle.version.content.guidance.name
             ));
         }
@@ -534,7 +534,7 @@ pub fn validate_custom_orchestration(
                 .contains(CAP_REPOSITORY_WRITE)
         {
             warnings.push(format!(
-                "06 §8：参与者「{}」受双层规则限制，已阻断 repository.write",
+                "参与者「{}」受安全规则限制，已阻断仓库写入权限",
                 bundle.version.content.guidance.name
             ));
         }
@@ -548,7 +548,7 @@ pub fn validate_custom_orchestration(
                 ))
         {
             blocking_errors.push(format!(
-                "01 §3 / 06 §7.2：无源码状态下参与者「{}」未满足只读与关闭 Shell 契约",
+                "无本地源码时，参与者「{}」必须保持只读并关闭命令行",
                 bundle.version.content.guidance.name
             ));
         }
@@ -650,7 +650,7 @@ pub fn validate_custom_orchestration(
                     .any(|apid| apid == reviewer_participant_id)
                 {
                     blocking_errors.push(format!(
-                        "审查节点 '{nid}' 不能由同一参与者 '{}' 自审（A06 独立审查要求）",
+                        "审查节点「{nid}」不能由同一参与者「{}」自行审查",
                         reviewer_participant_id
                     ));
                 }
@@ -658,7 +658,7 @@ pub fn validate_custom_orchestration(
                     if let Some((author_spec, _)) = participant_map.get(apid.as_str()) {
                         if author_spec.model_id == reviewer_spec.model_id {
                             same_model_notices.push(format!(
-                                "审查节点「{}」作者（{}，{}）与审查者（{}，{}）使用相同模型 {}（同模型互审提示，06 §7.2）",
+                                "审查节点「{}」作者（{}，{}）与审查者（{}，{}）使用相同模型 {}，独立性有限",
                                 title,
                                 author_spec.role_name,
                                 cli_key(author_spec.cli),

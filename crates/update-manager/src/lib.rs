@@ -7,8 +7,9 @@ pub mod snapshot;
 pub mod upgrade;
 
 pub use runtime_manifest::{
-    compute_tree_sha256, default_embedded_runtime_manifest, discover_bundled_runtime_root,
-    host_target_id, resolve_bundled_component, validate_relative_subpath, verify_bundled_runtime,
+    bundle_tree_hash_call_count, compute_tree_sha256, default_embedded_runtime_manifest,
+    discover_bundled_runtime_root, host_target_id, resolve_bundled_component,
+    validate_relative_subpath, verify_bundled_runtime, verify_component_entrypoint_only,
     BundleIntegrityRecord, ComponentCheckStatus, PlatformComponentSpec, RuntimeComponentSpec,
     RuntimeManifest, RuntimeSelfCheckReport, VerifyMode, ALL_SUPPORTED_TARGETS,
     BUNDLE_INTEGRITY_FILENAME, TARGET_MACOS_ARM64, TARGET_MACOS_X86_64, TARGET_WINDOWS_X64,
@@ -22,10 +23,10 @@ pub use upgrade::{
     apply_upgrade_with_probes, ensure_runtime_dir_isolated_from_user_data,
     extract_zip_archive_safely, parse_semver, recover_pending_upgrade,
     run_pre_migration_snapshot_and_open, validate_n_minus_1_compatibility,
-    verify_downloaded_release_artifact, DiskSpaceProbe, FaultInjection, FileLockChecker,
-    NMinus1CompatibilityPolicy, OsDiskSpaceProbe, OsFileLockChecker, RecoveryOutcome,
-    ReleaseArtifactSpec, ReleaseManifest, UpgradeOutcome, UpgradePhase, UpgradeRequest,
-    UpgradeStateRecord,
+    verify_downloaded_release_artifact, verify_downloaded_release_metadata, DiskSpaceProbe,
+    FaultInjection, FileLockChecker, NMinus1CompatibilityPolicy, OsDiskSpaceProbe,
+    OsFileLockChecker, RecoveryOutcome, ReleaseArtifactSpec, ReleaseManifest, UpgradeOutcome,
+    UpgradePhase, UpgradeRequest, UpgradeStateRecord,
 };
 
 use std::path::Path;

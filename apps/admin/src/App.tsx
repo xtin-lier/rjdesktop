@@ -1,156 +1,98 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearStoredSession,
   completeAdminOidcCallback,
   fetchAdminAuthConfig,
   loadStoredSession,
+  logoutAdminOidc,
   startAdminOidcLogin,
   type AdminSession,
   type AuthConfig,
 } from "./auth";
+import { ArchiveTab } from "./components/ArchiveTab";
+import { GitlabTab } from "./components/GitlabTab";
 import { MarketAdminTab } from "./components/MarketAdminTab";
+import { ProjectsTab } from "./components/ProjectsTab";
+import { ProvidersTab } from "./components/ProvidersTab";
+import {
+  AgentAvatar,
+  Button,
+  Drawer,
+  Field,
+  Icon,
+  Input,
+  KeyValueList,
+  Modal,
+  Notice,
+  Pill,
+  Section,
+  SegmentedControl,
+  Select,
+  Switch,
+  Tag,
+  type IconName,
+} from "./components/ui";
+import { UsageTab } from "./components/UsageTab";
+import { UsersTab } from "./components/UsersTab";
+import type {
+  AccountItem,
+  AdminTab,
+  ArchivedChatSummary,
+  BootstrapInfo,
+  CliKind,
+  GitLabConnectionData,
+  ModeAssignment,
+  ModeConfigData,
+  ModelItem,
+  ProjectItem,
+  ProjectRoleTemplate,
+  ProviderItem,
+  RetentionPolicy,
+  RoleItem,
+  UsageSummaryData,
+  UserItem,
+} from "./types";
+import {
+  MODE_LABELS,
+  MODE_ORDER,
+  POSITION_LABELS,
+  applyThemeMode,
+  cliDisplayName,
+  formatAdminError,
+  formatCapabilityLabel,
+  readStoredTheme,
+  statusDisplay,
+  type UiThemeMode,
+} from "./utils/formatters";
 
-type AdminTab = "modes" | "models" | "projects" | "knowledge" | "market" | "audit";
-type CliKind = "hermes" | "opencode" | "codex";
+const NAV_ITEMS: Array<{ id: AdminTab; icon: IconName; label: string }> = [
+  { id: "modes", icon: "grid", label: "模式与角色配置" },
+  { id: "models", icon: "sliders", label: "模型目录" },
+  { id: "providers", icon: "key", label: "供应商与密钥" },
+  { id: "users", icon: "user", label: "用户" },
+  { id: "projects", icon: "users", label: "项目与成员" },
+  { id: "gitlab", icon: "git", label: "GitLab 连接" },
+  { id: "usage", icon: "chart", label: "用量统计" },
+  { id: "market", icon: "shield", label: "市场审核" },
+  { id: "archive", icon: "archive", label: "旧聊天归档" },
+];
 
-interface ProviderItem {
-  provider_id: string;
-  name: string;
-  kind: string;
-  anthropic_base_url: string;
-  openai_base_url: string;
-  api_key_env_var: string;
-  api_key_configured: boolean;
-  active: boolean;
+function formatModeRevisionBadge(rev: string): string {
+  const m = rev.match(/(\d+)$/);
+  return m ? `当前 r${m[1]}` : "当前配置";
 }
 
-interface ModelItem {
-  model_id: string;
-  provider_id: string;
-  provider_name: string;
-  provider_active: boolean;
-  upstream_model: string;
-  aliases: string[];
-  supports_tool_calling: boolean;
-  context_window: number;
-  supports_vision: boolean;
-  supports_reasoning: boolean;
-  supports_responses_api: boolean;
-  available: boolean;
-  effective_available: boolean;
-  emergency_disabled: boolean;
-  unavailable_reason: string | null;
-  catalog_revision: string;
-}
-
-interface RoleItem {
-  role_version_id: string;
-  role_id: string;
-  role_name: string;
-  is_research_class: boolean;
-  requires_os_sandbox: boolean;
-  allowed_clis: CliKind[];
-  max_capabilities: string[];
-  status: string;
-}
-
-interface ModeAssignment {
-  role_id: string;
-  role_version_id: string;
-  role_name: string;
-  cli: CliKind;
-  model_id: string;
-  available: boolean;
-  unavailable_reason: string | null;
-  position: string;
-  optional: boolean;
-}
-
-interface ModeConfigData {
-  project_id: string;
-  mode_config_revision: string;
-  modes: Record<string, ModeAssignment[]>;
-  custom_cli_defaults: Record<string, string>;
-  diversity_warnings: string[];
-}
-
-interface ProjectMember {
-  account_id: string;
-  display_name: string;
-  actor_type: string;
-  capabilities: string[];
-  revoked_capabilities: string[];
-  effective_capabilities: string[];
-  approval_mode_ceiling: string;
-}
-
-interface ProjectItem {
-  project_id: string;
-  name: string;
-  approval_mode_ceiling: string;
-  external_network_enabled: boolean;
-  gitlab_instance_id: string | null;
-  canonical_repo_https_url: string | null;
-  members: ProjectMember[];
-}
-
-interface SnapshotItem {
-  knowledge_snapshot_id: string;
-  project_id: string;
-  index_status: string;
-  stale_reason: string | null;
-  commit_sha: string;
-  is_active: boolean;
-  previous_snapshot_id: string | null;
-}
-
-interface RetentionPolicy {
-  resource_category: string;
-  retention_days: number | null;
-  retention_note: string;
-  updated_by_account_id: string;
-}
-
-interface InferenceLog {
-  request_id: string;
-  run_id: string;
-  provider_id: string;
-  protocol: string;
-  request_alias: string;
-  upstream_resolved_model: string | null;
-  upstream_model_undisclosed: boolean;
-  catalog_revision: string;
-  http_status: number;
-  termination_reason: string;
-  total_tokens: number;
-  created_at: string | null;
-}
-
-interface AuditLogItem {
-  id: number;
-  actor_account_id: string;
-  action: string;
-  resource_type: string;
-  resource_id: string;
-  project_id: string | null;
-  detail: Record<string, unknown>;
-  created_at: string | null;
-}
-
-interface BootstrapInfo {
-  user_id: string;
-  account_id: string;
-  display_name: string;
-  capabilities: string[];
-}
-
-interface AccountItem {
-  account_id: string;
-  display_name: string;
-  actor_type: string;
+function hasSameModelAuthorReviewer(entries: ModeAssignment[], modeKey: string): boolean {
+  const authors = entries.filter((r) => r.position === "author");
+  const reviewers = entries.filter((r) => r.position === "reviewer");
+  if (reviewers.some((rv) => authors.some((a) => a.model_id === rv.model_id))) {
+    return true;
+  }
+  return modeKey === "design" && entries.length > 1 && entries[0].model_id === entries[1].model_id;
 }
 
 export function App() {
+  const [themeMode, setThemeMode] = useState<UiThemeMode>(() => readStoredTheme());
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [session, setSession] = useState<AdminSession | null>(() => loadStoredSession());
   const [identity, setIdentity] = useState<BootstrapInfo | null>(null);
@@ -163,27 +105,46 @@ export function App() {
   const [models, setModels] = useState<ModelItem[]>([]);
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
-  const [modeConfig, setModeConfig] = useState<ModeConfigData | null>(null);
-  const [snapshots, setSnapshots] = useState<SnapshotItem[]>([]);
+  const [users, setUsers] = useState<UserItem[]>([]);
+  const [gitlab, setGitlab] = useState<GitLabConnectionData | null>(null);
+  const [projectRoles, setProjectRoles] = useState<ProjectRoleTemplate[]>([]);
+  const [usage, setUsage] = useState<UsageSummaryData | null>(null);
+  const [usageProjectFilter, setUsageProjectFilter] = useState<string>("all");
+  const [archivedChats, setArchivedChats] = useState<ArchivedChatSummary[]>([]);
   const [policies, setPolicies] = useState<RetentionPolicy[]>([]);
-  const [inferences, setInferences] = useState<InferenceLog[]>([]);
-  const [audits, setAudits] = useState<AuditLogItem[]>([]);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [activeMemberProjectId, setActiveMemberProjectId] = useState<string>("");
+  const [modeConfig, setModeConfig] = useState<ModeConfigData | null>(null);
+  const [modeDirty, setModeDirty] = useState(false);
+  const [pendingMarketCount, setPendingMarketCount] = useState<number>(0);
   const [marketRefreshToken, setMarketRefreshToken] = useState(0);
 
-  // Quick model create form
+  const usageProjectFilterRef = useRef(usageProjectFilter);
+  usageProjectFilterRef.current = usageProjectFilter;
+  const selectedProjectIdRef = useRef(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
+  const isAdminRef = useRef(Boolean(identity?.is_admin));
+  isAdminRef.current = Boolean(identity?.is_admin);
+
+  // Add model modal
+  const [addModelOpen, setAddModelOpen] = useState(false);
   const [newModelId, setNewModelId] = useState("");
   const [newModelProvider, setNewModelProvider] = useState("volcengine");
   const [newModelUpstream, setNewModelUpstream] = useState("ark-code-latest");
   const [newModelResponses, setNewModelResponses] = useState(true);
 
-  // Provider endpoint/key inline editor (P2-97)
-  const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
-  const [editProvKind, setEditProvKind] = useState("");
-  const [editProvAnthUrl, setEditProvAnthUrl] = useState("");
-  const [editProvOaiUrl, setEditProvOaiUrl] = useState("");
-  const [editProvEnvVar, setEditProvEnvVar] = useState("");
+  // Detail drawers / modals
+  const [detailRole, setDetailRole] = useState<{
+    role: RoleItem | null;
+    assignment?: ModeAssignment;
+  } | null>(null);
+  const [detailModel, setDetailModel] = useState<ModelItem | null>(null);
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+  }, [themeMode]);
 
   const apiFetch = useCallback(
     async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -210,11 +171,26 @@ export function App() {
         } catch {
           // ignore
         }
-        throw new Error(detail);
+        throw new Error(formatAdminError(detail));
       }
       return (await resp.json()) as T;
     },
     [session]
+  );
+
+  const loadUsageData = useCallback(
+    async (projectFilter: string, isAdminFlag?: boolean) => {
+      if (!session) return;
+      const adminMode = isAdminFlag ?? isAdminRef.current;
+      const qs =
+        projectFilter && projectFilter !== "all"
+          ? `?project_id=${encodeURIComponent(projectFilter)}`
+          : "";
+      const endpoint = adminMode ? `/admin/v1/usage/summary${qs}` : `/desktop/v1/usage/me${qs}`;
+      const res = await apiFetch<UsageSummaryData>(endpoint);
+      setUsage(res);
+    },
+    [apiFetch, session]
   );
 
   const loadAllAdminData = useCallback(
@@ -226,37 +202,94 @@ export function App() {
         const boot = await apiFetch<BootstrapInfo>("/desktop/v1/bootstrap");
         setIdentity(boot);
 
-        const [provRes, modRes, roleRes, projRes, snapRes, polRes, infRes, audRes, acctRes] =
-          await Promise.all([
-            apiFetch<{ providers: ProviderItem[] }>("/admin/v1/providers"),
-            apiFetch<{ models: ModelItem[] }>("/admin/v1/models"),
-            apiFetch<{ roles: RoleItem[] }>("/admin/v1/roles"),
-            apiFetch<{ projects: ProjectItem[] }>("/admin/v1/projects"),
-            apiFetch<{ snapshots: SnapshotItem[] }>("/admin/v1/knowledge/snapshots"),
-            apiFetch<{ policies: RetentionPolicy[] }>("/admin/v1/archives/retention-policies"),
-            apiFetch<{ inference_records: InferenceLog[] }>("/admin/v1/inference-records?limit=30"),
-            apiFetch<{ audit_logs: AuditLogItem[] }>("/admin/v1/audit-logs?limit=30"),
-            apiFetch<{ accounts: AccountItem[] }>("/admin/v1/accounts"),
-          ]);
+        if (!boot.is_admin) {
+          setTab("usage");
+          setProviders([]);
+          setModels([]);
+          setRoles([]);
+          setUsers([]);
+          setGitlab(null);
+          setProjectRoles([]);
+          setPolicies([]);
+          setAccounts([]);
+          setArchivedChats([]);
+          setModeConfig(null);
+          setModeDirty(false);
+          setPendingMarketCount(0);
+
+          const projRes = await apiFetch<{ projects: ProjectItem[] }>("/desktop/v1/projects");
+          setProjects(projRes.projects);
+          const currentFilter = usageProjectFilterRef.current;
+          const nextFilter =
+            currentFilter === "all" ||
+            projRes.projects.some((p) => p.project_id === currentFilter)
+              ? currentFilter
+              : "all";
+          if (nextFilter !== currentFilter) {
+            setUsageProjectFilter(nextFilter);
+          }
+          await loadUsageData(nextFilter, false);
+          return;
+        }
+
+        const [
+          provRes,
+          modRes,
+          roleRes,
+          projRes,
+          userRes,
+          glRes,
+          prRes,
+          polRes,
+          acctRes,
+          archRes,
+        ] = await Promise.all([
+          apiFetch<{ providers: ProviderItem[] }>("/admin/v1/providers"),
+          apiFetch<{ models: ModelItem[] }>("/admin/v1/models"),
+          apiFetch<{ roles: RoleItem[] }>("/admin/v1/roles"),
+          apiFetch<{ projects: ProjectItem[] }>("/admin/v1/projects"),
+          apiFetch<{ users: UserItem[] }>("/admin/v1/users"),
+          apiFetch<GitLabConnectionData>("/admin/v1/gitlab"),
+          apiFetch<{ project_roles: ProjectRoleTemplate[] }>("/admin/v1/project-roles"),
+          apiFetch<{ policies: RetentionPolicy[] }>("/admin/v1/archives/retention-policies"),
+          apiFetch<{ accounts: AccountItem[] }>("/admin/v1/accounts"),
+          apiFetch<{ chats: ArchivedChatSummary[] }>("/desktop/v1/archives/chats").catch(() => ({
+            chats: [],
+          })),
+        ]);
 
         setProviders(provRes.providers);
         setModels(modRes.models);
         setRoles(roleRes.roles);
         setProjects(projRes.projects);
-        setSnapshots(snapRes.snapshots);
+        setUsers(userRes.users);
+        setGitlab(glRes);
+        setProjectRoles(prRes.project_roles);
         setPolicies(polRes.policies);
-        setInferences(infRes.inference_records);
-        setAudits(audRes.audit_logs);
         setAccounts(acctRes.accounts);
+        setArchivedChats(archRes.chats);
         setMarketRefreshToken((n) => n + 1);
 
-        const pid = projectHint || selectedProjectId || projRes.projects[0]?.project_id || "";
+        await loadUsageData(usageProjectFilterRef.current, true);
+
+        if (provRes.providers.length > 0) {
+          setNewModelProvider((prev) =>
+            provRes.providers.some((p) => p.provider_id === prev)
+              ? prev
+              : provRes.providers[0].provider_id
+          );
+        }
+
+        const pid =
+          projectHint || selectedProjectIdRef.current || projRes.projects[0]?.project_id || "";
         if (pid) {
           setSelectedProjectId(pid);
+          setActiveMemberProjectId((prev) => prev || pid);
           const mc = await apiFetch<ModeConfigData>(
             `/admin/v1/mode-config?project_id=${encodeURIComponent(pid)}`
           );
           setModeConfig(mc);
+          setModeDirty(false);
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -264,7 +297,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [apiFetch, selectedProjectId, session]
+    [apiFetch, loadUsageData, session]
   );
 
   useEffect(() => {
@@ -296,6 +329,59 @@ export function App() {
     }
   }, [session, loadAllAdminData]);
 
+  const isAdmin = Boolean(identity?.is_admin);
+  const visibleNavItems = useMemo(() => {
+    if (!identity) return [];
+    return identity.is_admin ? NAV_ITEMS : NAV_ITEMS.filter((item) => item.id === "usage");
+  }, [identity]);
+
+  const roleById = useMemo(() => {
+    const map = new Map<string, RoleItem>();
+    for (const r of roles) map.set(r.role_id, r);
+    return map;
+  }, [roles]);
+
+  const modelsGroupedByProvider = useMemo(() => {
+    const groups = new Map<string, { label: string; items: ModelItem[] }>();
+    for (const m of models) {
+      const key = m.provider_id;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.items.push(m);
+      } else {
+        groups.set(key, { label: m.provider_name || m.provider_id, items: [m] });
+      }
+    }
+    return Array.from(groups.values());
+  }, [models]);
+
+  function renderGroupedModelOptions(cli: CliKind) {
+    return modelsGroupedByProvider.map((grp) => (
+      <optgroup key={grp.label} label={grp.label}>
+        {grp.items.map((m) => {
+          const isUnsupported = cli === "codex" && !m.supports_responses_api;
+          const isPending =
+            cli === "codex" && m.codex_protocol_status === "pending_verification";
+          const disabled = !m.effective_available || isUnsupported;
+          const tag = !m.effective_available
+            ? " — 已停用"
+            : isUnsupported
+              ? " — 此 CLI 不支持"
+              : isPending
+                ? " — 协议待实测"
+                : "";
+          return (
+            <option key={m.model_id} value={m.model_id} disabled={disabled}>
+              {m.model_id}
+              {m.source === "auto_discovered" ? "（自动发现）" : ""}
+              {tag}
+            </option>
+          );
+        })}
+      </optgroup>
+    ));
+  }
+
   async function handleSelectProject(pid: string) {
     setSelectedProjectId(pid);
     setErrorMsg(null);
@@ -304,6 +390,7 @@ export function App() {
         `/admin/v1/mode-config?project_id=${encodeURIComponent(pid)}`
       );
       setModeConfig(mc);
+      setModeDirty(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -320,6 +407,7 @@ export function App() {
     entries[idx] = { ...entries[idx], ...patch };
     nextModes[modeName] = entries;
     setModeConfig({ ...modeConfig, modes: nextModes });
+    setModeDirty(true);
   }
 
   async function handleSaveModeConfig() {
@@ -338,76 +426,9 @@ export function App() {
         }),
       });
       setModeConfig(saved);
-      setNoticeMsg(`模式配置已保存，新版本：${saved.mode_config_revision}`);
+      setModeDirty(false);
+      setNoticeMsg("模式配置已保存并下发，只影响新任务或未发送的空会话。");
       await loadAllAdminData(modeConfig.project_id);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleToggleProvider(p: ProviderItem) {
-    setBusy(true);
-    setErrorMsg(null);
-    setNoticeMsg(null);
-    try {
-      const res = await apiFetch<{ active: boolean; notice?: string | null }>(
-        `/admin/v1/providers/${encodeURIComponent(p.provider_id)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ active: !p.active }),
-        }
-      );
-      setNoticeMsg(
-        res.notice || `供应商 ${p.provider_id} 状态已更新为 ${!p.active ? "启用" : "停用"}`
-      );
-      await loadAllAdminData();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function startEditProvider(p: ProviderItem) {
-    setEditingProviderId(p.provider_id);
-    setEditProvKind(p.kind);
-    setEditProvAnthUrl(p.anthropic_base_url);
-    setEditProvOaiUrl(p.openai_base_url);
-    setEditProvEnvVar(p.api_key_env_var);
-    setErrorMsg(null);
-    setNoticeMsg(null);
-  }
-
-  async function handleSaveProviderEdit() {
-    if (!editingProviderId) return;
-    if (
-      !window.confirm(
-        `确认保存供应商 ${editingProviderId} 的端点与密钥变量配置？\n若修改端点、类型或密钥变量，仅影响新 Run，运行中的 Run 将暂停。`
-      )
-    ) {
-      return;
-    }
-    setBusy(true);
-    setErrorMsg(null);
-    setNoticeMsg(null);
-    try {
-      const res = await apiFetch<{ binding_changed?: boolean; notice?: string | null }>(
-        `/admin/v1/providers/${encodeURIComponent(editingProviderId)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            kind: editProvKind.trim(),
-            anthropic_base_url: editProvAnthUrl.trim(),
-            openai_base_url: editProvOaiUrl.trim(),
-            api_key_env_var: editProvEnvVar.trim(),
-          }),
-        }
-      );
-      setNoticeMsg(res.notice || `供应商 ${editingProviderId} 配置已更新`);
-      setEditingProviderId(null);
-      await loadAllAdminData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -420,7 +441,7 @@ export function App() {
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const res = await apiFetch<{ catalog_revision: string; binding_changed?: boolean; notice?: string | null }>(
+      const res = await apiFetch<{ catalog_revision: string; notice?: string | null }>(
         `/admin/v1/models/${encodeURIComponent(m.model_id)}`,
         {
           method: "PUT",
@@ -435,11 +456,7 @@ export function App() {
           }),
         }
       );
-      setNoticeMsg(
-        res.notice
-          ? `${res.notice}（目录版本 ${res.catalog_revision}）`
-          : `模型 ${m.model_id} 已更新（目录版本 ${res.catalog_revision}），桌面端下次刷新即生效`
-      );
+      setNoticeMsg(res.notice || `模型「${m.model_id}」已更新，桌面端下次刷新即生效。`);
       await loadAllAdminData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -465,67 +482,8 @@ export function App() {
         }),
       });
       setNewModelId("");
-      setNoticeMsg(`已新增/更新模型 ${mid}`);
-      await loadAllAdminData();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleToggleProjectExternalNet(proj: ProjectItem) {
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      await apiFetch(`/admin/v1/projects/${encodeURIComponent(proj.project_id)}`, {
-        method: "PUT",
-        body: JSON.stringify({ external_network_enabled: !proj.external_network_enabled }),
-      });
-      setNoticeMsg(`项目 ${proj.project_id} 外网开关已更新`);
-      await loadAllAdminData();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleChangeProjectCeiling(proj: ProjectItem, ceiling: string) {
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      await apiFetch(`/admin/v1/projects/${encodeURIComponent(proj.project_id)}`, {
-        method: "PUT",
-        body: JSON.stringify({ approval_mode_ceiling: ceiling }),
-      });
-      setNoticeMsg(`项目 ${proj.project_id} 审批上限已更新为 ${ceiling}`);
-      await loadAllAdminData();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleRevokeMemberKnowledge(projectId: string, member: ProjectMember) {
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const alreadyRevoked = member.revoked_capabilities.includes("knowledge.source_snippet.read");
-      const nextRevoked = alreadyRevoked
-        ? member.revoked_capabilities.filter((c) => c !== "knowledge.source_snippet.read")
-        : [...member.revoked_capabilities, "knowledge.source_snippet.read"];
-      await apiFetch(
-        `/admin/v1/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(
-          member.account_id
-        )}/acl`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ revoked_capabilities: nextRevoked }),
-        }
-      );
-      setNoticeMsg(`已即时更新 ${member.account_id} 在 ${projectId} 的 ACL 撤权状态`);
+      setAddModelOpen(false);
+      setNoticeMsg(`已新增/更新模型「${mid}」`);
       await loadAllAdminData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -545,9 +503,8 @@ export function App() {
           body: JSON.stringify({ is_research_class: !r.is_research_class }),
         }
       );
-      setNoticeMsg(
-        `已生成新角色版本 ${updated.role_version_id}（原版本 ${r.role_version_id} 保持不可变）`
-      );
+      setNoticeMsg(`角色「${updated.role_name}」已生成新版本（原版本保持不可变）`);
+      setDetailRole(null);
       await loadAllAdminData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -556,58 +513,58 @@ export function App() {
     }
   }
 
-  async function handleUpdateRetention(pol: RetentionPolicy, rawDays: string) {
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      const days = rawDays.trim() === "" ? null : Number.parseInt(rawDays, 10);
-      await apiFetch(
-        `/admin/v1/archives/retention-policies/${encodeURIComponent(pol.resource_category)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({ retention_days: days }),
-        }
-      );
-      setNoticeMsg(`归档类目 ${pol.resource_category} 保留期限已更新`);
-      await loadAllAdminData();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const orderedModeKeys = useMemo(() => {
+    if (!modeConfig) return [];
+    const keys = Object.keys(modeConfig.modes);
+    const known = MODE_ORDER.filter((k) => keys.includes(k));
+    const rest = keys.filter((k) => !MODE_ORDER.includes(k as (typeof MODE_ORDER)[number]));
+    return [...known, ...rest];
+  }, [modeConfig]);
+
+  const userInitial = identity?.display_name
+    ? Array.from(identity.display_name.trim())[0] || "管"
+    : "管";
 
   if (!session) {
     return (
-      <div>
-        <div className="topbar">
+      <div className="onb">
+        <div className="onb-card">
+          <div className="onb-logo">RJ</div>
           <h1>RJDeskTop 企业管理台</h1>
-          <span className="badge">
-            OIDC: {authConfig ? authConfig.oidc_mode.toUpperCase() : "加载中..."}
-          </span>
-        </div>
-        <div className="layout">
-          {errorMsg && <div className="alert error">{errorMsg}</div>}
-          <div className="card" style={{ maxWidth: 520, margin: "48px auto" }}>
-            <h2>管理员身份认证（OIDC PKCE S256）</h2>
-            <p className="muted">
-              通过企业 OIDC 身份源（{authConfig?.oidc_mode === "keycloak" ? "Keycloak" : "Cloud Core 内置 OIDC"}）登录管理台。
-              登录令牌仅用于控制面管理，模型与网关凭据由云端托管，不暴露给前端。
-            </p>
-            {authConfig && (
-              <div className="muted mono" style={{ marginBottom: 16 }}>
-                Issuer: {authConfig.issuer}
-                <br />
-                Client: {authConfig.client_id}
+          <p className="lead">
+            通过企业统一身份认证登录管理控制台。模型与网关凭据由云端托管，不暴露给前端。
+          </p>
+          {errorMsg && <Notice tone="bad">{errorMsg}</Notice>}
+          <Button
+            variant="primary"
+            size="lg"
+            style={{ width: "100%" }}
+            disabled={!authConfig || busy}
+            loading={!authConfig || busy}
+            onClick={() => authConfig && void startAdminOidcLogin(authConfig)}
+          >
+            前往企业登录页授权
+          </Button>
+          {authConfig && (
+            <details className="onb-details">
+              <summary>身份连接详情</summary>
+              <div className="mono" style={{ marginTop: 8, lineHeight: 1.65 }}>
+                <div>认证模式：{authConfig.oidc_mode === "keycloak" ? "Keycloak" : "内置认证"}</div>
+                <div>Issuer：{authConfig.issuer}</div>
+                <div>Client：{authConfig.client_id}</div>
               </div>
-            )}
-            <button
-              className="btn primary"
-              disabled={!authConfig || busy}
-              onClick={() => authConfig && void startAdminOidcLogin(authConfig)}
-            >
-              前往企业登录页授权
-            </button>
+            </details>
+          )}
+          <div className="onb-foot">
+            <SegmentedControl
+              value={themeMode}
+              onChange={setThemeMode}
+              options={[
+                { value: "auto", label: "自动" },
+                { value: "light", label: "浅色" },
+                { value: "dark", label: "深色" },
+              ]}
+            />
           </div>
         </div>
       </div>
@@ -615,744 +572,847 @@ export function App() {
   }
 
   return (
-    <div>
-      <div className="topbar">
-        <h1>RJDeskTop 企业管理台</h1>
-        <div className="topbar-meta">
-          <span className="badge ok">
-            OIDC: {authConfig?.oidc_mode ?? "builtin"}
-          </span>
-          <span>
-            {identity ? `${identity.display_name} (${identity.account_id})` : "加载身份中..."}
-          </span>
+    <div className="admin">
+      <aside className="admin-side">
+        <div className="brand">
+          <span className="proj-mark">RJ</span>
+          <div>
+            管理控制台
+            <br />
+            <small>Web · 企业治理</small>
+          </div>
+        </div>
+
+        {visibleNavItems.map((item) => (
           <button
-            className="btn"
+            key={item.id}
+            type="button"
+            className={`admin-nav-btn ${tab === item.id ? "on" : ""}`}
+            onClick={() => setTab(item.id)}
+          >
+            <Icon name={item.icon} />
+            <span>{item.label}</span>
+            {item.id === "market" && pendingMarketCount > 0 && (
+              <span className="admin-nav-count">{pendingMarketCount}</span>
+            )}
+          </button>
+        ))}
+
+        <div className="admin-side-foot">
+          <div className="micro faint" style={{ padding: "0 6px" }}>
+            外观主题
+          </div>
+          <SegmentedControl
+            value={themeMode}
+            onChange={setThemeMode}
+            options={[
+              { value: "auto", label: "自动" },
+              { value: "light", label: "浅色" },
+              { value: "dark", label: "深色" },
+            ]}
+          />
+        </div>
+      </aside>
+
+      <div className="admin-main">
+        <header className="admin-top">
+          <span className="grow">{window.location.host || "admin.rj.example"}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            loading={busy}
+            onClick={() => void loadAllAdminData()}
+          >
+            <Icon name="refresh" size="sm" />
+            刷新
+          </Button>
+          <span className="avatar" aria-hidden="true">
+            {userInitial}
+          </span>
+          <span style={{ color: "var(--text)" }}>
+            {identity ? identity.display_name : "加载中…"}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
             onClick={() => {
+              const prevSession = session;
               clearStoredSession();
               setSession(null);
               setIdentity(null);
+              setUsage(null);
+              setProjects([]);
+              setModeConfig(null);
+              setErrorMsg(null);
+              setNoticeMsg(null);
+              setTab("modes");
+              void logoutAdminOidc(authConfig, prevSession);
             }}
           >
-            退出登录
-          </button>
-        </div>
-      </div>
+            <Icon name="logout" size="sm" />
+            退出
+          </Button>
+        </header>
 
-      <div className="layout">
-        {errorMsg && <div className="alert error">{errorMsg}</div>}
-        {noticeMsg && <div className="alert ok">{noticeMsg}</div>}
+        <div className="page-in">
+          {errorMsg && <Notice tone="bad">{errorMsg}</Notice>}
+          {noticeMsg && <Notice tone="ok">{noticeMsg}</Notice>}
+          {!identity && busy && <div className="faint small">正在加载账户与权限…</div>}
 
-        <div className="tabs">
-          <button
-            className={`tab-btn ${tab === "modes" ? "active" : ""}`}
-            onClick={() => setTab("modes")}
-          >
-            模式与角色配置
-          </button>
-          <button
-            className={`tab-btn ${tab === "models" ? "active" : ""}`}
-            onClick={() => setTab("models")}
-          >
-            模型目录与供应商
-          </button>
-          <button
-            className={`tab-btn ${tab === "projects" ? "active" : ""}`}
-            onClick={() => setTab("projects")}
-          >
-            项目与权限 ACL
-          </button>
-          <button
-            className={`tab-btn ${tab === "knowledge" ? "active" : ""}`}
-            onClick={() => setTab("knowledge")}
-          >
-            知识索引与归档策略
-          </button>
-          <button
-            className={`tab-btn ${tab === "market" ? "active" : ""}`}
-            onClick={() => setTab("market")}
-          >
-            市场审核与管理
-          </button>
-          <button
-            className={`tab-btn ${tab === "audit" ? "active" : ""}`}
-            onClick={() => setTab("audit")}
-          >
-            网关推理与审计日志
-          </button>
-          <button className="btn" disabled={busy} onClick={() => void loadAllAdminData()}>
-            刷新全部
-          </button>
-        </div>
-
-        {tab === "modes" && (
-          <>
-            <div className="card">
-              <div className="row" style={{ justifyContent: "space-between" }}>
-                <div>
-                  <h2 style={{ marginBottom: 4 }}>模式 × 角色 → CLI + 模型配置（06 §5）</h2>
-                  <div className="muted">
-                    保存时服务端强制校验 06 §8 双层规则（运维禁止 Hermes、调研类禁止运维、OS 沙箱匹配）及协议能力；仅影响新任务或未发送的空会话。
-                  </div>
+          {isAdmin && tab === "modes" && (
+            <>
+              <div className="page-h">
+                <div className="grow">
+                  <h1>模式与角色配置</h1>
+                  <p>
+                    为五种固定模式中的每个角色指定 CLI
+                    与模型，保存后下发到所有桌面端。用户不能在新建任务时修改。
+                  </p>
                 </div>
                 <div className="row">
-                  <label>
-                    项目：
-                    <select
-                      value={selectedProjectId}
-                      onChange={(e) => void handleSelectProject(e.target.value)}
-                    >
-                      {projects.map((p) => (
-                        <option key={p.project_id} value={p.project_id}>
-                          {p.name} ({p.project_id})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <Select
+                    style={{ width: 200 }}
+                    aria-label="选择项目"
+                    value={selectedProjectId}
+                    onChange={(e) => void handleSelectProject(e.target.value)}
+                  >
+                    {projects.map((p) => (
+                      <option key={p.project_id} value={p.project_id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </Select>
                   {modeConfig && (
-                    <span className="badge mono">{modeConfig.mode_config_revision}</span>
+                    <Tag title={`修订版本：${modeConfig.mode_config_revision}`}>
+                      {formatModeRevisionBadge(modeConfig.mode_config_revision)}
+                    </Tag>
                   )}
-                  <button
-                    className="btn primary"
-                    disabled={busy || !modeConfig}
+                  <Button
+                    variant="primary"
+                    disabled={busy || !modeConfig || !modeDirty}
                     onClick={() => void handleSaveModeConfig()}
                   >
-                    保存并下发新版本
-                  </button>
+                    保存并下发
+                  </Button>
                 </div>
               </div>
+
+              <Notice tone="info">
+                只影响新任务，运行中的任务模型不变。建议作者与审查者使用不同 CLI、不同模型，审查才有独立性。
+              </Notice>
 
               {modeConfig && modeConfig.diversity_warnings.length > 0 && (
-                <div className="alert warn" style={{ marginTop: 12 }}>
+                <Notice tone="warn">
                   <strong>同模型多样性提醒：</strong>
                   {modeConfig.diversity_warnings.join("；")}
-                </div>
+                </Notice>
               )}
 
+              {modeConfig &&
+                orderedModeKeys.map((modeKey) => {
+                  const entries = modeConfig.modes[modeKey] || [];
+                  const sameModel = hasSameModelAuthorReviewer(entries, modeKey);
+                  return (
+                    <Section
+                      key={modeKey}
+                      title={MODE_LABELS[modeKey] || modeKey}
+                      actions={
+                        sameModel ? (
+                          <Pill tone="warn">
+                            <Icon name="alert" size="sm" />
+                            作者与审查者同模型
+                          </Pill>
+                        ) : undefined
+                      }
+                    >
+                      <div style={{ overflowX: "auto" }}>
+                        <table className="tbl">
+                          <thead>
+                            <tr>
+                              <th>角色</th>
+                              <th>协作位</th>
+                              <th>CLI</th>
+                              <th>模型</th>
+                              <th>状态</th>
+                              <th></th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {entries.map((entry, idx) => {
+                              const roleMeta = roleById.get(entry.role_id) || null;
+                              return (
+                                <tr key={`${modeKey}-${entry.role_id}-${idx}`}>
+                                  <td>
+                                    <div className="row" style={{ gap: 6 }}>
+                                      <strong>{entry.role_name}</strong>
+                                      {roleMeta?.is_research_class && (
+                                        <Pill title="调研类角色受限，不能进入运维模式或获得部署权限">
+                                          调研类
+                                        </Pill>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="small muted">
+                                    {POSITION_LABELS[entry.position] || entry.position}
+                                    {entry.optional ? " · 可选" : ""}
+                                  </td>
+                                  <td>
+                                    <Select
+                                      style={{ height: 28, width: 132 }}
+                                      aria-label={`${entry.role_name} CLI`}
+                                      value={entry.cli}
+                                      onChange={(e) =>
+                                        updateAssignmentField(modeKey, idx, {
+                                          cli: e.target.value as CliKind,
+                                        })
+                                      }
+                                    >
+                                      <option value="hermes">Hermes</option>
+                                      <option value="opencode">OpenCode</option>
+                                      <option value="codex">Codex</option>
+                                    </Select>
+                                  </td>
+                                  <td>
+                                    <Select
+                                      style={{ height: 28, width: 250 }}
+                                      aria-label={`${entry.role_name} 模型`}
+                                      value={entry.model_id}
+                                      onChange={(e) =>
+                                        updateAssignmentField(modeKey, idx, {
+                                          model_id: e.target.value,
+                                        })
+                                      }
+                                    >
+                                      {renderGroupedModelOptions(entry.cli)}
+                                    </Select>
+                                  </td>
+                                  <td>
+                                    {entry.available ? (
+                                      <Pill tone="ok">可用</Pill>
+                                    ) : (
+                                      <Pill tone="bad" title={entry.unavailable_reason || undefined}>
+                                        不可用
+                                      </Pill>
+                                    )}
+                                  </td>
+                                  <td style={{ textAlign: "right" }}>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() =>
+                                        setDetailRole({ role: roleMeta, assignment: entry })
+                                      }
+                                    >
+                                      查看角色
+                                    </Button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </Section>
+                  );
+                })}
+
               {modeConfig && (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>模式</th>
-                      <th>角色</th>
-                      <th>协作位</th>
-                      <th>执行 CLI</th>
-                      <th>配置模型</th>
-                      <th>状态</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {Object.entries(modeConfig.modes).map(([modeName, entries]) =>
-                      entries.map((entry, idx) => (
-                        <tr key={`${modeName}-${entry.role_id}-${idx}`}>
-                          <td className="mono">{modeName}</td>
-                          <td>
-                            {entry.role_name} <span className="muted mono">({entry.role_id})</span>
+                <Section
+                  title="自定义模式 · 各 CLI 的模型"
+                  description="用户在自定义编排中选择 CLI，模型按这里自动带出。"
+                >
+                  <table className="tbl">
+                    <tbody>
+                      {(["hermes", "opencode", "codex"] as CliKind[]).map((cli) => (
+                        <tr key={cli}>
+                          <td style={{ width: 180 }}>
+                            <span className="row">
+                              <AgentAvatar cli={cli} />
+                              <span>{cliDisplayName(cli)}</span>
+                            </span>
                           </td>
-                          <td className="mono">{entry.position}</td>
                           <td>
-                            <select
-                              value={entry.cli}
-                              onChange={(e) =>
-                                updateAssignmentField(modeName, idx, {
-                                  cli: e.target.value as CliKind,
-                                })
-                              }
+                            <Select
+                              style={{ height: 28, width: 250 }}
+                              aria-label={`自定义模式 ${cliDisplayName(cli)} 默认模型`}
+                              value={modeConfig.custom_cli_defaults[cli] || ""}
+                              onChange={(e) => {
+                                setModeConfig({
+                                  ...modeConfig,
+                                  custom_cli_defaults: {
+                                    ...modeConfig.custom_cli_defaults,
+                                    [cli]: e.target.value,
+                                  },
+                                });
+                                setModeDirty(true);
+                              }}
                             >
-                              <option value="hermes">hermes</option>
-                              <option value="opencode">opencode</option>
-                              <option value="codex">codex</option>
-                            </select>
-                          </td>
-                          <td>
-                            <select
-                              value={entry.model_id}
-                              onChange={(e) =>
-                                updateAssignmentField(modeName, idx, {
-                                  model_id: e.target.value,
-                                })
-                              }
-                            >
-                              {models.map((m) => (
-                                <option key={m.model_id} value={m.model_id}>
-                                  {m.model_id} [{m.provider_id}]
-                                  {!m.effective_available ? " (不可用)" : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td>
-                            {entry.available ? (
-                              <span className="badge ok">可用</span>
-                            ) : (
-                              <span className="badge danger">
-                                {entry.unavailable_reason || "不可用"}
-                              </span>
-                            )}
+                              {renderGroupedModelOptions(cli)}
+                            </Select>
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ))}
+                    </tbody>
+                  </table>
+                </Section>
               )}
 
-              {modeConfig && (
-                <div style={{ marginTop: 16 }}>
-                  <h3>自定义模式默认 CLI → 模型</h3>
-                  <div className="row">
-                    {(["hermes", "opencode", "codex"] as CliKind[]).map((cli) => (
-                      <label key={cli}>
-                        <span className="mono">{cli}</span>：
-                        <select
-                          value={modeConfig.custom_cli_defaults[cli] || ""}
-                          onChange={(e) =>
-                            setModeConfig({
-                              ...modeConfig,
-                              custom_cli_defaults: {
-                                ...modeConfig.custom_cli_defaults,
-                                [cli]: e.target.value,
-                              },
-                            })
-                          }
-                        >
-                          {models.map((m) => (
-                            <option key={m.model_id} value={m.model_id}>
-                              {m.model_id} ({m.provider_id})
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="card">
-              <h2>角色目录与安全基线（06 §6 / §8）</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>角色</th>
-                    <th>版本 ID</th>
-                    <th>调研类标记</th>
-                    <th>OS 沙箱要求</th>
-                    <th>兼容 CLI</th>
-                    <th>最大能力</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {roles.map((r) => (
-                    <tr key={r.role_version_id}>
-                      <td>{r.role_name}</td>
-                      <td className="mono">{r.role_version_id}</td>
-                      <td>
-                        {r.is_research_class ? (
-                          <span className="badge warn">调研类</span>
-                        ) : (
-                          <span className="badge">普通</span>
-                        )}
-                      </td>
-                      <td>{r.requires_os_sandbox ? "是" : "否"}</td>
-                      <td className="mono">{r.allowed_clis.join(", ")}</td>
-                      <td className="mono">{r.max_capabilities.join(", ")}</td>
-                      <td>
-                        <button
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => void handleToggleRoleResearch(r)}
-                        >
-                          切换调研标记
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {tab === "models" && (
-          <>
-            <div className="card">
-              <h2>供应商列表与切换（06 §5 / P-02）</h2>
-              <div className="muted">
-                切换模型所属供应商仅影响新 Run；运行中的 Run 将在下次推理时暂停（不静默切换），并记录审计。真实 API Key 仅读取服务端环境变量，不在此界面明文回显。
-              </div>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Provider ID</th>
-                    <th>名称</th>
-                    <th>类型</th>
-                    <th>OpenAI 兼容端点</th>
-                    <th>环境变量</th>
-                    <th>凭据状态</th>
-                    <th>状态</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {providers.map((p) => (
-                    <tr key={p.provider_id}>
-                      <td className="mono">{p.provider_id}</td>
-                      <td>{p.name}</td>
-                      <td className="mono">{p.kind}</td>
-                      <td className="mono">{p.openai_base_url}</td>
-                      <td className="mono">{p.api_key_env_var}</td>
-                      <td>
-                        {p.api_key_configured ? (
-                          <span className="badge ok">已配置</span>
-                        ) : (
-                          <span className="badge warn">未配置</span>
-                        )}
-                      </td>
-                      <td>
-                        {p.active ? (
-                          <span className="badge ok">启用</span>
-                        ) : (
-                          <span className="badge danger">停用</span>
-                        )}
-                      </td>
-                      <td className="row">
-                        <button
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => void handleToggleProvider(p)}
-                        >
-                          {p.active ? "停用供应商" : "启用供应商"}
-                        </button>
-                        <button
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => startEditProvider(p)}
-                        >
-                          编辑端点/变量
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {editingProviderId && (
-                <div className="card" style={{ marginTop: 12 }}>
-                  <h3>编辑供应商：{editingProviderId}</h3>
-                  <div className="muted" style={{ marginBottom: 8 }}>
-                    修改端点、类型或密钥变量仅影响新 Run，运行中的 Run 将暂停（下次推理返回 409）。
-                  </div>
-                  <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-                    <input
-                      placeholder="kind（如 volcengine / bailian）"
-                      value={editProvKind}
-                      onChange={(e) => setEditProvKind(e.target.value)}
-                    />
-                    <input
-                      style={{ minWidth: 280 }}
-                      placeholder="anthropic_base_url"
-                      value={editProvAnthUrl}
-                      onChange={(e) => setEditProvAnthUrl(e.target.value)}
-                    />
-                    <input
-                      style={{ minWidth: 280 }}
-                      placeholder="openai_base_url"
-                      value={editProvOaiUrl}
-                      onChange={(e) => setEditProvOaiUrl(e.target.value)}
-                    />
-                    <input
-                      style={{ minWidth: 220 }}
-                      placeholder="api_key_env_var"
-                      value={editProvEnvVar}
-                      onChange={(e) => setEditProvEnvVar(e.target.value)}
-                    />
-                    <button
-                      className="btn primary"
-                      disabled={busy}
-                      onClick={() => void handleSaveProviderEdit()}
-                    >
-                      保存供应商配置
-                    </button>
-                    <button
-                      className="btn"
-                      disabled={busy}
-                      onClick={() => setEditingProviderId(null)}
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="card">
-              <h2>模型目录与紧急停用</h2>
-              <div className="row" style={{ marginBottom: 12 }}>
-                <input
-                  placeholder="新模型 ID（如 ark-custom-1）"
-                  value={newModelId}
-                  onChange={(e) => setNewModelId(e.target.value)}
-                />
-                <select
-                  value={newModelProvider}
-                  onChange={(e) => setNewModelProvider(e.target.value)}
-                >
-                  {providers.map((p) => (
-                    <option key={p.provider_id} value={p.provider_id}>
-                      {p.provider_id}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  placeholder="上游模型名（upstream_model）"
-                  value={newModelUpstream}
-                  onChange={(e) => setNewModelUpstream(e.target.value)}
-                />
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={newModelResponses}
-                    onChange={(e) => setNewModelResponses(e.target.checked)}
-                  />{" "}
-                  支持 Responses API
-                </label>
-                <button className="btn primary" disabled={busy} onClick={() => void handleAddModel()}>
-                  新增/更新模型
-                </button>
-              </div>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Model ID</th>
-                    <th>所属供应商（可切换）</th>
-                    <th>上游模型</th>
-                    <th>协议/能力</th>
-                    <th>目录版本</th>
-                    <th>有效状态</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {models.map((m) => (
-                    <tr key={m.model_id}>
-                      <td className="mono">{m.model_id}</td>
-                      <td>
-                        <select
-                          value={m.provider_id}
-                          disabled={busy}
-                          onChange={(e) => {
-                            const nextProvider = e.target.value;
-                            if (nextProvider === m.provider_id) return;
-                            if (
-                              !window.confirm(
-                                `确认将模型 ${m.model_id} 从 ${m.provider_id} 切换至 ${nextProvider}？\n切换仅影响新 Run，运行中的 Run 将暂停（不静默切换供应商）。`
-                              )
-                            ) {
-                              return;
-                            }
-                            void handleUpdateModel(m, { provider_id: nextProvider });
-                          }}
-                        >
-                          {providers.map((p) => (
-                            <option key={p.provider_id} value={p.provider_id}>
-                              {p.provider_id} ({p.active ? "启用" : "停用"})
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="mono">{m.upstream_model}</td>
-                      <td className="mono">
-                        {m.supports_responses_api ? "Responses+Chat" : "ChatOnly"}
-                        {m.supports_vision ? " · Vision" : ""}
-                      </td>
-                      <td className="mono">{m.catalog_revision}</td>
-                      <td>
-                        {m.effective_available ? (
-                          <span className="badge ok">可用</span>
-                        ) : (
-                          <span className="badge danger">
-                            {m.unavailable_reason || "不可用"}
-                          </span>
-                        )}
-                      </td>
-                      <td className="row">
-                        <button
-                          className={`btn ${m.emergency_disabled ? "primary" : "danger"}`}
-                          disabled={busy}
-                          onClick={() =>
-                            void handleUpdateModel(m, {
-                              emergency_disabled: !m.emergency_disabled,
-                              unavailable_reason: !m.emergency_disabled
-                                ? "管理员紧急停用（桌面端任务应暂停而不偷换模型）"
-                                : null,
-                            })
-                          }
-                        >
-                          {m.emergency_disabled ? "解除紧急停用" : "紧急停用"}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {tab === "projects" && (
-          <div className="card">
-            <h2>项目配置与成员权限 / 即时 ACL 撤销（01 §7 / 06 §13）</h2>
-            {projects.map((proj) => (
-              <div
-                key={proj.project_id}
-                style={{ borderTop: "1px solid var(--border)", paddingTop: 12, marginTop: 12 }}
+              <Section
+                title="角色目录与安全基线"
+                description="管理内置与已发布角色的安全属性；调研类角色限制仅对新版本生效。"
               >
-                <div className="row" style={{ justifyContent: "space-between" }}>
-                  <div>
-                    <strong>{proj.name}</strong>{" "}
-                    <span className="mono muted">({proj.project_id})</span>
-                    {proj.canonical_repo_https_url && (
-                      <div className="mono muted">Repo: {proj.canonical_repo_https_url}</div>
-                    )}
-                  </div>
-                  <div className="row">
-                    <label>
-                      最高审批模式：
-                      <select
-                        value={proj.approval_mode_ceiling}
-                        disabled={busy}
-                        onChange={(e) => void handleChangeProjectCeiling(proj, e.target.value)}
-                      >
-                        <option value="manual">manual（手动）</option>
-                        <option value="auto">auto（自动）</option>
-                        <option value="full_access">full_access（完全权限）</option>
-                      </select>
-                    </label>
-                    <button
-                      className="btn"
-                      disabled={busy}
-                      onClick={() => void handleToggleProjectExternalNet(proj)}
-                    >
-                      外网：{proj.external_network_enabled ? "已开启" : "已关闭"}（切换）
-                    </button>
-                  </div>
-                </div>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>成员账号</th>
-                      <th>类型</th>
-                      <th>成员审批上限</th>
-                      <th>当前生效能力</th>
-                      <th>已即时撤销能力</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {proj.members.map((mem) => (
-                      <tr key={mem.account_id}>
-                        <td>
-                          {mem.display_name}{" "}
-                          <span className="mono muted">({mem.account_id})</span>
-                        </td>
-                        <td className="mono">{mem.actor_type}</td>
-                        <td className="mono">{mem.approval_mode_ceiling}</td>
-                        <td className="mono">{mem.effective_capabilities.join(", ")}</td>
-                        <td className="mono">
-                          {mem.revoked_capabilities.length > 0
-                            ? mem.revoked_capabilities.join(", ")
-                            : "无"}
-                        </td>
-                        <td>
-                          <button
-                            className="btn"
-                            disabled={busy}
-                            onClick={() => void handleRevokeMemberKnowledge(proj.project_id, mem)}
-                          >
-                            {mem.revoked_capabilities.includes("knowledge.source_snippet.read")
-                              ? "恢复片段读取 ACL"
-                              : "即时撤销片段读取"}
-                          </button>
-                        </td>
+                <div style={{ overflowX: "auto" }}>
+                  <table className="tbl">
+                    <thead>
+                      <tr>
+                        <th>角色</th>
+                        <th>分类</th>
+                        <th>沙箱要求</th>
+                        <th>兼容 CLI</th>
+                        <th>状态</th>
+                        <th></th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {roles.map((r) => {
+                        const st = statusDisplay(r.status);
+                        return (
+                          <tr key={r.role_version_id}>
+                            <td>
+                              <strong>{r.role_name}</strong>
+                            </td>
+                            <td>
+                              {r.is_research_class ? (
+                                <Pill tone="warn">调研类</Pill>
+                              ) : (
+                                <Pill>普通</Pill>
+                              )}
+                            </td>
+                            <td className="small muted">
+                              {r.requires_os_sandbox ? "需要 OS 沙箱" : "无需"}
+                            </td>
+                            <td>
+                              <span className="row" style={{ gap: 6 }}>
+                                {r.allowed_clis.map((cli) => (
+                                  <span key={cli} className="row" style={{ gap: 4 }}>
+                                    <AgentAvatar cli={cli} />
+                                    <span className="small">{cliDisplayName(cli)}</span>
+                                  </span>
+                                ))}
+                              </span>
+                            </td>
+                            <td>
+                              <Pill tone={st.tone}>{st.label}</Pill>
+                            </td>
+                            <td style={{ textAlign: "right" }}>
+                              <span className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                                <Button
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => void handleToggleRoleResearch(r)}
+                                >
+                                  切换调研标记
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => setDetailRole({ role: r })}
+                                >
+                                  详情
+                                </Button>
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </Section>
+            </>
+          )}
+
+          {isAdmin && tab === "models" && (
+            <>
+              <div className="page-h">
+                <div className="grow">
+                  <h1>模型目录</h1>
+                  <p>
+                    模型列表从各供应商的接口自动同步，也可以在“供应商与密钥”中手动刷新。这里决定哪些模型可以在“模式与角色配置”中选择。
+                  </p>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  <Button onClick={() => setTab("providers")}>
+                    <Icon name="key" size="sm" />
+                    供应商与密钥
+                  </Button>
+                  <Button variant="primary" onClick={() => setAddModelOpen(true)}>
+                    <Icon name="plus" size="sm" />
+                    新增模型
+                  </Button>
+                </div>
               </div>
-            ))}
+
+              <Notice tone="info">
+                停用模型后，使用它的配置在桌面端显示为不可运行；运行中的任务会暂停，不会换成别的模型。
+              </Notice>
+
+              <Section title="模型列表">
+                <div style={{ overflowX: "auto" }}>
+                  <table className="tbl">
+                    <thead>
+                      <tr>
+                        <th>模型</th>
+                        <th>供应商</th>
+                        <th>来源</th>
+                        <th style={{ textAlign: "center" }}>
+                          <span className="row" style={{ justifyContent: "center", gap: 5 }}>
+                            <AgentAvatar cli="hermes" />
+                            <span>Hermes</span>
+                          </span>
+                        </th>
+                        <th style={{ textAlign: "center" }}>
+                          <span className="row" style={{ justifyContent: "center", gap: 5 }}>
+                            <AgentAvatar cli="opencode" />
+                            <span>OpenCode</span>
+                          </span>
+                        </th>
+                        <th style={{ textAlign: "center" }}>
+                          <span className="row" style={{ justifyContent: "center", gap: 5 }}>
+                            <AgentAvatar cli="codex" />
+                            <span>Codex</span>
+                          </span>
+                        </th>
+                        <th>状态</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {models.map((m) => {
+                        const enabled = !m.emergency_disabled && m.effective_available;
+                        const hermesOk = m.effective_available;
+                        const opencodeOk = m.effective_available;
+                        return (
+                          <tr key={m.model_id}>
+                            <td>
+                              <div className="mono">{m.model_id}</div>
+                              {(m.aliases.length > 0 || m.supports_vision) && (
+                                <div className="faint small">
+                                  {m.aliases[0] || (m.supports_vision ? "支持图片输入" : "")}
+                                </div>
+                              )}
+                            </td>
+                            <td className="small">{m.provider_name}</td>
+                            <td className="small">
+                              {m.source === "auto_discovered" ? (
+                                <Pill tone="accent">
+                                  自动发现{m.is_new ? " · 新" : ""}
+                                </Pill>
+                              ) : (
+                                <span className="faint">已登记</span>
+                              )}
+                            </td>
+                            <td style={{ textAlign: "center" }}>
+                              {hermesOk ? (
+                                <Pill tone="ok">可用</Pill>
+                              ) : (
+                                <Pill tone="bad">不可用</Pill>
+                              )}
+                            </td>
+                            <td style={{ textAlign: "center" }}>
+                              {opencodeOk ? (
+                                <Pill tone="ok">可用</Pill>
+                              ) : (
+                                <Pill tone="bad">不可用</Pill>
+                              )}
+                            </td>
+                            <td style={{ textAlign: "center" }}>
+                              {!m.effective_available ? (
+                                <Pill tone="bad">不可用</Pill>
+                              ) : m.codex_protocol_status === "pending_verification" ? (
+                                <Pill tone="warn" title="F-04：新发现模型需验证 Codex Responses 协议">
+                                  协议待实测
+                                </Pill>
+                              ) : m.supports_responses_api ? (
+                                <Pill tone="ok">可用</Pill>
+                              ) : (
+                                <Pill tone="bad" title="不支持 OpenAI Responses 协议（F-04）">
+                                  不支持
+                                </Pill>
+                              )}
+                            </td>
+                            <td>
+                              <div className="row" style={{ gap: 8 }}>
+                                <Switch
+                                  checked={!m.emergency_disabled}
+                                  disabled={busy}
+                                  label={m.emergency_disabled ? `启用 ${m.model_id}` : `停用 ${m.model_id}`}
+                                  onToggle={() =>
+                                    void handleUpdateModel(m, {
+                                      emergency_disabled: !m.emergency_disabled,
+                                      unavailable_reason: !m.emergency_disabled
+                                        ? "管理员紧急停用（桌面端任务将暂停而不偷换模型）"
+                                        : null,
+                                    })
+                                  }
+                                />
+                                <span className="small">
+                                  {enabled ? "启用" : m.emergency_disabled ? "已停用" : "不可用"}
+                                </span>
+                              </div>
+                            </td>
+                            <td style={{ textAlign: "right" }}>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setDetailModel(m)}
+                              >
+                                详情
+                              </Button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </Section>
+              <div className="faint small">
+                “协议待实测”对应门禁 F-04：Codex 主要使用 OpenAI Responses 协议。
+              </div>
+            </>
+          )}
+
+          {isAdmin && tab === "providers" && (
+            <ProvidersTab
+              apiFetch={apiFetch}
+              providers={providers}
+              models={models}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              onRefresh={() => loadAllAdminData()}
+            />
+          )}
+
+          {isAdmin && tab === "users" && (
+            <UsersTab
+              apiFetch={apiFetch}
+              users={users}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              onRefresh={() => loadAllAdminData()}
+            />
+          )}
+
+          {isAdmin && tab === "projects" && (
+            <ProjectsTab
+              apiFetch={apiFetch}
+              projects={projects}
+              users={users}
+              projectRoles={projectRoles}
+              activeProjectId={activeMemberProjectId}
+              setActiveProjectId={setActiveMemberProjectId}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              onRefresh={() => loadAllAdminData()}
+            />
+          )}
+
+          {isAdmin && tab === "gitlab" && (
+            <GitlabTab
+              apiFetch={apiFetch}
+              gitlab={gitlab}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              onRefresh={() => loadAllAdminData()}
+            />
+          )}
+
+          {identity && tab === "usage" && (
+            <UsageTab
+              usage={usage}
+              projects={projects}
+              selectedProjectFilter={usageProjectFilter}
+              onChangeProjectFilter={(pid) => {
+                setUsageProjectFilter(pid);
+                void loadUsageData(pid, isAdmin).catch((err) =>
+                  setErrorMsg(err instanceof Error ? err.message : String(err))
+                );
+              }}
+              accessToken={session.access_token}
+              isAdmin={isAdmin}
+              onError={setErrorMsg}
+              onNotice={setNoticeMsg}
+            />
+          )}
+
+          {isAdmin && tab === "market" && (
+            <MarketAdminTab
+              apiFetch={apiFetch}
+              identity={identity}
+              projects={projects.map((p) => ({ project_id: p.project_id, name: p.name }))}
+              accounts={accounts}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              refreshToken={marketRefreshToken}
+              onPendingCountChange={setPendingMarketCount}
+            />
+          )}
+
+          {isAdmin && tab === "archive" && (
+            <ArchiveTab
+              apiFetch={apiFetch}
+              chats={archivedChats}
+              policies={policies}
+              accessToken={session.access_token}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              setNoticeMsg={setNoticeMsg}
+              onRefresh={() => loadAllAdminData()}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Add Model Modal */}
+      <Modal
+        open={addModelOpen}
+        onClose={() => setAddModelOpen(false)}
+        title="新增 / 更新模型"
+        size="sm"
+        footer={
+          <>
+            <span className="grow" />
+            <Button onClick={() => setAddModelOpen(false)}>取消</Button>
+            <Button
+              variant="primary"
+              disabled={busy || !newModelId.trim()}
+              onClick={() => void handleAddModel()}
+            >
+              保存模型
+            </Button>
+          </>
+        }
+      >
+        <div className="col" style={{ gap: 12 }}>
+          <Field label="模型标识">
+            <Input
+              placeholder="例如 ark-custom-1"
+              value={newModelId}
+              onChange={(e) => setNewModelId(e.target.value)}
+            />
+          </Field>
+          <Field label="所属供应商">
+            <Select
+              value={newModelProvider}
+              onChange={(e) => setNewModelProvider(e.target.value)}
+            >
+              {providers.map((p) => (
+                <option key={p.provider_id} value={p.provider_id}>
+                  {p.name} ({p.provider_id})
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="上游模型名">
+            <Input
+              placeholder="例如 ark-code-latest"
+              value={newModelUpstream}
+              onChange={(e) => setNewModelUpstream(e.target.value)}
+            />
+          </Field>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={newModelResponses}
+              onChange={(e) => setNewModelResponses(e.target.checked)}
+            />
+            <span>支持 OpenAI Responses API（Codex 需要）</span>
+          </label>
+        </div>
+      </Modal>
+
+      {/* Role Detail Drawer */}
+      <Drawer
+        open={Boolean(detailRole)}
+        onClose={() => setDetailRole(null)}
+        title={
+          detailRole
+            ? detailRole.role?.role_name || detailRole.assignment?.role_name || "角色详情"
+            : ""
+        }
+        footer={
+          detailRole?.role ? (
+            <>
+              <span className="grow" />
+              <Button
+                disabled={busy}
+                onClick={() => detailRole.role && void handleToggleRoleResearch(detailRole.role)}
+              >
+                切换调研标记
+              </Button>
+              <Button variant="primary" onClick={() => setDetailRole(null)}>
+                关闭
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        {detailRole && (
+          <div className="col" style={{ gap: 16 }}>
+            <div className="subcard">
+              <h4>角色标识与安全基线</h4>
+              <KeyValueList
+                items={[
+                  {
+                    label: "角色 ID",
+                    value: (
+                      <span className="mono">
+                        {detailRole.role?.role_id || detailRole.assignment?.role_id}
+                      </span>
+                    ),
+                  },
+                  {
+                    label: "版本 ID",
+                    value: (
+                      <span className="mono">
+                        {detailRole.role?.role_version_id ||
+                          detailRole.assignment?.role_version_id}
+                      </span>
+                    ),
+                  },
+                  {
+                    label: "分类",
+                    value: detailRole.role?.is_research_class ? "调研类" : "普通",
+                  },
+                  {
+                    label: "OS 沙箱要求",
+                    value: detailRole.role?.requires_os_sandbox ? "需要" : "无需",
+                  },
+                  {
+                    label: "兼容 CLI",
+                    value: detailRole.role
+                      ? detailRole.role.allowed_clis.map(cliDisplayName).join(" / ")
+                      : detailRole.assignment
+                        ? cliDisplayName(detailRole.assignment.cli)
+                        : "—",
+                  },
+                ]}
+              />
+            </div>
+
+            {detailRole.role && (
+              <div className="subcard">
+                <h4>最大能力上限</h4>
+                <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                  {detailRole.role.max_capabilities.length === 0 ? (
+                    <span className="faint small">无额外能力</span>
+                  ) : (
+                    detailRole.role.max_capabilities.map((cap) => (
+                      <Tag key={cap} title={cap}>
+                        {formatCapabilityLabel(cap)}
+                      </Tag>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            {detailRole.assignment && (
+              <div className="subcard">
+                <h4>当前模式绑定状态</h4>
+                <KeyValueList
+                  items={[
+                    {
+                      label: "协作位",
+                      value:
+                        POSITION_LABELS[detailRole.assignment.position] ||
+                        detailRole.assignment.position,
+                    },
+                    { label: "执行 CLI", value: cliDisplayName(detailRole.assignment.cli) },
+                    {
+                      label: "配置模型",
+                      value: <span className="mono">{detailRole.assignment.model_id}</span>,
+                    },
+                    {
+                      label: "可用性",
+                      value: detailRole.assignment.available
+                        ? "可用"
+                        : detailRole.assignment.unavailable_reason || "不可用",
+                    },
+                  ]}
+                />
+              </div>
+            )}
           </div>
         )}
+      </Drawer>
 
-        {tab === "knowledge" && (
-          <>
-            <div className="card">
-              <h2>知识快照与索引状态（第 28 步服务端接口）</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Snapshot ID</th>
-                    <th>项目</th>
-                    <th>Commit</th>
-                    <th>状态</th>
-                    <th>活动快照</th>
-                    <th>说明</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {snapshots.map((s) => (
-                    <tr key={s.knowledge_snapshot_id}>
-                      <td className="mono">{s.knowledge_snapshot_id}</td>
-                      <td className="mono">{s.project_id}</td>
-                      <td className="mono">{s.commit_sha}</td>
-                      <td>
-                        <span
-                          className={`badge ${
-                            s.index_status === "ready"
-                              ? "ok"
-                              : s.index_status === "stale"
-                                ? "warn"
-                                : "danger"
-                          }`}
-                        >
-                          {s.index_status}
-                        </span>
-                      </td>
-                      <td>{s.is_active ? "当前活动" : "历史"}</td>
-                      <td className="muted">{s.stale_reason || "正常"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="card">
-              <h2>归档保留期限配置（D08）</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>资源类目</th>
-                    <th>保留天数（null = 待企业管理员配置）</th>
-                    <th>说明</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {policies.map((pol) => (
-                    <tr key={pol.resource_category}>
-                      <td className="mono">{pol.resource_category}</td>
-                      <td className="mono">
-                        {pol.retention_days === null ? "null (未配置)" : `${pol.retention_days} 天`}
-                      </td>
-                      <td>{pol.retention_note}</td>
-                      <td className="row">
-                        <button
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => void handleUpdateRetention(pol, "180")}
-                        >
-                          设为 180 天
-                        </button>
-                        <button
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => void handleUpdateRetention(pol, "")}
-                        >
-                          重置为待配置
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-
-        {tab === "market" && (
-          <MarketAdminTab
-            apiFetch={apiFetch}
-            identity={identity}
-            projects={projects.map((p) => ({ project_id: p.project_id, name: p.name }))}
-            accounts={accounts}
-            busy={busy}
-            setBusy={setBusy}
-            setErrorMsg={setErrorMsg}
-            setNoticeMsg={setNoticeMsg}
-            refreshToken={marketRefreshToken}
+      {/* Model Detail Modal */}
+      <Modal
+        open={Boolean(detailModel)}
+        onClose={() => setDetailModel(null)}
+        title={detailModel ? `模型详情 · ${detailModel.model_id}` : ""}
+        size="sm"
+      >
+        {detailModel && (
+          <KeyValueList
+            items={[
+              { label: "模型标识", value: <span className="mono">{detailModel.model_id}</span> },
+              {
+                label: "所属供应商",
+                value: `${detailModel.provider_name} (${detailModel.provider_id})`,
+              },
+              {
+                label: "上游模型",
+                value: <span className="mono">{detailModel.upstream_model}</span>,
+              },
+              {
+                label: "来源",
+                value: detailModel.source === "auto_discovered" ? "自动发现" : "已登记",
+              },
+              {
+                label: "协议支持",
+                value: detailModel.supports_responses_api
+                  ? detailModel.codex_protocol_status === "pending_verification"
+                    ? "OpenAI Chat · Codex 协议待实测 (F-04)"
+                    : "OpenAI Responses + Chat"
+                  : "仅 Chat",
+              },
+              {
+                label: "上下文窗口",
+                value: `${detailModel.context_window.toLocaleString()} tokens`,
+              },
+              {
+                label: "视觉 / 推理",
+                value: `${detailModel.supports_vision ? "支持视觉" : "无视觉"} · ${
+                  detailModel.supports_reasoning ? "支持推理" : "标准"
+                }`,
+              },
+              {
+                label: "目录版本",
+                value: <span className="mono">{detailModel.catalog_revision}</span>,
+              },
+              {
+                label: "不可用原因",
+                value: detailModel.unavailable_reason || "无",
+              },
+            ]}
           />
         )}
-
-        {tab === "audit" && (
-          <>
-            <div className="card">
-              <h2>模型网关推理记录（A04 / A10）</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Request ID</th>
-                    <th>Run ID</th>
-                    <th>供应商</th>
-                    <th>协议</th>
-                    <th>请求别名 / 上游模型</th>
-                    <th>目录版本</th>
-                    <th>状态 / 用量</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {inferences.map((inf) => (
-                    <tr key={inf.request_id}>
-                      <td className="mono">{inf.request_id}</td>
-                      <td className="mono">{inf.run_id}</td>
-                      <td className="mono">{inf.provider_id}</td>
-                      <td className="mono">{inf.protocol}</td>
-                      <td className="mono">
-                        {inf.request_alias} →{" "}
-                        {inf.upstream_model_undisclosed
-                          ? "auto (undisclosed)"
-                          : inf.upstream_resolved_model}
-                      </td>
-                      <td className="mono">{inf.catalog_revision}</td>
-                      <td className="mono">
-                        HTTP {inf.http_status} · {inf.termination_reason} · {inf.total_tokens} tok
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="card">
-              <h2>管理操作最小审计日志</h2>
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>操作人</th>
-                    <th>动作</th>
-                    <th>资源</th>
-                    <th>项目</th>
-                    <th>详情</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {audits.map((a) => (
-                    <tr key={a.id}>
-                      <td className="mono">{a.id}</td>
-                      <td className="mono">{a.actor_account_id}</td>
-                      <td className="mono">{a.action}</td>
-                      <td className="mono">
-                        {a.resource_type}:{a.resource_id}
-                      </td>
-                      <td className="mono">{a.project_id || "-"}</td>
-                      <td className="mono">{JSON.stringify(a.detail)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </div>
+      </Modal>
     </div>
   );
 }

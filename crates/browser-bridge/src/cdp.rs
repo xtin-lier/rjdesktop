@@ -26,6 +26,15 @@ pub type CdpSubmitAuthorizer =
 /// Callback invoked whenever the CDP layer emits an audit event.
 pub type CdpAuditSink = Arc<dyn Fn(BrowserAuditEvent) + Send + Sync>;
 
+/// Optional callback invoked when CDP `Fetch.requestPaused` intercepts a non-GET request without a
+/// pre-existing approval. When `wait_for_human_decision` is enabled, it returns a oneshot receiver
+/// yielding `Ok(approver)` if the human clicked "允许一次" or `Err(reason)` if denied/timed out.
+pub type CdpInteractiveSubmitHook = Arc<
+    dyn Fn(String, String, String, Vec<u8>) -> Option<oneshot::Receiver<Result<String, String>>>
+        + Send
+        + Sync,
+>;
+
 type PendingCdpMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, BrowserBridgeError>>>>>;
 
 /// Filters an outbound CDP JSON-RPC command against `BrowserBridgePolicy` before it can reach Chromium.
@@ -223,6 +232,7 @@ pub struct CdpClientSession {
     policy: BrowserBridgePolicy,
     egress_proxy: Arc<EgressProxyService>,
     audit_sink: CdpAuditSink,
+    interactive_submit_hook: RwLock<Option<CdpInteractiveSubmitHook>>,
     next_id: AtomicU64,
     tx: mpsc::UnboundedSender<String>,
     pending: PendingCdpMap,
@@ -291,6 +301,98 @@ impl CdpClientSession {
         Ok(())
     }
 
+    fn new_pipe_session(
+        run_id: String,
+        project_id: String,
+        policy: BrowserBridgePolicy,
+        egress_proxy: Arc<EgressProxyService>,
+        audit_sink: CdpAuditSink,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = CancellationToken::new();
+
+        let session = Arc::new(Self {
+            run_id,
+            project_id,
+            policy,
+            egress_proxy,
+            audit_sink,
+            interactive_submit_hook: RwLock::new(None),
+            next_id: AtomicU64::new(1),
+            tx,
+            pending,
+            attached_session_id: RwLock::new(None),
+            cancel,
+        });
+        (session, rx)
+    }
+
+    async fn attach_page_target_and_harden(self: &Arc<Self>) -> Result<(), BrowserBridgeError> {
+        // Discover or create a page target and attach with flattened session routing.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let probe_timeout = Duration::from_secs(8);
+        let target_id = loop {
+            if let Ok(targets_res) = self
+                .send_raw_internal_with_timeout("Target.getTargets", json!({}), probe_timeout)
+                .await
+            {
+                if let Some(tid) = targets_res
+                    .get("targetInfos")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                            .and_then(|t| t.get("targetId").and_then(|v| v.as_str()))
+                    })
+                {
+                    break tid.to_string();
+                }
+            }
+            if let Ok(created) = self
+                .send_raw_internal_with_timeout(
+                    "Target.createTarget",
+                    json!({ "url": "about:blank" }),
+                    probe_timeout,
+                )
+                .await
+            {
+                if let Some(tid) = created.get("targetId").and_then(|v| v.as_str()) {
+                    break tid.to_string();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BrowserBridgeError::Runtime(
+                    "timed out attaching to Chromium page target over --remote-debugging-pipe"
+                        .into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let attach_res = self
+            .send_raw_internal(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let sid = attach_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                BrowserBridgeError::Runtime(
+                    "Target.attachToTarget response missing sessionId".into(),
+                )
+            })?
+            .to_string();
+        if let Ok(mut g) = self.attached_session_id.write() {
+            *g = Some(sid);
+        }
+
+        self.enable_hardening().await?;
+        Ok(())
+    }
+
     /// Connects to a Chromium browser over private `--remote-debugging-pipe` fds (no TCP port open),
     /// attaches to a page target via `Target.attachToTarget { flatten: true }`, and enables hardening.
     #[cfg(unix)]
@@ -305,22 +407,9 @@ impl CdpClientSession {
         submit_authorizer: CdpSubmitAuthorizer,
         audit_sink: CdpAuditSink,
     ) -> Result<Arc<Self>, BrowserBridgeError> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
-        let cancel = CancellationToken::new();
-
-        let session = Arc::new(Self {
-            run_id,
-            project_id,
-            policy,
-            egress_proxy,
-            audit_sink,
-            next_id: AtomicU64::new(1),
-            tx,
-            pending,
-            attached_session_id: RwLock::new(None),
-            cancel: cancel.clone(),
-        });
+        let (session, mut rx) =
+            Self::new_pipe_session(run_id, project_id, policy, egress_proxy, audit_sink);
+        let cancel = session.cancel.clone();
 
         let cancel_w = cancel.clone();
         tokio::spawn(async move {
@@ -367,62 +456,114 @@ impl CdpClientSession {
             }
         });
 
-        // Discover or create a page target and attach with flattened session routing.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let target_id = loop {
-            if let Ok(targets_res) = session
-                .send_raw_internal("Target.getTargets", json!({}))
-                .await
-            {
-                if let Some(tid) = targets_res
-                    .get("targetInfos")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| {
-                        arr.iter()
-                            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                            .and_then(|t| t.get("targetId").and_then(|v| v.as_str()))
-                    })
-                {
-                    break tid.to_string();
-                }
-            }
-            if let Ok(created) = session
-                .send_raw_internal("Target.createTarget", json!({ "url": "about:blank" }))
-                .await
-            {
-                if let Some(tid) = created.get("targetId").and_then(|v| v.as_str()) {
-                    break tid.to_string();
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(BrowserBridgeError::Runtime(
-                    "timed out attaching to Chromium page target over --remote-debugging-pipe"
-                        .into(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        session.attach_page_target_and_harden().await?;
+        Ok(session)
+    }
 
-        let attach_res = session
-            .send_raw_internal(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-            )
-            .await?;
-        let sid = attach_res
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                BrowserBridgeError::Runtime(
-                    "Target.attachToTarget response missing sessionId".into(),
-                )
-            })?
-            .to_string();
-        if let Ok(mut g) = session.attached_session_id.write() {
-            *g = Some(sid);
+    /// Connects to a Chromium browser on Windows over inherited anonymous pipes passed via
+    /// `--remote-debugging-pipe --remote-debugging-io-pipes=<in>,<out>` (no TCP port open),
+    /// attaches to a page target via `Target.attachToTarget { flatten: true }`, and enables hardening.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_windows_pipe_and_harden(
+        mut pipe_read: std::fs::File,
+        mut pipe_write: std::fs::File,
+        run_id: String,
+        project_id: String,
+        policy: BrowserBridgePolicy,
+        egress_proxy: Arc<EgressProxyService>,
+        submit_authorizer: CdpSubmitAuthorizer,
+        audit_sink: CdpAuditSink,
+    ) -> Result<Arc<Self>, BrowserBridgeError> {
+        use std::io::{Read, Write};
+        use std::os::windows::io::AsRawHandle;
+
+        let (session, mut rx) =
+            Self::new_pipe_session(run_id, project_id, policy, egress_proxy, audit_sink);
+        let cancel = session.cancel.clone();
+
+        let (std_tx, std_rx) = std::sync::mpsc::channel::<String>();
+        let cancel_w = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    msg = rx.recv() => {
+                        let Some(text) = msg else { break; };
+                        if std_tx.send(text).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(std_tx);
+        });
+
+        std::thread::Builder::new()
+            .name("rj-cdp-win-pipe-writer".to_string())
+            .spawn(move || {
+                while let Ok(text) = std_rx.recv() {
+                    let mut bytes = text.into_bytes();
+                    bytes.push(0);
+                    if pipe_write.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = pipe_write.flush();
+                }
+            })
+            .map_err(|e| {
+                BrowserBridgeError::Runtime(format!("spawn Windows CDP pipe writer failed: {e}"))
+            })?;
+
+        let session_r = Arc::clone(&session);
+        let cancel_r = cancel.clone();
+        let reader_join = std::thread::Builder::new()
+            .name("rj-cdp-win-pipe-reader".to_string())
+            .spawn(move || {
+                let mut buf = Vec::with_capacity(8192);
+                let mut tmp = [0u8; 4096];
+                loop {
+                    if cancel_r.is_cancelled() {
+                        break;
+                    }
+                    match pipe_read.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            while let Some(pos) = buf.iter().position(|&b| b == 0) {
+                                let frame: Vec<u8> = buf.drain(..=pos).collect();
+                                let slice = &frame[..frame.len().saturating_sub(1)];
+                                if let Ok(text) = std::str::from_utf8(slice) {
+                                    if !text.trim().is_empty() {
+                                        session_r.handle_incoming_json(text, &submit_authorizer);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| {
+                BrowserBridgeError::Runtime(format!("spawn Windows CDP pipe reader failed: {e}"))
+            })?;
+
+        let thread_raw_handle = reader_join.as_raw_handle() as usize;
+        let cancel_abort = cancel.clone();
+        tokio::spawn(async move {
+            cancel_abort.cancelled().await;
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(
+                    thread_raw_handle as windows_sys::Win32::Foundation::HANDLE,
+                );
+            }
+            drop(reader_join);
+        });
+
+        if let Err(err) = session.attach_page_target_and_harden().await {
+            session.close();
+            return Err(err);
         }
-
-        session.enable_hardening().await?;
         Ok(session)
     }
 
@@ -456,6 +597,7 @@ impl CdpClientSession {
             policy: policy.clone(),
             egress_proxy: Arc::clone(&egress_proxy),
             audit_sink: Arc::clone(&audit_sink),
+            interactive_submit_hook: RwLock::new(None),
             next_id: AtomicU64::new(1),
             tx: tx.clone(),
             pending: Arc::clone(&pending),
@@ -509,6 +651,16 @@ impl CdpClientSession {
         method: &str,
         params: Value,
     ) -> Result<Value, BrowserBridgeError> {
+        self.send_raw_internal_with_timeout(method, params, Duration::from_secs(15))
+            .await
+    }
+
+    async fn send_raw_internal_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, BrowserBridgeError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (wait_tx, wait_rx) = oneshot::channel();
         if let Ok(mut g) = self.pending.lock() {
@@ -527,7 +679,7 @@ impl CdpClientSession {
         self.tx
             .send(payload.to_string())
             .map_err(|_| BrowserBridgeError::Runtime("CDP channel closed".into()))?;
-        match tokio::time::timeout(Duration::from_secs(15), wait_rx).await {
+        match tokio::time::timeout(timeout, wait_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(BrowserBridgeError::Runtime("CDP response dropped".into())),
             Err(_) => {
@@ -776,22 +928,96 @@ impl CdpClientSession {
                             ));
                         }
                         Err(err) => {
-                            let _ = self
-                                .send_raw_internal(
-                                    "Fetch.failRequest",
-                                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                            let hook = self
+                                .interactive_submit_hook
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            let waiter = hook.and_then(|h| {
+                                h(
+                                    self.run_id.clone(),
+                                    http_method.clone(),
+                                    url.to_string(),
+                                    post_data.as_bytes().to_vec(),
                                 )
-                                .await;
-                            (self.audit_sink)(BrowserAuditEvent::new(
-                                &self.run_id,
-                                &self.project_id,
-                                BrowserAuditAction::NonGetSubmit,
-                                redacted_url,
-                                Some(http_method),
-                                Some(preview),
-                                false,
-                                format!("non-GET request blocked: {err}"),
-                            ));
+                            });
+                            if let Some(rx) = waiter {
+                                match tokio::time::timeout(Duration::from_secs(180), rx).await {
+                                    Ok(Ok(Ok(approver))) => {
+                                        let _ = self
+                                            .send_raw_internal(
+                                                "Fetch.continueRequest",
+                                                json!({ "requestId": request_id }),
+                                            )
+                                            .await;
+                                        (self.audit_sink)(BrowserAuditEvent::new(
+                                            &self.run_id,
+                                            &self.project_id,
+                                            BrowserAuditAction::NonGetSubmit,
+                                            redacted_url,
+                                            Some(http_method),
+                                            Some(preview),
+                                            true,
+                                            format!("non-GET request approved once by {approver}"),
+                                        ));
+                                    }
+                                    Ok(Ok(Err(deny_reason))) => {
+                                        let _ = self
+                                            .send_raw_internal(
+                                                "Fetch.failRequest",
+                                                json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                            )
+                                            .await;
+                                        (self.audit_sink)(BrowserAuditEvent::new(
+                                            &self.run_id,
+                                            &self.project_id,
+                                            BrowserAuditAction::NonGetSubmit,
+                                            redacted_url,
+                                            Some(http_method),
+                                            Some(preview),
+                                            false,
+                                            format!(
+                                                "non-GET request denied by human: {deny_reason}"
+                                            ),
+                                        ));
+                                    }
+                                    _ => {
+                                        let _ = self
+                                            .send_raw_internal(
+                                                "Fetch.failRequest",
+                                                json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                            )
+                                            .await;
+                                        (self.audit_sink)(BrowserAuditEvent::new(
+                                            &self.run_id,
+                                            &self.project_id,
+                                            BrowserAuditAction::NonGetSubmit,
+                                            redacted_url,
+                                            Some(http_method),
+                                            Some(preview),
+                                            false,
+                                            "non-GET request timed out awaiting human approval",
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = self
+                                    .send_raw_internal(
+                                        "Fetch.failRequest",
+                                        json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                                    )
+                                    .await;
+                                (self.audit_sink)(BrowserAuditEvent::new(
+                                    &self.run_id,
+                                    &self.project_id,
+                                    BrowserAuditAction::NonGetSubmit,
+                                    redacted_url,
+                                    Some(http_method),
+                                    Some(preview),
+                                    false,
+                                    format!("non-GET request blocked: {err}"),
+                                ));
+                            }
                         }
                     }
                     return;
@@ -802,6 +1028,12 @@ impl CdpClientSession {
                     .await;
             }
             _ => {}
+        }
+    }
+
+    pub fn set_interactive_submit_hook(&self, hook: Option<CdpInteractiveSubmitHook>) {
+        if let Ok(mut g) = self.interactive_submit_hook.write() {
+            *g = hook;
         }
     }
 
@@ -825,6 +1057,156 @@ impl CdpClientSession {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string())
+    }
+
+    pub async fn read_page_metadata(&self) -> Result<(String, String), BrowserBridgeError> {
+        let res = self
+            .send_filtered_cdp(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "JSON.stringify({ url: location.href || '', title: document.title || '' })",
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        let raw = res
+            .pointer("/result/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+        let url = parsed
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title = parsed
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok((url, title))
+    }
+
+    pub async fn capture_screenshot_png_base64(&self) -> Result<String, BrowserBridgeError> {
+        let res = self
+            .send_filtered_cdp(
+                "Page.captureScreenshot",
+                json!({ "format": "png", "fromSurface": true }),
+            )
+            .await?;
+        res.get("data")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| BrowserBridgeError::Runtime("missing screenshot data".into()))
+    }
+
+    pub async fn navigate_history_step(
+        &self,
+        delta: i64,
+    ) -> Result<Option<String>, BrowserBridgeError> {
+        let hist = self
+            .send_filtered_cdp("Page.getNavigationHistory", json!({}))
+            .await?;
+        let cur_idx = hist
+            .get("currentIndex")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let Some(entries) = hist.get("entries").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        let target_idx = cur_idx + delta;
+        if target_idx < 0 || (target_idx as usize) >= entries.len() {
+            return Ok(None);
+        }
+        let entry = &entries[target_idx as usize];
+        let entry_id = entry
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| BrowserBridgeError::Runtime("history entry missing id".into()))?;
+        let target_url = entry
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !target_url.is_empty() && target_url != "about:blank" {
+            let lower = target_url.trim().to_ascii_lowercase();
+            if lower.starts_with("file://") && !self.policy.allow_file_scheme {
+                return Err(BrowserBridgeError::FileSchemeBlocked);
+            }
+            self.egress_proxy
+                .evaluate_url_with_policy(
+                    Some(&self.run_id),
+                    &self.policy.egress_policy,
+                    "cdp_history_navigate",
+                    &target_url,
+                )
+                .await?;
+        }
+        self.send_filtered_cdp(
+            "Page.navigateToHistoryEntry",
+            json!({ "entryId": entry_id }),
+        )
+        .await?;
+        Ok(Some(target_url))
+    }
+
+    pub async fn reload_page(&self) -> Result<(), BrowserBridgeError> {
+        let _ = self
+            .send_filtered_cdp("Page.reload", json!({ "ignoreCache": false }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn dispatch_mouse_click(&self, x: f64, y: f64) -> Result<(), BrowserBridgeError> {
+        self.send_filtered_cdp(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1
+            }),
+        )
+        .await?;
+        self.send_filtered_cdp(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "clickCount": 1
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn dispatch_scroll(
+        &self,
+        x: f64,
+        y: f64,
+        delta_y: f64,
+    ) -> Result<(), BrowserBridgeError> {
+        self.send_filtered_cdp(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": 0.0,
+                "deltaY": delta_y
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn insert_text(&self, text: &str) -> Result<(), BrowserBridgeError> {
+        self.send_filtered_cdp("Input.insertText", json!({ "text": text }))
+            .await?;
+        Ok(())
     }
 
     pub fn close(&self) {

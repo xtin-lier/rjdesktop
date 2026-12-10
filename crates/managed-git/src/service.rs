@@ -1271,7 +1271,11 @@ impl ManagedGitService {
             cmd.arg(arg);
         }
         cmd.args(args);
-        let out = cmd.output()?;
+        let out = {
+            #[cfg(windows)]
+            let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+            cmd.output()
+        }?;
         if !out.status.success() {
             return Err(ManagedGitError::GitCommandFailed {
                 code: out.status.code(),

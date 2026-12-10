@@ -91,6 +91,12 @@ pub struct KnowledgeSearchHit {
     pub evidence_id: String,
     pub project_id: String,
     pub knowledge_snapshot_id: String,
+    #[serde(default)]
+    pub product_index_id: Option<String>,
+    #[serde(default)]
+    pub module_dir: Option<String>,
+    #[serde(default)]
+    pub layer: Option<String>,
     pub evidence_type: EvidenceType,
     pub title: String,
     pub source: String,
@@ -185,6 +191,8 @@ pub struct KnowledgeSearchRequest {
     #[serde(default = "default_search_limit")]
     pub limit: u32,
     #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
     pub run_id: Option<String>,
 }
 
@@ -196,6 +204,18 @@ fn default_search_limit() -> u32 {
 pub struct KnowledgeSearchResponse {
     pub snapshot: KnowledgeSnapshotInfo,
     pub hits: Vec<KnowledgeSearchHit>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub total_hits: u64,
+    #[serde(default)]
+    pub total_is_approx: bool,
+    #[serde(default)]
+    pub type_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub overview_grouped: bool,
     #[serde(default)]
     pub quota_summary: SnippetQuotaSnapshot,
 }

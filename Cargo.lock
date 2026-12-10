@@ -3062,6 +3062,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3310,6 +3311,7 @@ dependencies = [
  "flate2",
  "hex",
  "rj-coordinator",
+ "rj-env-runtime",
  "rj-journal",
  "rusqlite",
  "serde",

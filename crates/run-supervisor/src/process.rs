@@ -327,9 +327,13 @@ impl SupervisedProcess {
         #[cfg(unix)]
         let before_spawn_us = now_unix_micros();
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| SupervisorError::SpawnFailed(format!("failed to spawn process: {e}")))?;
+        let child = {
+            #[cfg(windows)]
+            let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+            cmd.spawn().map_err(|e| {
+                SupervisorError::SpawnFailed(format!("failed to spawn process: {e}"))
+            })?
+        };
         let pid = child.id();
 
         #[cfg(windows)]
@@ -583,7 +587,16 @@ impl SupervisedProcess {
 
     /// Spawns and binds an additional managed root (e.g. stdio MCP, managed Git, browser)
     /// into this Run's supervision with an independent session (`setsid`) or Job Object.
-    pub fn spawn_additional_root(&mut self, mut cmd: Command) -> Result<u32, SupervisorError> {
+    pub fn spawn_additional_root(&mut self, cmd: Command) -> Result<u32, SupervisorError> {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+        self.spawn_additional_root_unlocked(cmd)
+    }
+
+    pub(crate) fn spawn_additional_root_unlocked(
+        &mut self,
+        mut cmd: Command,
+    ) -> Result<u32, SupervisorError> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

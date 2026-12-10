@@ -97,6 +97,52 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Stage bundled Chrome for Testing (windows-x64)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" - <<'PY'
+          import hashlib, json, pathlib, shutil, urllib.request, zipfile
+
+          manifest = json.loads(pathlib.Path("contracts/runtime-manifest.json").read_text(encoding="utf-8"))
+          comp = next(c for c in manifest["components"] if c["id"] == "chromium")
+          spec = comp["targets"]["windows-x64"]
+          runtime_root = pathlib.Path("target/runtime-bundle/windows-x64/runtime")
+          ep = runtime_root / spec["entrypoint"]
+          if ep.is_file():
+              print(f"Already staged: {ep}")
+              raise SystemExit(0)
+
+          cache_dir = pathlib.Path("target/runtime-bundle/cache")
+          cache_dir.mkdir(parents=True, exist_ok=True)
+          archive = cache_dir / pathlib.Path(spec["source_url"]).name
+          if not archive.is_file():
+              print(f"Downloading {spec['source_url']} ...")
+              urllib.request.urlretrieve(spec["source_url"], archive)
+
+          actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if actual_sha != spec["sha256"]:
+              raise SystemExit(f"SHA256 mismatch: {actual_sha} != {spec['sha256']}")
+
+          install_abs = runtime_root / spec["install_path"]
+          if install_abs.exists():
+              shutil.rmtree(install_abs)
+          install_abs.mkdir(parents=True, exist_ok=True)
+          extract_tmp = install_abs.parent / ".chromium-extract-tmp"
+          if extract_tmp.exists():
+              shutil.rmtree(extract_tmp)
+          with zipfile.ZipFile(archive, "r") as zf:
+              zf.extractall(extract_tmp)
+          subdirs = [p for p in extract_tmp.iterdir() if p.is_dir()]
+          src_root = subdirs[0] if len(subdirs) == 1 else extract_tmp
+          for child in src_root.iterdir():
+              shutil.move(str(child), str(install_abs / child.name))
+          shutil.rmtree(extract_tmp, ignore_errors=True)
+          if not ep.is_file():
+              raise SystemExit(f"Missing entrypoint after extract: {ep}")
+          print(f"Staged bundled Chromium for Windows CI: {ep}")
+          PY
       - name: Test
         run: cargo test --workspace
       - name: Validate runtime manifest & packaging scripts

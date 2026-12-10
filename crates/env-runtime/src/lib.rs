@@ -7,6 +7,17 @@ pub mod error;
 pub mod layout;
 pub mod toolchain;
 
+static WINDOWS_CHILD_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires the workspace-wide mutex serializing Windows child-process creation
+/// while inheritable pipe handles (such as Chromium's `--remote-debugging-io-pipes`)
+/// are open in the parent process (P2-140).
+pub fn acquire_windows_child_spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    WINDOWS_CHILD_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub use cleanup::{
     cleanup_orphan_run_dirs, OrphanCleanupReport, OrphanWarning, RunProcessProbe, RunProcessStatus,
 };

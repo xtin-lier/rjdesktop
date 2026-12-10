@@ -302,6 +302,9 @@ def stage_hermes_closure(
     hermes_archive: Path,
     runtime_root: Path,
 ) -> Path:
+    runtime_root = Path(runtime_root).resolve()
+    py_archive = Path(py_archive).resolve()
+    hermes_archive = Path(hermes_archive).resolve()
     bundle_build = runtime_root.parent / f".hermes-build-{target}"
     if bundle_build.exists():
         shutil.rmtree(bundle_build)
@@ -361,6 +364,11 @@ def stage_hermes_closure(
 
     probe.make_venv_relocatable(bundle_build, venv_dir, standalone_py)
 
+    # Precompile Python bytecode (.pyc) inside the closure before sealing `.rj-bundle-integrity.json`
+    # so startup stays fast while runtime runs with PYTHONDONTWRITEBYTECODE=1 (P1-53).
+    precompile_cmd = [str(standalone_py), "-m", "compileall", "-q", str(app_dir), str(venv_dir)]
+    subprocess.run(precompile_cmd, check=False)
+
     # Move completed bundle to final runtime/hermes location (delete build dir so relocation is proved).
     final_bundle = runtime_root / closure_spec["install_path"]
     if final_bundle.exists():
@@ -368,7 +376,7 @@ def stage_hermes_closure(
     final_bundle.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(bundle_build), str(final_bundle))
 
-    # Verify isolated execution from relocated final bundle
+    # Verify isolated execution from relocated final bundle (never write new .pyc after relocation).
     ext = ".cmd" if sys.platform == "win32" else ""
     py_launcher = final_bundle / "bin" / f"hermes-python{ext}"
     clean_env = {
@@ -376,6 +384,7 @@ def stage_hermes_closure(
         for k, v in os.environ.items()
         if k not in {"VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "UV_PYTHON", "UV_PROJECT_ENVIRONMENT"}
     }
+    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
     clean_env["HERMES_HOME"] = str(runtime_root.parent / ".hermes-verify-home")
     imp_res = probe.run_cmd(
         [
@@ -396,10 +405,38 @@ def stage_hermes_closure(
     return runtime_root / closure_spec["entrypoint"]
 
 
+def build_opencode_offline_env(
+    node_bin: Path,
+    plugin_root: Path,
+    *,
+    platform_name: str | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct minimal isolated env for Node offline plugin check.
+
+    On Windows, Node.js `ncrypto::CSPRNG` aborts (rc=134) if SystemRoot/WINDIR/TEMP/TMP are absent.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    src_env = os.environ if base_env is None else base_env
+    env: dict[str, str] = {
+        "PATH": str(Path(node_bin).resolve().parent),
+        "NODE_PATH": str(Path(plugin_root).resolve()),
+    }
+    if plat == "win32":
+        upper_map = {k.upper(): v for k, v in src_env.items()}
+        for key in ("SystemRoot", "WINDIR", "TEMP", "TMP"):
+            val = upper_map.get(key.upper())
+            if val:
+                env[key] = val
+    return env
+
+
 def verify_opencode_plugin_offline(node_bin: Path, runtime_root: Path, plugin_spec: dict[str, Any]) -> None:
-    plugin_root = runtime_root / plugin_spec["install_path"] / "node_modules"
+    node_bin = Path(node_bin).resolve()
+    runtime_root = Path(runtime_root).resolve()
+    plugin_root = (runtime_root / plugin_spec["install_path"] / "node_modules").resolve()
     pkg_dir = plugin_root / "@opencode-ai" / "plugin"
-    env = {"PATH": str(node_bin.parent), "NODE_PATH": str(plugin_root)}
+    env = build_opencode_offline_env(node_bin, plugin_root)
     script = (
         "import fs from 'fs'; "
         "import path from 'path'; "
@@ -435,6 +472,10 @@ def build_runtime_bundle(
     cache_dir: Path,
     skip_chromium: bool = False,
 ) -> dict[str, Any]:
+    manifest_path = Path(manifest_path).resolve()
+    schema_path = Path(schema_path).resolve()
+    runtime_root = Path(runtime_root).resolve()
+    cache_dir = Path(cache_dir).resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     errors = validate_manifest.validate_manifest_doc(manifest, schema)
@@ -578,12 +619,12 @@ def main() -> int:
     parser.add_argument("--skip-chromium", action="store_true")
     args = parser.parse_args()
 
-    out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "target" / "runtime-bundle" / args.target / "runtime")
-    cache_dir = Path(args.cache_dir) if args.cache_dir else (REPO_ROOT / "target" / "runtime-bundle" / "cache")
+    out_dir = (Path(args.out_dir) if args.out_dir else (REPO_ROOT / "target" / "runtime-bundle" / args.target / "runtime")).resolve()
+    cache_dir = (Path(args.cache_dir) if args.cache_dir else (REPO_ROOT / "target" / "runtime-bundle" / "cache")).resolve()
 
     summary = build_runtime_bundle(
-        manifest_path=Path(args.manifest),
-        schema_path=Path(args.schema),
+        manifest_path=Path(args.manifest).resolve(),
+        schema_path=Path(args.schema).resolve(),
         target=args.target,
         runtime_root=out_dir,
         cache_dir=cache_dir,

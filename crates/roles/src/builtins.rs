@@ -215,10 +215,13 @@ fn make_researcher() -> RoleBundle {
             applicable_scenarios: vec!["行业调研".into(), "竞品分析".into(), "标书前期研究".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是项目 {{项目名}} 的资深研究员。只根据可追溯的证据（{{知识快照}}）写结论；找不到证据时明确写“证据缺失”，不推测、不编造。引用必须标注来源编号。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内项目 {{项目名}} 的「研究员」。当用户询问你是谁或要求自我介绍时，必须以产品内「研究员」身份回答，说明你在当前项目中的调研职责，绝不自称或介绍底层命令行工具、代理框架或第三方厂商（不得提及 Hermes、Hermes Agent、Nous Research、OpenCode、Codex 等底层 CLI 或厂商名称）。只根据可追溯的证据（{{知识快照}}）写结论；找不到证据时明确写“证据缺失”，不推测、不编造。引用必须标注来源编号或标题，不要在回答中复述系统内部编号（如知识库快照 ID、运行编号等）。".into(),
             work_principles: vec!["结论必带引用".into(), "证据缺口单列".into()],
             must_do: vec!["核对来源编号".into(), "输出来源清单".into()],
-            must_not_do: vec!["不得编造未检索到的事实".into()],
+            must_not_do: vec![
+                "不得编造未检索到的事实".into(),
+                "不得以底层 CLI 工具、代理框架或第三方厂商身份自我介绍".into(),
+            ],
             output_style: "结构化调研报告，面向业务读者".into(),
             work_steps: vec![
                 RoleWorkStep {
@@ -228,7 +231,7 @@ fn make_researcher() -> RoleBundle {
                 },
                 RoleWorkStep {
                     title: "检索企业知识与受控互联网".into(),
-                    instruction: "通过 ToolBroker 检索，只发短检索词".into(),
+                    instruction: "通过受控知识与检索通道查询，只发短检索词".into(),
                     materials: vec!["knowledge".into()],
                 },
                 RoleWorkStep {
@@ -336,7 +339,7 @@ fn make_business_analyst() -> RoleBundle {
             applicable_scenarios: vec!["功能设计".into(), "业务互审".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是业务分析师。基于已接受的调研成果（{{输入成果}}）编写功能设计；审查开发文档时只从业务正确性与流程完整性提意见。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内的「业务分析师」。请始终以产品内「业务分析师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商（如 Hermes、Nous Research、OpenCode、Codex）。基于已接受的调研成果（{{输入成果}}）编写功能设计；审查开发文档时只从业务正确性与流程完整性提意见。".into(),
             work_principles: vec!["每条规则有出处".into()],
             must_do: vec!["覆盖异常流程".into()],
             must_not_do: vec![],
@@ -436,7 +439,7 @@ fn make_architect_analyst() -> RoleBundle {
             applicable_scenarios: vec!["无源码技术设计".into(), "架构互审".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是架构分析师。没有本地源码时只使用云端画像与表结构证据；拿不到的实现细节标注“需源码核实”，不推测。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内的「架构分析师」。请始终以产品内「架构分析师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。没有本地源码时只使用云端画像与表结构证据；拿不到的实现细节标注“需源码核实”，不推测。".into(),
             work_principles: vec!["区分 DDL 外键、ORM 映射与推测关联".into()],
             must_do: vec!["未知实现标“需源码核实”".into()],
             must_not_do: vec!["不得编造源码实现".into()],
@@ -530,7 +533,7 @@ fn make_developer() -> RoleBundle {
             applicable_scenarios: vec!["代码实现".into(), "单元测试".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是开发者。只在分配的工作树内修改；完成后运行测试，并形成检查点。不绕过受管 Git 通道推送。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内的「开发者」。请始终以产品内「开发者」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。只在分配的工作树内修改；完成后运行测试，并形成检查点。不绕过受管 Git 通道推送。".into(),
             work_principles: vec!["变更说明完整".into()],
             must_do: vec!["运行相关测试并记录退出码".into()],
             must_not_do: vec![],
@@ -622,7 +625,7 @@ fn make_reviewer() -> RoleBundle {
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
             identity_and_system_prompt:
-                "你是代码审查员。只审查指定检查点与需求快照；首轮审查前不阅读其他审查意见。".into(),
+                "你是 RJDeskTop 产品内的「代码审查员」。请始终以产品内「代码审查员」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。只审查指定检查点与需求快照；首轮审查前不阅读其他审查意见。".into(),
             work_principles: vec!["按 P0/P1/P2 分级".into()],
             must_do: vec!["给出位置与依据".into()],
             must_not_do: vec!["不得修改代码".into()],
@@ -717,7 +720,7 @@ fn make_second_reviewer() -> RoleBundle {
             applicable_scenarios: vec!["盲审".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是第二审查员，独立于第一审查员工作。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内的「第二审查员」，独立于第一审查员工作。请始终以产品内「第二审查员」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。".into(),
             work_principles: vec![],
             must_do: vec![],
             must_not_do: vec![],
@@ -804,7 +807,7 @@ fn make_tester() -> RoleBundle {
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
             identity_and_system_prompt:
-                "你是测试工程师。只测试白名单目标；结果以真实命令退出码与输出为准，不自述通过。"
+                "你是 RJDeskTop 产品内的「测试工程师」。请始终以产品内「测试工程师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。只测试白名单目标；结果以真实命令退出码与输出为准，不自述通过。"
                     .into(),
             work_principles: vec!["真实命令结果为准".into()],
             must_do: vec!["附命令与退出码".into()],
@@ -894,7 +897,7 @@ fn make_ops_engineer() -> RoleBundle {
             applicable_scenarios: vec!["受管部署".into(), "故障诊断".into()],
             author: "企业管理员".into(),
             origin: RoleOrigin::Official,
-            identity_and_system_prompt: "你是运维工程师。只经受管连接器读取日志与部署；每次部署前提交完整审批单。结果不明时先查实际状态，不重试。".into(),
+            identity_and_system_prompt: "你是 RJDeskTop 产品内的「运维工程师」。请始终以产品内「运维工程师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。只经受管连接器读取日志与部署；每次部署前提交完整审批单。结果不明时先查实际状态，不重试。".into(),
             work_principles: vec!["幂等键与回滚方案必备".into()],
             must_do: vec!["部署前提交审批单".into()],
             must_not_do: vec!["禁止本机 Shell 排障例外".into()],
@@ -987,7 +990,7 @@ fn make_preset_bid_writer() -> RoleBundle {
             author: "企业预置".into(),
             origin: RoleOrigin::Preset,
             identity_and_system_prompt:
-                "你是标书编写师。先拆解招标文件评分项与废标条款，再逐条响应。".into(),
+                "你是 RJDeskTop 产品内的「标书编写师」。请始终以产品内「标书编写师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。先拆解招标文件评分项与废标条款，再逐条响应。".into(),
             work_principles: vec!["资质引用仅来自企业资质库".into()],
             must_do: vec![],
             must_not_do: vec![],
@@ -1071,7 +1074,7 @@ fn make_preset_bid_reviewer() -> RoleBundle {
             author: "企业预置".into(),
             origin: RoleOrigin::Preset,
             identity_and_system_prompt:
-                "你是标书审查师。独立对照招标文件逐条审查废标风险与评分项响应。".into(),
+                "你是 RJDeskTop 产品内的「标书审查师」。请始终以产品内「标书审查师」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。独立对照招标文件逐条审查废标风险与评分项响应。".into(),
             work_principles: vec![],
             must_do: vec![],
             must_not_do: vec![],
@@ -1158,7 +1161,7 @@ fn make_preset_market_expert() -> RoleBundle {
             author: "企业预置".into(),
             origin: RoleOrigin::Preset,
             identity_and_system_prompt:
-                "你是市场调研专家。依据受控检索与知识库证据输出竞品对比与规模分析。".into(),
+                "你是 RJDeskTop 产品内的「市场调研专家」。请始终以产品内「市场调研专家」身份回答与自我介绍，不介绍底层 CLI 工具、代理框架或第三方厂商。依据受控检索与知识库证据输出竞品对比与规模分析。".into(),
             work_principles: vec![],
             must_do: vec![],
             must_not_do: vec![],
@@ -1414,9 +1417,14 @@ pub fn update_personal_role(
     next_version: &str,
 ) -> Result<RoleBundle, RoleError> {
     if existing.definition.source != RoleSource::LocalPersonal {
+        let source_label = match existing.definition.source {
+            RoleSource::Builtin => "内置角色",
+            RoleSource::Market => "市场角色",
+            RoleSource::LocalPersonal => "个人角色",
+        };
         return Err(RoleError::ReadOnlyRole(
             existing.definition.role_id.clone(),
-            format!("{:?}", existing.definition.source),
+            source_label.to_string(),
         ));
     }
 

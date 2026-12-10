@@ -177,13 +177,16 @@ impl DiskSpaceProbe for OsDiskSpaceProbe {
                 .next()
                 .unwrap_or('C');
             let script = format!("(Get-PSDrive -Name '{drive}').Free");
-            let output = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &script])
-                .output()
-                .map_err(|e| UpdateError::Io {
-                    path: probe_dir.display().to_string(),
-                    message: format!("powershell Get-PSDrive failed: {e}"),
-                })?;
+            let output = {
+                let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+                Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &script])
+                    .output()
+            }
+            .map_err(|e| UpdateError::Io {
+                path: probe_dir.display().to_string(),
+                message: format!("powershell Get-PSDrive failed: {e}"),
+            })?;
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             stdout.parse::<u64>().map_err(|e| UpdateError::Io {
                 path: probe_dir.display().to_string(),
@@ -881,11 +884,13 @@ where
     }
 }
 
-/// Verifies a downloaded release payload against expected platform, exact byte size, and SHA-256 (01 §11, P1-34).
-pub fn verify_downloaded_release_artifact(
+/// Verifies a downloaded release artifact's platform, exact byte size, and SHA-256 digest
+/// without requiring the entire payload to be buffered in memory (P1-34, P2-108).
+pub fn verify_downloaded_release_metadata(
     spec: &ReleaseArtifactSpec,
     expected_platform: &str,
-    bytes: &[u8],
+    actual_size_bytes: u64,
+    actual_sha256: &str,
 ) -> Result<(), UpdateError> {
     if spec.platform != expected_platform {
         return Err(UpdateError::IncompatibleUpgrade {
@@ -895,22 +900,29 @@ pub fn verify_downloaded_release_artifact(
             ),
         });
     }
-    if spec.size_bytes == 0 || (bytes.len() as u64) != spec.size_bytes {
+    if spec.size_bytes == 0 || actual_size_bytes != spec.size_bytes {
         return Err(UpdateError::ManifestInvalid(format!(
             "release artifact size mismatch for '{}': expected {} bytes, got {} bytes",
-            spec.filename,
-            spec.size_bytes,
-            bytes.len()
+            spec.filename, spec.size_bytes, actual_size_bytes
         )));
     }
-    let actual_sha = hex::encode(Sha256::digest(bytes));
-    if actual_sha != spec.sha256 {
+    if !actual_sha256.eq_ignore_ascii_case(&spec.sha256) {
         return Err(UpdateError::ManifestInvalid(format!(
-            "release artifact sha256 mismatch for '{}': expected {}, got {actual_sha}",
+            "release artifact sha256 mismatch for '{}': expected {}, got {actual_sha256}",
             spec.filename, spec.sha256
         )));
     }
     Ok(())
+}
+
+/// Verifies a downloaded release payload against expected platform, exact byte size, and SHA-256 (01 §11, P1-34).
+pub fn verify_downloaded_release_artifact(
+    spec: &ReleaseArtifactSpec,
+    expected_platform: &str,
+    bytes: &[u8],
+) -> Result<(), UpdateError> {
+    let actual_sha = hex::encode(Sha256::digest(bytes));
+    verify_downloaded_release_metadata(spec, expected_platform, bytes.len() as u64, &actual_sha)
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {

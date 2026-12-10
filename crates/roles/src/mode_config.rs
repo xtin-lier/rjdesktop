@@ -192,7 +192,7 @@ pub fn validate_mode_config(
         for item in assignments {
             if item.cli == CliEngine::Hermes && mode == TaskMode::Ops {
                 return Err(RoleError::DualLayerRuleViolation(format!(
-                    "06 §8：运维模式禁止配置 Hermes（角色 {}）",
+                    "运维模式禁止配置 Hermes（角色 {}）",
                     item.role_id
                 )));
             }
@@ -210,9 +210,14 @@ pub fn validate_mode_config(
                 cli_platform,
             );
             if !eff.compatible {
+                let cli_label = match item.cli {
+                    CliEngine::Codex => "Codex",
+                    CliEngine::OpenCode => "OpenCode",
+                    CliEngine::Hermes => "Hermes",
+                };
                 return Err(RoleError::IncompatibleCli {
                     role_id: item.role_id.clone(),
-                    cli: format!("{:?}", item.cli),
+                    cli: cli_label.to_string(),
                     reason: eff.incompatibility_reasons.join("; "),
                 });
             }

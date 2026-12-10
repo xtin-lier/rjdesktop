@@ -134,7 +134,13 @@ fn resolve_executable(dir: &Path, bin_name: &str) -> Option<PathBuf> {
 }
 
 fn probe_version(executable: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new(executable).args(args).output().ok()?;
+    #[cfg(windows)]
+    let _spawn_guard = crate::acquire_windows_child_spawn_lock();
+    let output = Command::new(executable)
+        .args(args)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

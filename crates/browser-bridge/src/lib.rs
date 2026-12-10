@@ -12,14 +12,18 @@ pub use audit::{BrowserAuditAction, BrowserAuditEvent};
 pub use cdp::{
     build_chromium_launch_args, filter_outbound_cdp_command, hardening_init_script,
     start_filtered_cdp_proxy, start_filtered_cdp_session_proxy, CdpAuditSink, CdpClientSession,
-    CdpSubmitAuthorizer, FilteredCdpProxyHandle,
+    CdpInteractiveSubmitHook, CdpSubmitAuthorizer, FilteredCdpProxyHandle,
 };
 pub use error::BrowserBridgeError;
 pub use policy::{
-    build_redacted_payload_preview, sha256_hex, BrowserApprovalMode, BrowserBridgePolicy,
-    HumanSubmitApproval, SubmitApprovalPreview,
+    build_redacted_payload_preview, check_role_personal_info, parse_submit_fields_for_display,
+    sha256_hex, BrowserApprovalMode, BrowserBridgePolicy, BrowserControlMode, HumanSubmitApproval,
+    SubmitApprovalPreview, SubmitApprovalStatus, SubmitInitiator,
 };
 pub use service::{
-    make_cdp_set_file_input_files_payload, resolve_managed_chromium_binary, BrowserBridgeService,
-    BrowserNavigateResult, BrowserSubmitRequest, BrowserSubmitResult, BUNDLED_CHROMIUM_REL_PATH,
+    format_windows_io_pipes_arg, make_cdp_set_file_input_files_payload,
+    resolve_managed_chromium_binary, resolve_managed_chromium_binary_with_policy,
+    BrowserBlockedRecord, BrowserBridgeService, BrowserNavigateResult, BrowserPageRecord,
+    BrowserReadingFocus, BrowserSessionView, BrowserSubmitApprovalRecord, BrowserSubmitRequest,
+    BrowserSubmitResult, BUNDLED_CHROMIUM_REL_PATH,
 };

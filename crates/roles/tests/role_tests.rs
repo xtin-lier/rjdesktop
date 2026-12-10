@@ -118,9 +118,9 @@ fn a15_prompt_cannot_expand_capabilities_and_os_sandbox_never_downgrades() {
     assert!(!eff_opencode.compatible);
     assert_eq!(eff_opencode.effective_shell, RoleShellPolicy::Off);
     assert!(eff_opencode
-        .incompatibility_reasons
-        .iter()
-        .any(|r| r.contains("禁止静默降级")));
+        .incompatibility_codes
+        .contains(&rj_roles::IncompatibilityReasonCode::OsSandboxRequiredUnverified));
+    assert!(!eff_opencode.incompatibility_reasons.is_empty());
 
     // Even on Codex, if OS sandbox has not yet been platform-verified, compatibility is false.
     let unverified = CliPlatformCapabilities {
@@ -1700,9 +1700,9 @@ fn p2_72_platform_capabilities_resolved_from_matrix_and_override() {
     );
     assert!(!eff_codex.compatible);
     assert!(eff_codex
-        .incompatibility_reasons
-        .iter()
-        .any(|r| r.contains("OS 沙箱")));
+        .incompatibility_codes
+        .contains(&rj_roles::IncompatibilityReasonCode::OsSandboxRequiredUnverified));
+    assert_eq!(eff_codex.effective_shell, RoleShellPolicy::Off);
 
     let eff_oc = compute_effective_capabilities(
         &reviewer.version,
@@ -1713,6 +1713,9 @@ fn p2_72_platform_capabilities_resolved_from_matrix_and_override() {
         &resolved,
     );
     assert!(!eff_oc.compatible);
+    assert!(eff_oc
+        .incompatibility_codes
+        .contains(&rj_roles::IncompatibilityReasonCode::StageCBlocked));
     assert!(eff_oc
         .incompatibility_reasons
         .iter()

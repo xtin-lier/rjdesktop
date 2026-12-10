@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +39,8 @@ use crate::types::{
 
 const GATEWAY_WS_PROTOCOL: &str = "hermes-gateway-v1";
 const GATEWAY_WS_TICKET_PREFIX: &str = "hermes-gateway-ticket.";
+const DEFAULT_HERMES_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_HERMES_MAX_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
 type PendingRpcMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>>;
 
@@ -53,9 +55,11 @@ struct ActiveHermesRun {
     next_rpc_id: Arc<AtomicU64>,
     pending_rpc: PendingRpcMap,
     pending_approvals: Arc<Mutex<BTreeMap<String, (Value, PendingApprovalMeta)>>>,
+    active_tool_calls: Arc<Mutex<BTreeSet<String>>>,
     event_tx: broadcast::Sender<AgentEvent>,
     seq: Arc<AtomicU64>,
     events_count: Arc<AtomicU64>,
+    activity_seq: Arc<AtomicU64>,
     collected_text: Arc<Mutex<String>>,
     turn_notify: Arc<Notify>,
     turn_done: Arc<AtomicBool>,
@@ -103,6 +107,8 @@ pub struct HermesAdapter {
     bundled_python_binary: Option<PathBuf>,
     gateway_args: Vec<String>,
     allow_kanban_dispatch_for_test: bool,
+    turn_idle_timeout: Duration,
+    turn_max_timeout: Option<Duration>,
 }
 
 impl HermesAdapter {
@@ -127,6 +133,8 @@ impl HermesAdapter {
             bundled_python_binary: None,
             gateway_args: vec!["gateway".into(), "run".into()],
             allow_kanban_dispatch_for_test: false,
+            turn_idle_timeout: DEFAULT_HERMES_IDLE_TIMEOUT,
+            turn_max_timeout: Some(DEFAULT_HERMES_MAX_TURN_TIMEOUT),
         }
     }
 
@@ -172,6 +180,18 @@ impl HermesAdapter {
 
     pub fn with_gateway_args(mut self, args: Vec<String>) -> Self {
         self.gateway_args = args;
+        self
+    }
+
+    /// Configures idle (no-event / no-active-inference) timeout and optional per-mode max
+    /// turn duration cap for `send_prompt` (P1-52).
+    pub fn with_turn_timeouts(
+        mut self,
+        idle_timeout: Duration,
+        max_turn_timeout: Option<Duration>,
+    ) -> Self {
+        self.turn_idle_timeout = idle_timeout;
+        self.turn_max_timeout = max_turn_timeout;
         self
     }
 
@@ -337,6 +357,9 @@ impl HermesAdapter {
             ws_out_tx,
             next_rpc_id,
             pending_rpc,
+            pending_approvals,
+            active_tool_calls,
+            activity_seq,
             collected_text,
             turn_notify,
             turn_done,
@@ -361,6 +384,9 @@ impl HermesAdapter {
                 run.ws_out_tx.clone(),
                 run.next_rpc_id.clone(),
                 run.pending_rpc.clone(),
+                run.pending_approvals.clone(),
+                run.active_tool_calls.clone(),
+                run.activity_seq.clone(),
                 run.collected_text.clone(),
                 run.turn_notify.clone(),
                 run.turn_done.clone(),
@@ -388,6 +414,9 @@ impl HermesAdapter {
         if let Ok(mut aid_guard) = active_admission_id.lock() {
             *aid_guard = None;
         }
+        if let Ok(mut tc_guard) = active_tool_calls.lock() {
+            tc_guard.clear();
+        }
         turn_done.store(false, Ordering::SeqCst);
 
         let ack = Self::rpc_call(
@@ -412,7 +441,9 @@ impl HermesAdapter {
             *aid_guard = admission_id;
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let turn_started = tokio::time::Instant::now();
+        let mut last_activity_at = turn_started;
+        let mut last_seen_activity_seq = activity_seq.load(Ordering::SeqCst);
         while !turn_done.load(Ordering::SeqCst) {
             if bridge_lost.load(Ordering::SeqCst) {
                 let _ = revoke_and_stop(&self.model_broker, &self.supervisor, run_id).await;
@@ -425,17 +456,55 @@ impl HermesAdapter {
                     return Err(AdapterError::ProtocolError(err.clone()));
                 }
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(AdapterError::Timeout(
-                    "waiting for Hermes message.complete".into(),
-                ));
+            let now = tokio::time::Instant::now();
+            let cur_seq = activity_seq.load(Ordering::SeqCst);
+            if cur_seq != last_seen_activity_seq {
+                last_seen_activity_seq = cur_seq;
+                last_activity_at = now;
             }
-            let _ = tokio::time::timeout(
-                remaining.min(Duration::from_millis(250)),
-                turn_notify.notified(),
-            )
-            .await;
+            let has_active_inference = self
+                .model_broker
+                .as_ref()
+                .is_some_and(|mb| mb.has_active_inference(run_id));
+            let has_active_tool_call = active_tool_calls
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            let has_pending_approval = pending_approvals
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if has_active_inference || has_active_tool_call || has_pending_approval {
+                last_activity_at = now;
+            }
+
+            let idle_deadline = last_activity_at + self.turn_idle_timeout;
+            let idle_remaining = idle_deadline.saturating_duration_since(now);
+            if idle_remaining.is_zero() {
+                return Err(AdapterError::Timeout(format!(
+                    "no Hermes activity for {}s while waiting for message.complete",
+                    self.turn_idle_timeout.as_secs()
+                )));
+            }
+
+            let max_remaining = if let Some(max_cap) = self.turn_max_timeout {
+                let max_deadline = turn_started + max_cap;
+                let rem = max_deadline.saturating_duration_since(now);
+                if rem.is_zero() {
+                    return Err(AdapterError::Timeout(format!(
+                        "Hermes turn exceeded max duration ({}s)",
+                        max_cap.as_secs()
+                    )));
+                }
+                rem
+            } else {
+                idle_remaining
+            };
+
+            let wait_for = idle_remaining
+                .min(max_remaining)
+                .min(Duration::from_millis(250));
+            let _ = tokio::time::timeout(wait_for, turn_notify.notified()).await;
         }
 
         if bridge_lost.load(Ordering::SeqCst) {
@@ -468,6 +537,7 @@ impl HermesAdapter {
             turn_done,
             active_admission_id,
             bridge_lost,
+            active_tool_calls,
         ) = {
             let runs = self
                 .runs
@@ -484,6 +554,7 @@ impl HermesAdapter {
                 run.turn_done.clone(),
                 run.active_admission_id.clone(),
                 run.bridge_lost.clone(),
+                run.active_tool_calls.clone(),
             )
         };
 
@@ -503,6 +574,9 @@ impl HermesAdapter {
 
         if let Ok(mut aid_guard) = active_admission_id.lock() {
             *aid_guard = None;
+        }
+        if let Ok(mut tc_guard) = active_tool_calls.lock() {
+            tc_guard.clear();
         }
         turn_done.store(false, Ordering::SeqCst);
         let ack = Self::rpc_call(
@@ -932,7 +1006,10 @@ impl AgentAdapter for HermesAdapter {
             let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(BTreeMap::new()));
             let pending_approvals: Arc<Mutex<BTreeMap<String, (Value, PendingApprovalMeta)>>> =
                 Arc::new(Mutex::new(BTreeMap::new()));
+            let active_tool_calls: Arc<Mutex<BTreeSet<String>>> =
+                Arc::new(Mutex::new(BTreeSet::new()));
             let events_count = Arc::new(AtomicU64::new(0));
+            let activity_seq = Arc::new(AtomicU64::new(0));
             let collected_text = Arc::new(Mutex::new(String::new()));
             let turn_done = Arc::new(AtomicBool::new(false));
             let active_admission_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -943,9 +1020,11 @@ impl AgentAdapter for HermesAdapter {
             {
                 let pending_rpc_c = pending_rpc.clone();
                 let pending_approvals_c = pending_approvals.clone();
+                let active_tool_calls_c = active_tool_calls.clone();
                 let event_tx_c = event_tx.clone();
                 let seq_c = seq.clone();
                 let events_count_c = events_count.clone();
+                let activity_seq_c = activity_seq.clone();
                 let collected_text_c = collected_text.clone();
                 let turn_notify_c = turn_notify.clone();
                 let turn_done_c = turn_done.clone();
@@ -971,6 +1050,7 @@ impl AgentAdapter for HermesAdapter {
                         let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
                             continue;
                         };
+                        activity_seq_c.fetch_add(1, Ordering::SeqCst);
 
                         // 1. JSON-RPC response
                         if msg.get("method").is_none() {
@@ -1022,6 +1102,54 @@ impl AgentAdapter for HermesAdapter {
                                     }
                                 }
                             }
+                            "tool.started" | "tool.start" => {
+                                let call_id = payload
+                                    .get("tool_call_id")
+                                    .or_else(|| payload.get("call_id"))
+                                    .or_else(|| params.get("tool_call_id"))
+                                    .or_else(|| params.get("call_id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                if let Ok(mut tc_guard) = active_tool_calls_c.lock() {
+                                    let key = call_id.unwrap_or_else(|| {
+                                        format!("__anon_{}", tc_guard.len() + 1)
+                                    });
+                                    tc_guard.insert(key);
+                                }
+                            }
+                            "tool.completed" | "tool.complete" | "tool.failed" => {
+                                let call_id = payload
+                                    .get("tool_call_id")
+                                    .or_else(|| payload.get("call_id"))
+                                    .or_else(|| params.get("tool_call_id"))
+                                    .or_else(|| params.get("call_id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                if let Ok(mut tc_guard) = active_tool_calls_c.lock() {
+                                    if let Some(id) = call_id {
+                                        tc_guard.remove(&id);
+                                    } else if let Some(anon) =
+                                        tc_guard.iter().find(|k| k.starts_with("__anon_")).cloned()
+                                    {
+                                        tc_guard.remove(&anon);
+                                    }
+                                }
+                            }
+                            "approval.settled" => {
+                                if let Some(pid) = payload
+                                    .get("prompt_id")
+                                    .or_else(|| params.get("prompt_id"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    if let Ok(mut map) = pending_approvals_c.lock() {
+                                        map.remove(pid);
+                                    }
+                                }
+                            }
                             "message.complete" => {
                                 let msg_aid =
                                     params.get("admission_id").and_then(|v| v.as_str()).or_else(
@@ -1029,6 +1157,9 @@ impl AgentAdapter for HermesAdapter {
                                     );
                                 let expected_aid = active_aid_c.lock().ok().and_then(|g| g.clone());
                                 if expected_aid.is_none() || msg_aid == expected_aid.as_deref() {
+                                    if let Ok(mut tc_guard) = active_tool_calls_c.lock() {
+                                        tc_guard.clear();
+                                    }
                                     if let Some(text) = payload.get("text").and_then(|v| v.as_str())
                                     {
                                         if let Ok(mut text_guard) = collected_text_c.lock() {
@@ -1188,6 +1319,7 @@ impl AgentAdapter for HermesAdapter {
                             ev_type,
                             params,
                         ));
+                        turn_notify_c.notify_waiters();
                     }
                 });
             }
@@ -1267,9 +1399,11 @@ impl AgentAdapter for HermesAdapter {
                 next_rpc_id,
                 pending_rpc,
                 pending_approvals,
+                active_tool_calls,
                 event_tx,
                 seq,
                 events_count,
+                activity_seq,
                 collected_text,
                 turn_notify,
                 turn_done,
@@ -1283,7 +1417,7 @@ impl AgentAdapter for HermesAdapter {
             if let Some(tb) = &self.tool_broker {
                 if req.mcp_servers.iter().any(|m| m.required) {
                     if let Err(e) =
-                        wait_tool_broker_slots_handshaken(tb, &req.run_id, Duration::from_secs(20))
+                        wait_tool_broker_slots_handshaken(tb, &req.run_id, Duration::from_secs(30))
                             .await
                     {
                         let _ = self.stop_all_for_run(&req.run_id).await;
@@ -1515,7 +1649,7 @@ impl AgentAdapter for HermesAdapter {
 }
 
 async fn discover_gateway_ws(hermes_home: &Path) -> Result<(String, Option<String>), AdapterError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     loop {
         // 1. Prefer real Hermes control socket (`gateway.sock` or `gateway.sock.path` pointer).
         if let Some((ws_url, ticket)) = discover_via_control_socket(hermes_home) {

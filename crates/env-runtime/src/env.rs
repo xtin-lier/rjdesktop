@@ -209,6 +209,10 @@ pub fn build_isolated_env(
     env.insert("TEMP".to_string(), run_tmp.clone());
     env.insert("TMP".to_string(), run_tmp);
 
+    // Prevent bundled Python/Hermes (and any Python child processes) from writing .pyc
+    // files into the signed bundled runtime directory (P1-53).
+    env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
+
     // 3. CLI-specific home/config roots inside the virtual Home.
     match layout.cli {
         CliKind::Codex => {

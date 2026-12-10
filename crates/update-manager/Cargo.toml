@@ -20,3 +20,6 @@ uuid.workspace = true
 rj-coordinator = { path = "../coordinator" }
 rj-journal = { path = "../journal" }
 tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+rj-env-runtime = { path = "../env-runtime" }

@@ -85,6 +85,7 @@ def bootstrap(account: Annotated[MockAccount, Depends(resolve_bearer_account)]) 
         "user_id": account.user_id,
         "account_id": account.account_id,
         "display_name": account.display_name,
+        "is_admin": bool(account.is_admin),
         "capabilities": list(account.capabilities),
         "server_time": datetime.now(timezone.utc).isoformat(),
         "min_client_version": "0.1.0",
@@ -101,6 +102,61 @@ def bootstrap(account: Annotated[MockAccount, Depends(resolve_bearer_account)]) 
 @app.get("/desktop/v1/projects")
 def list_projects(account: Annotated[MockAccount, Depends(resolve_bearer_account)]) -> dict:
     return {"projects": _ACCOUNT_PROJECTS.get(account.account_id, [])}
+
+
+def _mock_personal_usage(account: MockAccount, project_id: str | None) -> dict:
+    proj_filter = None if not project_id or project_id == "all" else project_id
+    if proj_filter is not None:
+        allowed = {p["project_id"] for p in _ACCOUNT_PROJECTS.get(account.account_id, [])}
+        if proj_filter not in allowed:
+            raise HTTPException(status_code=403, detail=f"project_not_authorized: {proj_filter}")
+    return {
+        "timezone": "Asia/Shanghai",
+        "week_starts_on": "monday",
+        "project_id": proj_filter or "all",
+        "totals": {"today_tokens": 0, "week_tokens": 0, "month_tokens": 0, "total_tokens": 0},
+        "users": [
+            {
+                "account_id": account.account_id,
+                "employee_no": account.user_id,
+                "display_name": account.display_name,
+                "status": "active",
+                "today_tokens": 0,
+                "week_tokens": 0,
+                "month_tokens": 0,
+                "total_tokens": 0,
+                "month_runs": 0,
+                "month_by_model": [],
+                "month_by_project": [],
+            }
+        ],
+    }
+
+
+@app.get("/desktop/v1/usage/me")
+def usage_me(
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+    project_id: str | None = Query(None),
+) -> dict:
+    return _mock_personal_usage(account, project_id)
+
+
+@app.get("/desktop/v1/usage/me/export.csv")
+def usage_me_export_csv(
+    account: Annotated[MockAccount, Depends(resolve_bearer_account)],
+    project_id: str | None = Query(None),
+) -> Response:
+    summary = _mock_personal_usage(account, project_id)
+    row = summary["users"][0]
+    csv_body = (
+        "\ufeff工号,姓名,状态,今日 tokens,本周 tokens,本月 tokens,合计 tokens,本月运行次数\r\n"
+        f"{row['employee_no']},{row['display_name']},已启用,0,0,0,0,0\r\n"
+    )
+    return Response(
+        content=csv_body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="rjdesktop-usage-me.csv"'},
+    )
 
 
 @app.get("/desktop/v1/models")

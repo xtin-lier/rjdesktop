@@ -173,6 +173,8 @@ pub struct WorkflowRunTrace {
     pub worktree_path: Option<String>,
     #[serde(default)]
     pub protected_roots_enforced: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -628,6 +630,12 @@ pub struct StoredTaskSession {
     pub pinned_knowledge_snapshot_id: Option<String>,
     #[serde(default)]
     pub workflow: Option<TaskWorkflowState>,
+    #[serde(default)]
+    pub run_traces: Vec<WorkflowRunTrace>,
+    #[serde(default)]
+    pub browser_sessions: Vec<rj_browser_bridge::BrowserSessionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -670,6 +678,12 @@ pub struct TaskSessionView {
     pub write_lock_held: bool,
     #[serde(default)]
     pub workflow: Option<TaskWorkflowState>,
+    #[serde(default)]
+    pub run_traces: Vec<WorkflowRunTrace>,
+    #[serde(default)]
+    pub browser_sessions: Vec<rj_browser_bridge::BrowserSessionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -762,7 +776,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandOptionView> {
             group: "命令".into(),
             id: "cmd-pause".into(),
             label: "暂停".into(),
-            subtitle: "当前步骤结束后暂停".into(),
+            subtitle: "立即中止当前回合并暂停任务（保留会话上下文）".into(),
             action: "pause".into(),
             insert_text: String::new(),
         },
@@ -770,7 +784,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandOptionView> {
             group: "命令".into(),
             id: "cmd-stop".into(),
             label: "停止".into(),
-            subtitle: "停止全部角色；确认退出前保持停止待核实与写锁".into(),
+            subtitle: "停止全部角色；确认退出前保持「停止待核实」与操作锁".into(),
             action: "stop".into(),
             insert_text: String::new(),
         },
@@ -1088,6 +1102,7 @@ pub fn build_participants_with_platform(
                     mode,
                     compatible: false,
                     incompatibility_reasons: vec![format!("未找到角色定义 {}", a.role_id)],
+                    incompatibility_codes: vec![rj_roles::IncompatibilityReasonCode::RoleNotFound],
                     capability_decisions: Vec::new(),
                     granted_capabilities: BTreeSet::new(),
                     effective_shell: rj_roles::RoleShellPolicy::Off,
@@ -1249,7 +1264,7 @@ pub fn compute_permission_prompts(
                 prompts.push(PermissionPromptItem {
                     code: "custom_no_source_contract".into(),
                     severity: "info".into(),
-                    message: "当前项目无本地源码：自定义编排严格执行 01 §3 无源码只读契约（关闭 Shell、固定知识快照、不可写仓库）。".into(),
+                    message: "当前项目无本地源码：自定义编排保持只读（关闭命令行、固定知识快照、不可写仓库）。".into(),
                     action_hint: None,
                     read_only_allowed: true,
                 });
@@ -1260,20 +1275,41 @@ pub fn compute_permission_prompts(
     for p in participants {
         if !p.effective_capabilities.compatible {
             let reason = if p.effective_capabilities.incompatibility_reasons.is_empty() {
-                "不满足沙箱、CLI 或规则要求".to_string()
+                "不满足沙箱、执行引擎或规则要求".to_string()
             } else {
                 p.effective_capabilities.incompatibility_reasons.join("；")
             };
-            prompts.push(PermissionPromptItem {
-                code: "role_incompatible".into(),
-                severity: "blocking".into(),
-                message: format!(
-                    "角色「{}」与当前 CLI（{:?}）/模式不兼容：{}",
-                    p.role_name, p.cli, reason
-                ),
-                action_hint: Some("请在角色/模式配置中修复兼容性后再发送。".into()),
-                read_only_allowed: false,
-            });
+            if reason.contains("随包运行时") {
+                let user_msg = if reason.contains("被改动") {
+                    "随包运行时文件被改动，请重新安装。"
+                } else if reason.contains("缺失") {
+                    "随包运行时文件缺失，请重新安装。"
+                } else {
+                    "随包运行时自检未通过，请重新安装。"
+                };
+                prompts.push(PermissionPromptItem {
+                    code: "runtime_integrity_failed".into(),
+                    severity: "blocking".into(),
+                    message: user_msg.into(),
+                    action_hint: Some(
+                        "请在「设置 -> 运行环境」查看自检详情，或重新安装应用。".into(),
+                    ),
+                    read_only_allowed: false,
+                });
+            } else {
+                prompts.push(PermissionPromptItem {
+                    code: "role_incompatible".into(),
+                    severity: "blocking".into(),
+                    message: format!(
+                        "角色「{}」与当前引擎（{}）或模式不兼容：{}",
+                        p.role_name,
+                        crate::workflows::cli_engine_display_name(p.cli),
+                        reason
+                    ),
+                    action_hint: Some("请在角色/模式配置中修复兼容性后再发送。".into()),
+                    read_only_allowed: false,
+                });
+            }
         }
         if !p.available {
             prompts.push(PermissionPromptItem {
@@ -1347,6 +1383,23 @@ pub fn compute_permission_prompts(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Maps internal task state codes to user-facing Chinese labels.
+pub fn task_state_display_name(state: &str) -> &'static str {
+    match state {
+        "draft" => "草稿",
+        "ready" => "已就绪",
+        "running" => "进行中",
+        "waiting_user" => "待用户处理",
+        "waiting_dependency" => "等待依赖",
+        "reviewing" => "审查中",
+        "outcome_unknown" => "结果待确认",
+        "succeeded" => "已完成",
+        "failed" => "失败",
+        "cancelled" => "已停止",
+        _ => "未知状态",
+    }
+}
+
 pub fn build_mention_options(
     current_task_id: &str,
     participants: &[TaskParticipantView],
@@ -1362,7 +1415,10 @@ pub fn build_mention_options(
             group: "角色".into(),
             id: p.role_id.clone(),
             label: p.role_name.clone(),
-            subtitle: format!("{:?} · 这条消息交给该角色先处理（不改变权限）", p.cli),
+            subtitle: format!(
+                "{} · 这条消息交给该角色先处理（不改变权限）",
+                crate::workflows::cli_engine_display_name(p.cli)
+            ),
             insert_text: format!("@{}", p.role_name),
             cli: Some(p.cli),
             role_id: Some(p.role_id.clone()),
@@ -1456,7 +1512,7 @@ pub fn build_mention_options(
             subtitle: format!(
                 "{} · {} · 发送时按当前 ACL 复核内含知识引用",
                 t.mode.as_str(),
-                t.state
+                task_state_display_name(&t.state)
             ),
             insert_text: format!("@任务:{}", t.title),
             cli: None,
@@ -1704,6 +1760,9 @@ pub fn build_session_view_with_slash_skills_and_platform(
         has_local_code: session.has_local_code,
         write_lock_held,
         workflow: session.workflow.clone(),
+        run_traces: session.run_traces.clone(),
+        browser_sessions: session.browser_sessions.clone(),
+        last_error_message: session.last_error_message.clone(),
     }
 }
 
@@ -1795,6 +1854,9 @@ pub fn new_draft_task_session(
         has_local_code,
         pinned_knowledge_snapshot_id: None,
         workflow: None,
+        run_traces: Vec::new(),
+        browser_sessions: Vec::new(),
+        last_error_message: None,
     })
 }
 
@@ -2096,13 +2158,13 @@ pub fn register_task_run_in_approval_with_cloud_grants(
     }
     if !participant.effective_capabilities.compatible {
         return Err(format!(
-            "角色「{}」与当前 CLI/模式不兼容，拒绝注册 Run",
+            "角色「{}」与当前 CLI 或模式不兼容，暂不能启动运行",
             participant.role_name
         ));
     }
     if !participant.available {
         return Err(format!(
-            "角色「{}」所配模型 {} 不可用或不在目录中，拒绝注册 Run",
+            "角色「{}」所配模型 {} 不可用或不在目录中，暂不能启动运行",
             participant.role_name, participant.model_id
         ));
     }

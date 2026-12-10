@@ -184,6 +184,7 @@ fn validate_blackbox_target_url(
 pub async fn execute_test_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -213,7 +214,7 @@ pub async fn execute_test_workflow(
         return Err("当前任务不是测试模式（test）".to_string());
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
-        return Err("当前任务持有停止未确认写锁（outcome_unknown），拒绝继续执行测试".to_string());
+        return Err("当前任务停止结果未确认并已加操作锁，拒绝继续执行测试".to_string());
     }
 
     let test_kind = req
@@ -376,18 +377,18 @@ pub async fn execute_test_workflow(
             .contains(CAP_REPOSITORY_CHECKOUT)
         {
             return Err(
-                "A07/D05 拒绝：白盒测试尚无本地源码，需要开发取码权限（repository.checkout）经 D05 切换取码；当前项目未授权 repository.checkout，测试模式禁止暗中取码。"
+                "安全校验拒绝：白盒测试尚无本地源码，需要先获得代码检出权限并切换至开发模式取码；当前项目未授权代码检出权限。"
                     .to_string(),
             );
         }
         let gitlab_instance_id = auth_proj
             .gitlab_instance_id
             .clone()
-            .ok_or_else(|| "当前项目未绑定云端登记 GitLab 实例，无法按 D05 取码".to_string())?;
+            .ok_or_else(|| "当前项目未绑定云端登记 GitLab 实例，无法取码".to_string())?;
         let canonical_repo_https_url = auth_proj
             .canonical_repo_https_url
             .clone()
-            .ok_or_else(|| "当前项目未绑定云端登记 HTTPS 仓库地址，无法按 D05 取码".to_string())?;
+            .ok_or_else(|| "当前项目未绑定云端登记 HTTPS 仓库地址，无法取码".to_string())?;
         ensure_valid_gitlab_pat(managed_git, account_id, &gitlab_instance_id)?;
 
         if req.confirm_d05_checkout_switch != Some(true) {
@@ -405,7 +406,7 @@ pub async fn execute_test_workflow(
                 d05_returned_to_test,
                 d05_switch_history,
                 uncovered_items: req.uncovered_items.unwrap_or_else(|| {
-                    vec!["尚无本地源码，等待确认按 D05 切换开发授权取码后执行白盒覆盖".into()]
+                    vec!["尚无本地源码，等待确认切换开发模式完成取码后执行白盒覆盖".into()]
                 }),
                 test_results: prev_results,
                 runs,
@@ -422,7 +423,7 @@ pub async fn execute_test_workflow(
                 actor_role_id: None,
                 actor_role_name: Some("系统".into()),
                 actor_cli: None,
-                text: "当前无本地源码：白盒测试需按 D05 切换至开发授权完成取码后返回测试（测试本身不扩大权限）。请确认执行 D05 取码切换。".into(),
+                text: "当前无本地源码：白盒测试需先切换至开发授权完成取码后返回测试（测试本身不扩大权限）。请确认执行取码切换。".into(),
                 attachments: Vec::new(),
                 references: Vec::new(),
                 vision_deliveries: Vec::new(),
@@ -434,7 +435,7 @@ pub async fn execute_test_workflow(
         // Confirmed D05 switch: temporarily authorize in `TaskMode::Dev` for checkout ONLY, then return to `TaskMode::Test`.
         let (dev_assign, dev_role) =
             find_assignment_or_builtin(&assignments, roles_store, "r-dev", CliEngine::OpenCode)
-                .ok_or_else(|| "D05 切换失败：缺少开发者角色定义 r-dev".to_string())?;
+                .ok_or_else(|| "取码切换失败：缺少开发者角色定义".to_string())?;
         let mut dev_session_snapshot = session.clone();
         dev_session_snapshot.mode = TaskMode::Dev;
         dev_session_snapshot.has_local_code = true;
@@ -454,10 +455,11 @@ pub async fn execute_test_workflow(
         let dev_part = dev_parts
             .into_iter()
             .next()
-            .ok_or_else(|| "D05 切换失败：无法构造开发授权参与者".to_string())?;
+            .ok_or_else(|| "取码切换失败：无法构造开发授权参与者".to_string())?;
         let dev_grant = authorize_run_with_cloud(
             cloud_base_url,
             bearer_token,
+            ca_cert_path,
             &dev_session_snapshot,
             &dev_part,
             &dev_role,
@@ -474,6 +476,7 @@ pub async fn execute_test_workflow(
         let checkout_grant = request_repository_grant_from_cloud(
             cloud_base_url,
             bearer_token,
+            ca_cert_path,
             account_id,
             &dir.project_id,
             &dev_grant.run_id,
@@ -495,7 +498,7 @@ pub async fn execute_test_workflow(
                 allow_approved_submodules: false,
             })
             .await
-            .map_err(|e| format!("D05 开发授权取码失败：{e}"))?;
+            .map_err(|e| format!("开发授权取码失败：{e}"))?;
 
         has_local_repo = true;
         session.has_local_code = true;
@@ -567,8 +570,9 @@ pub async fn execute_test_workflow(
                 .unwrap_or_else(|| "模型不可用".into())
         };
         return Err(format!(
-            "测试角色「{}」（{:?}）当前不可用或不兼容：{reason}",
-            tester_part.role_name, tester_part.cli
+            "测试角色「{}」（{}）当前不可用或不兼容：{reason}",
+            tester_part.role_name,
+            cli_engine_display_name(tester_part.cli)
         ));
     }
 
@@ -582,15 +586,13 @@ pub async fn execute_test_workflow(
             .granted_capabilities
             .contains(CAP_ENVIRONMENT_DEPLOY)
     {
-        return Err(
-            "A07 安全阻断：测试模式不允许持有 repository.write 或 environment.deploy 权限"
-                .to_string(),
-        );
+        return Err("安全阻断：测试模式不允许持有仓库写入或环境部署权限".to_string());
     }
 
     let test_grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &tester_part,
         &tester_role,
@@ -604,10 +606,7 @@ pub async fn execute_test_workflow(
             .granted_capabilities
             .contains(CAP_ENVIRONMENT_DEPLOY)
     {
-        return Err(
-            "A07 安全阻断：云端 runs/authorize 在测试模式下不得返回 repository.write 或 environment.deploy"
-                .to_string(),
-        );
+        return Err("安全阻断：测试模式下不得授予仓库写入或环境部署权限".to_string());
     }
 
     let test_run_id = freeze_and_launch_coordinator_run_with_id(
@@ -694,7 +693,7 @@ pub async fn execute_test_workflow(
                 .granted_capabilities
                 .contains(CAP_ENVIRONMENT_DEPLOY)
         {
-            return Err("A07 安全阻断：ApprovalService 测试 Run 权限越界".to_string());
+            return Err("安全阻断：测试任务运行权限越界".to_string());
         }
     }
 
@@ -723,14 +722,14 @@ pub async fn execute_test_workflow(
     });
 
     let executed_scope = format!(
-        "{}（角色：{} / {:?} / {}；目标：{}）{}",
+        "{}（角色：{} / {} / {}；目标：{}）{}",
         if test_kind == "whitebox" {
             "白盒独立工作树测试"
         } else {
             "黑盒/接口/文档测试（无源码）"
         },
         tester_part.role_name,
-        tester_part.cli,
+        cli_engine_display_name(tester_part.cli),
         tester_part.model_id,
         target_str.as_deref().unwrap_or("默认受管目标"),
         probed_target_note
@@ -801,7 +800,7 @@ pub async fn execute_test_workflow(
                 format: "markdown".into(),
                 title: format!("{} · 测试报告", session.title),
                 summary: format!(
-                    "{}：{}（exit={:?}，passed={passed}）",
+                    "{}：{}（退出码 {}，通过={}）",
                     if test_kind == "whitebox" {
                         "白盒测试"
                     } else {
@@ -809,16 +808,19 @@ pub async fn execute_test_workflow(
                     },
                     cmd_display,
                     exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "无".into()),
+                    if passed { "是" } else { "否" }
                 ),
                 body_markdown: format!(
                     "# 测试执行报告（{}）\n\n\
                      - 测试范围：{executed_scope}\n\
                      - 任务目标：{task_prompt}\n\
-                     - D05 取码切换：{}\n\
+                     - 取码切换：{}\n\
                      - 校验 Commit：{}\n\
                      - 校验 Tree Hash：{}\n\
                      - 真实命令：`{cmd_display}`\n\
-                     - 退出码：`{exit_code:?}`\n\
+                     - 退出码：`{}`\n\
                      - 结论：{}\n\n\
                      ## 未覆盖项\n- {}\n\n\
                      ## 命令输出\n```\n{output_excerpt}\n```\n\n\
@@ -826,14 +828,17 @@ pub async fn execute_test_workflow(
                     test_kind,
                     if d05_switched_to_dev {
                         format!(
-                            "已按 D05 切换至开发授权取码并返回测试（dev_run={:?}）",
-                            d05_dev_run_id
+                            "已切换至开发授权取码并返回测试（{}）",
+                            d05_dev_run_id.as_deref().unwrap_or("已完成")
                         )
                     } else {
                         "未触发（无源码黑盒或已有源码）".to_string()
                     },
                     verified_commit.as_deref().unwrap_or("无（黑盒未取码）"),
                     verified_tree.as_deref().unwrap_or("无（黑盒未取码）"),
+                    exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "无".into()),
                     if passed { "通过" } else { "失败" },
                     uncovered.join("\n- ")
                 ),
@@ -915,6 +920,7 @@ pub async fn execute_test_workflow(
             .map(|p| p.to_string_lossy().into_owned()),
         worktree_path: worktree_override_opt.map(|p| p.to_string_lossy().into_owned()),
         protected_roots_enforced: test_runtime.protected_roots_count,
+        error_detail: None,
     });
 
     let stage = if !passed {

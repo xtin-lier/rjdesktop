@@ -122,6 +122,7 @@ pub struct BlindReviewPromptCapture {
 pub async fn request_repository_grant_from_cloud(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     account_id: &str,
     project_id: &str,
     run_id: &str,
@@ -151,15 +152,16 @@ pub async fn request_repository_grant_from_cloud(
         "{}/desktop/v1/repositories/checkout-grants",
         cloud_base_url.trim_end_matches('/')
     );
-    let client = rj_auth::build_cloud_http_client(None, Duration::from_secs(5), true)
-        .map_err(|e| e.to_string())?;
+    let client =
+        rj_auth::build_cloud_http_client_strict(ca_cert_path, Duration::from_secs(5), true)
+            .map_err(|e| e.to_string())?;
     let resp = client
         .post(&url)
         .bearer_auth(bearer_token)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("云端 repositories/checkout-grants 不可达（失败关闭）：{e}"))?;
+        .map_err(|e| rj_auth::format_cloud_request_error("repositories/checkout-grants", &e))?;
     let status = resp.status();
     let text = resp
         .text()
@@ -297,9 +299,12 @@ pub(crate) fn execute_real_test_command(
         cmd.env(k, v);
     }
     cmd.current_dir(tester_worktree_dir).args(args);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("执行测试命令 '{cmd_display}' 失败：{e}"))?;
+    let out = {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+        cmd.output()
+    }
+    .map_err(|e| format!("执行测试命令 '{cmd_display}' 失败：{e}"))?;
     let exit_code = out.status.code();
     let passed = out.status.success();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -421,8 +426,12 @@ fn compute_dev_same_model_notice(participants: &[&TaskParticipantView]) -> Optio
             let b = participants[j];
             if a.model_id == b.model_id {
                 shared.push(format!(
-                    "{}（{:?}）与 {}（{:?}）同用 {}",
-                    a.role_name, a.cli, b.role_name, b.cli, a.model_id
+                    "{}（{}）与 {}（{}）同用 {}",
+                    a.role_name,
+                    cli_engine_display_name(a.cli),
+                    b.role_name,
+                    cli_engine_display_name(b.cli),
+                    a.model_id
                 ));
             }
         }
@@ -450,6 +459,7 @@ fn compute_dev_same_model_notice(participants: &[&TaskParticipantView]) -> Optio
 pub async fn execute_dev_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -485,6 +495,7 @@ pub async fn execute_dev_workflow(
     execute_dev_workflow_impl(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         workspace,
         account_id,
         dir,
@@ -520,6 +531,7 @@ pub async fn execute_dev_workflow(
 pub async fn execute_dev_workflow_for_test(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -556,6 +568,7 @@ pub async fn execute_dev_workflow_for_test(
     execute_dev_workflow_impl(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         workspace,
         account_id,
         dir,
@@ -589,6 +602,7 @@ pub async fn execute_dev_workflow_for_test(
 async fn execute_dev_workflow_impl(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -626,9 +640,7 @@ async fn execute_dev_workflow_impl(
         return Err("当前任务不是开发模式（dev）".to_string());
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
-        return Err(
-            "当前任务持有停止未确认写锁（outcome_unknown），拒绝继续执行或整合".to_string(),
-        );
+        return Err("当前任务停止结果未确认并已加操作锁，拒绝继续执行或整合".to_string());
     }
     if !base_project_ctx
         .granted_capabilities
@@ -703,8 +715,9 @@ async fn execute_dev_workflow_impl(
     if let Some((r2, _)) = &rev2_pair {
         if rev1_assign.cli == r2.cli && rev1_assign.model_id == r2.model_id {
             return Err(format!(
-                "A06 拒绝：第一审查员与第二审查员不可使用相同引擎（{:?}）与相同模型（{}）冒充独立审查",
-                rev1_assign.cli, rev1_assign.model_id
+                "独立审查校验未通过：第一审查员与第二审查员不可使用相同引擎（{}）与相同模型（{}）",
+                cli_engine_display_name(rev1_assign.cli),
+                rev1_assign.model_id
             ));
         }
     }
@@ -786,6 +799,7 @@ async fn execute_dev_workflow_impl(
     let dev_grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &dev_part_pre,
         &dev_role,
@@ -803,6 +817,7 @@ async fn execute_dev_workflow_impl(
     let checkout_grant = request_repository_grant_from_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         account_id,
         &dir.project_id,
         &dev_run_id,
@@ -1098,6 +1113,7 @@ async fn execute_dev_workflow_impl(
         codex_home: None,
         worktree_path: Some(dev_worktree_dir.to_string_lossy().into_owned()),
         protected_roots_enforced: dev_runtime.protected_roots_count,
+        error_detail: None,
     });
 
     let mut checkpoints = session
@@ -1200,7 +1216,7 @@ async fn execute_dev_workflow_impl(
             actor_role_name: Some(dev_part.role_name.clone()),
             actor_cli: Some(dev_part.cli),
             text: format!(
-                "整合前受控点复检失败，已中止 Run 并拒绝合入检查点「{ckpt_id}」：{err_msg}"
+                "整合前受控点复检失败，已中止运行并拒绝合入检查点「{ckpt_id}」：{err_msg}"
             ),
             attachments: Vec::new(),
             references: Vec::new(),
@@ -1219,7 +1235,7 @@ async fn execute_dev_workflow_impl(
             }),
         );
         return Err(format!(
-            "整合前受控点复检失败，已中止 Run 并拒绝合入检查点：{err_msg}"
+            "整合前受控点复检失败，已中止运行并拒绝合入检查点：{err_msg}"
         ));
     }
 
@@ -1285,6 +1301,7 @@ async fn execute_dev_workflow_impl(
             let tester_grant = authorize_run_with_cloud(
                 cloud_base_url,
                 bearer_token,
+                ca_cert_path,
                 session,
                 &tester_part,
                 tester_role,
@@ -1391,8 +1408,12 @@ async fn execute_dev_workflow_impl(
                         format: "markdown".into(),
                         title: format!("{} · 独立工作树测试报告", session.title),
                         summary: format!(
-                            "Codex 测试工作树验证：{}（exit={:?}，passed={passed}）",
-                            cmd_display, exit_code
+                            "Codex 测试工作树验证：{}（退出码 {}，通过={}）",
+                            cmd_display,
+                            exit_code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "无".into()),
+                            if passed { "是" } else { "否" }
                         ),
                         body_markdown: format!(
                             "# 开发检查点测试报告（v{next_ckpt_ver}）\n\n\
@@ -1465,6 +1486,7 @@ async fn execute_dev_workflow_impl(
                     .map(|p| p.to_string_lossy().into_owned()),
                 worktree_path: Some(tester_worktree_dir.to_string_lossy().into_owned()),
                 protected_roots_enforced: tester_runtime.protected_roots_count,
+                error_detail: None,
             });
             produced_artifacts.push(
                 artifacts
@@ -1536,6 +1558,7 @@ async fn execute_dev_workflow_impl(
         let rev_grant = authorize_run_with_cloud(
             cloud_base_url,
             bearer_token,
+            ca_cert_path,
             session,
             &rev_part,
             &rev_role,
@@ -1679,6 +1702,7 @@ async fn execute_dev_workflow_impl(
                 .map(|p| p.to_string_lossy().into_owned()),
             worktree_path: Some(review_dir.to_string_lossy().into_owned()),
             protected_roots_enforced: rev_runtime.protected_roots_count,
+            error_detail: None,
         });
     }
 
@@ -1690,13 +1714,21 @@ async fn execute_dev_workflow_impl(
         let (side_b_label, side_b_pos, side_b_ev) = if current_round_reviews.len() >= 2 {
             let r2 = &current_round_reviews[1];
             (
-                format!("{}（{:?}）", r2.reviewer_role_name, r2.cli),
+                format!(
+                    "{}（{}）",
+                    r2.reviewer_role_name,
+                    cli_engine_display_name(r2.cli)
+                ),
                 r2.summary.clone(),
                 format!("审查记录 {} @ 检查点 {ckpt_id}", r2.review_id),
             )
         } else {
             (
-                format!("{}（{:?}）", dev_part.role_name, dev_part.cli),
+                format!(
+                    "{}（{}）",
+                    dev_part.role_name,
+                    cli_engine_display_name(dev_part.cli)
+                ),
                 "认为当前实现满足需求且独立测试已覆盖核心路径。".into(),
                 format!("检查点 {ckpt_id} @ {}", ckpt_commit.head_commit_sha),
             )
@@ -1705,7 +1737,11 @@ async fn execute_dev_workflow_impl(
             divergence_id: format!("dev-div-v{next_ckpt_ver}"),
             topic: "检查点合并就绪性与边界异常处理分歧".into(),
             section: "边界与异常处理".into(),
-            side_a_label: format!("{}（{:?}）", side_a.reviewer_role_name, side_a.cli),
+            side_a_label: format!(
+                "{}（{}）",
+                side_a.reviewer_role_name,
+                cli_engine_display_name(side_a.cli)
+            ),
             side_a_position: side_a.summary.clone(),
             side_a_evidence: format!("审查记录 {} @ 检查点 {ckpt_id}", side_a.review_id),
             side_b_label,
@@ -1926,7 +1962,7 @@ pub(crate) fn validate_dev_push_gate(
      -> Result<(), String> {
         let trimmed_id = run_id.trim();
         if trimmed_id.is_empty() {
-            return Err(format!("{label} 缺少真实 Run ID，推送门禁拒绝放行"));
+            return Err(format!("{label} 缺少真实运行记录，推送门禁拒绝放行"));
         }
         let trace = dev
             .runs
@@ -1934,12 +1970,12 @@ pub(crate) fn validate_dev_push_gate(
             .find(|r| r.run_id == trimmed_id)
             .ok_or_else(|| {
                 format!(
-                    "{label} 关联的 Run（{trimmed_id}）不存在于任务执行轨迹中，推送门禁拒绝放行"
+                    "{label} 关联的运行记录（{trimmed_id}）不存在于任务执行轨迹中，推送门禁拒绝放行"
                 )
             })?;
         if trace.execution_mode != "live_cli" {
             return Err(format!(
-                "{label} 的 Run（{trimmed_id}）执行模式为 `{}`（非 `live_cli`），推送门禁拒绝放行",
+                "{label} 的运行记录（{trimmed_id}）执行模式为 `{}`（非实时 CLI 执行），推送门禁拒绝放行",
                 trace.execution_mode
             ));
         }
@@ -1995,6 +2031,7 @@ pub(crate) fn validate_dev_push_gate(
 pub async fn request_dev_push_confirmation(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     account_id: &str,
     dir: &LocalProjectDir,
     auth_proj: &AuthorizedProject,
@@ -2016,7 +2053,7 @@ pub async fn request_dev_push_confirmation(
         return Err("缺少 repository.write 权限，无法发起代码推送".to_string());
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
-        return Err("当前任务持有写锁（outcome_unknown），禁止推送".to_string());
+        return Err("当前任务停止结果未确认并已加操作锁，禁止推送".to_string());
     }
 
     let dev = session
@@ -2027,7 +2064,7 @@ pub async fn request_dev_push_confirmation(
         .clone();
     if has_outcome_unknown_lock(coord, &session.task_id)? {
         return Err(
-            "当前任务处于 outcome_unknown 并持有写锁，禁止执行代码推送（请先核查并解除写锁）"
+            "当前任务停止结果未确认并已加操作锁，禁止执行代码推送（请先核查并解除操作锁）"
                 .to_string(),
         );
     }
@@ -2083,6 +2120,7 @@ pub async fn request_dev_push_confirmation(
     let push_auth_grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &dev_part,
         &dev_role,
@@ -2103,6 +2141,7 @@ pub async fn request_dev_push_confirmation(
     let write_grant = request_repository_grant_from_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         account_id,
         &dir.project_id,
         &push_auth_grant.run_id,
@@ -2266,7 +2305,7 @@ pub async fn confirm_and_push_dev_checkpoint(
 
     if has_outcome_unknown_lock(coord, &session.task_id)? {
         return Err(
-            "当前任务处于 outcome_unknown 并持有写锁，禁止执行代码推送（请先核查并解除写锁）"
+            "当前任务停止结果未确认并已加操作锁，禁止执行代码推送（请先核查并解除操作锁）"
                 .to_string(),
         );
     }

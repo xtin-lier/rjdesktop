@@ -104,6 +104,7 @@ async fn e2e_knowledge_against_live_cloud_mock() {
                 evidence_types: vec![],
                 query: "DiffController".into(),
                 limit: 10,
+                cursor: None,
                 run_id: None,
             },
             Some("task-e2e-1"),

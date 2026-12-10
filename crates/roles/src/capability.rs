@@ -5,10 +5,10 @@ use rj_agent_adapter::CliEngine;
 
 use crate::types::{
     CapabilityDecision, CliPlatformCapabilities, CrossTaskMemoryPolicy, EffectiveRoleCapabilities,
-    FileWriteScope, NetworkPolicy, ProjectCapabilityContext, RoleShellPolicy, RoleVersion,
-    TaskMode, CAP_BROWSER, CAP_COMPUTER_USE, CAP_ENVIRONMENT_DEPLOY, CAP_EXTERNAL_SEND,
-    CAP_KNOWLEDGE_READ, CAP_KNOWLEDGE_SOURCE_SNIPPET_READ, CAP_REPOSITORY_CHECKOUT,
-    CAP_REPOSITORY_WRITE, CAP_WEB_SEARCH, UNSANDBOXED_SHELL_LAYER3_NOTICE,
+    FileWriteScope, IncompatibilityReasonCode, NetworkPolicy, ProjectCapabilityContext,
+    RoleShellPolicy, RoleVersion, TaskMode, CAP_BROWSER, CAP_COMPUTER_USE, CAP_ENVIRONMENT_DEPLOY,
+    CAP_EXTERNAL_SEND, CAP_KNOWLEDGE_READ, CAP_KNOWLEDGE_SOURCE_SNIPPET_READ,
+    CAP_REPOSITORY_CHECKOUT, CAP_REPOSITORY_WRITE, CAP_WEB_SEARCH, UNSANDBOXED_SHELL_LAYER3_NOTICE,
 };
 
 /// Computes actual effective capabilities strictly per 06 §6.3 and §8:
@@ -30,22 +30,26 @@ pub fn compute_effective_capabilities(
 
     let mut compatible = true;
     let mut incompatibility_reasons = Vec::new();
+    let mut incompatibility_codes = Vec::new();
 
     if !meta.compatible_clis.contains(&cli) {
         compatible = false;
         incompatibility_reasons.push(format!("角色未声明兼容 CLI '{}'", cli_label(cli)));
+        incompatibility_codes.push(IncompatibilityReasonCode::IncompatibleCli);
     }
 
     // 06 §7.2 / A16: CLI × platform must pass Stage C verification.
     if let Some(reason) = cli_platform.stage_c_block_reason(cli) {
         compatible = false;
-        incompatibility_reasons.push(format!("06 §7.2 / A16：{reason}"));
+        incompatibility_reasons.push(reason);
+        incompatibility_codes.push(IncompatibilityReasonCode::StageCBlocked);
     }
 
     // 06 §8 CLI layer: Hermes cannot enter Ops mode.
     if cli == CliEngine::Hermes && mode == TaskMode::Ops {
         compatible = false;
-        incompatibility_reasons.push("06 §8 CLI 层硬规则：禁止 Hermes 进入运维模式".to_string());
+        incompatibility_reasons.push("Hermes 不支持进入运维模式".to_string());
+        incompatibility_codes.push(IncompatibilityReasonCode::HermesOpsUnsupported);
     }
 
     // 06 §6.3 OS sandbox compatibility: role requiring OS sandbox cannot silently downgrade to unsandboxed shell.
@@ -57,9 +61,10 @@ pub fn compute_effective_capabilities(
     if role_requires_os_sandbox && !has_verified_os_sandbox {
         compatible = false;
         incompatibility_reasons.push(format!(
-            "06 §6.3：角色要求已验证 OS 沙箱，CLI '{}' 无已验证 OS 沙箱，禁止静默降级为非沙箱 Shell",
+            "角色要求已验证系统沙箱，{} 暂不支持已验证系统沙箱，禁止降级为非沙箱命令行",
             cli_label(cli)
         ));
+        incompatibility_codes.push(IncompatibilityReasonCode::OsSandboxRequiredUnverified);
     }
 
     // 06 §6.3 / 03 §2 writable dev/ops admission for UnsandboxedShell.
@@ -70,9 +75,10 @@ pub fn compute_effective_capabilities(
     {
         compatible = false;
         incompatibility_reasons.push(format!(
-            "03 §2 / 06 §6.3：CLI '{}' 未通过可写开发/运维硬准入",
+            "{} 未通过当前平台可写开发或运维准入校验",
             cli_label(cli)
         ));
+        incompatibility_codes.push(IncompatibilityReasonCode::WritableDevOpsUnadmitted);
     }
 
     // Compute per-capability intersection.
@@ -138,6 +144,7 @@ pub fn compute_effective_capabilities(
         mode,
         compatible,
         incompatibility_reasons,
+        incompatibility_codes,
         capability_decisions,
         granted_capabilities,
         effective_shell,
@@ -167,20 +174,18 @@ fn evaluate_single_capability(
 ) -> Option<String> {
     // 06 §8 CLI layer: Hermes can never receive environment.deploy or repository.write.
     if cli == CliEngine::Hermes && matches!(cap, CAP_ENVIRONMENT_DEPLOY | CAP_REPOSITORY_WRITE) {
-        return Some(format!("06 §8 CLI 层硬规则：Hermes 禁止获得 '{cap}'"));
+        return Some(format!("Hermes 引擎不支持获得权限 '{cap}'"));
     }
 
     // 06 §8 Role layer: research-class roles can never receive environment.deploy or repository.write.
     if is_research_class && matches!(cap, CAP_ENVIRONMENT_DEPLOY | CAP_REPOSITORY_WRITE) {
-        return Some(format!(
-            "06 §8 角色层硬规则：调研类角色在任何模式/CLI 下均禁止获得 '{cap}'"
-        ));
+        return Some(format!("调研类角色在任何模式下均禁止获得权限 '{cap}'"));
     }
 
     // 06 §8 / §7.2: environment.deploy is ONLY available in Ops mode.
     if cap == CAP_ENVIRONMENT_DEPLOY && mode != TaskMode::Ops {
         return Some(format!(
-            "06 §7.2 / §8：'{cap}' 仅在运维模式开放（当前模式：{}）",
+            "权限 '{cap}' 仅在运维模式开放（当前模式：{}）",
             mode.as_str()
         ));
     }
@@ -188,10 +193,10 @@ fn evaluate_single_capability(
     // 01 §3 / 06 §7.2: no-source read-only contract blocks repository.write & checkout when no local code.
     if !has_local_code && matches!(cap, CAP_REPOSITORY_WRITE | CAP_REPOSITORY_CHECKOUT) {
         if cap == CAP_REPOSITORY_WRITE {
-            return Some("01 §3 无源码只读契约：无本地代码时禁止 repository.write".to_string());
+            return Some("无本地源码时禁止写入代码仓库".to_string());
         }
         if matches!(mode, TaskMode::Research | TaskMode::Design) {
-            return Some("调研/设计模式无本地代码时不需要 repository.checkout".to_string());
+            return Some("调研或设计模式无本地代码时不需要检出代码仓库".to_string());
         }
     }
 
@@ -236,13 +241,13 @@ fn compute_effective_shell(
     if matches!(mode, TaskMode::Research | TaskMode::Design) {
         return (
             RoleShellPolicy::Off,
-            Some(format!("06 §6.3：{} 模式一律关闭 Shell", mode.as_str())),
+            Some(format!("{} 模式一律关闭命令行", mode.as_str())),
         );
     }
     if !has_local_code {
         return (
             RoleShellPolicy::Off,
-            Some("01 §3 / 06 §7.2 无源码只读契约：无本地代码时一律关闭 Shell".to_string()),
+            Some("无本地源码时一律关闭命令行".to_string()),
         );
     }
 
@@ -251,7 +256,7 @@ fn compute_effective_shell(
             return (
                 RoleShellPolicy::Off,
                 Some(format!(
-                    "06 §6.3：CLI '{}' 无已验证 OS 沙箱，禁止静默降级为非沙箱 Shell",
+                    "{} 暂不支持已验证系统沙箱，禁止降级为非沙箱命令行",
                     cli_label(cli)
                 )),
             );
@@ -263,14 +268,14 @@ fn compute_effective_shell(
     if !mode.is_writable_code_mode() {
         return (
             RoleShellPolicy::Off,
-            Some("06 §6.3：非沙箱 Shell 仅可用于可写开发/测试/运维模式".to_string()),
+            Some("非沙箱命令行仅可用于开发、测试或运维模式".to_string()),
         );
     }
     if !cli_platform.supports_writable_dev_ops(cli) {
         return (
             RoleShellPolicy::Off,
             Some(format!(
-                "03 §2 硬准入：CLI '{}' 不满足可写开发/运维准入条件",
+                "{} 未满足当前平台可写开发或运维准入条件",
                 cli_label(cli)
             )),
         );
@@ -301,12 +306,12 @@ fn compute_effective_write_scope(
             if matches!(mode, TaskMode::Research | TaskMode::Design) || !has_local_code {
                 (
                     FileWriteScope::ArtifactsOnly,
-                    Some("01 §3 无源码/只读场景仅限成果目录，禁止写入工作树".to_string()),
+                    Some("无源码或只读场景仅限写入成果目录，禁止写入工作树".to_string()),
                 )
             } else if effective_shell == RoleShellPolicy::OsSandboxReadOnly {
                 (
                     FileWriteScope::None,
-                    Some("OS 沙箱只读配置不允许写入工作树".to_string()),
+                    Some("系统沙箱只读配置不允许写入工作树".to_string()),
                 )
             } else {
                 (FileWriteScope::AssignedWorktree, None)
@@ -387,8 +392,8 @@ fn compute_effective_network(
 
 fn cli_label(cli: CliEngine) -> &'static str {
     match cli {
-        CliEngine::Codex => "codex",
-        CliEngine::OpenCode => "opencode",
-        CliEngine::Hermes => "hermes",
+        CliEngine::Codex => "Codex",
+        CliEngine::OpenCode => "OpenCode",
+        CliEngine::Hermes => "Hermes",
     }
 }

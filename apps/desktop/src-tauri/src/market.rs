@@ -1266,7 +1266,7 @@ pub fn inspect_local_extension_for_upload(
                 if d.as_str()
                     .is_some_and(|s| s.ends_with(":latest") || s == "latest")
                 {
-                    blocking.push("外部依赖禁止使用 latest 标签（05 §2）".to_string());
+                    blocking.push("外部依赖禁止使用 latest 标签".to_string());
                 }
             }
         }
@@ -2955,7 +2955,7 @@ impl DesktopMarketService {
         {
             return Ok(EnableMarketExtensionOutcome {
                 status: "blocked".to_string(),
-                message: "当前项目已关闭外网，拒绝启用要求网络权限的扩展（M05）".to_string(),
+                message: "当前项目已关闭外网，拒绝启用要求网络权限的扩展".to_string(),
                 boundary_note: EXTENSION_SANDBOX_BOUNDARY_NOTE.to_string(),
                 permissions: inst.permissions.clone(),
                 added_permissions: Vec::new(),
@@ -3229,7 +3229,7 @@ impl DesktopMarketService {
         Ok(EnableMarketExtensionOutcome {
             status: "enabled".to_string(),
             message: format!(
-                "已在项目 {} 启用 {}@{}（不影响在途 Run 的版本锁定）",
+                "已在项目 {} 启用 {}@{}（不影响进行中任务的版本锁定）",
                 project_ctx.project_id, inst.extension_id, inst.version
             ),
             boundary_note: EXTENSION_SANDBOX_BOUNDARY_NOTE.to_string(),
@@ -3268,14 +3268,14 @@ impl DesktopMarketService {
         // M06: revoked version MUST NEVER be used as a rollback target.
         if reg.revoked_version_ids.contains(&prev.extension_version_id) {
             return Err(format!(
-                "安全撤销版本 {}（{}）禁止作为回退目标（M06）",
+                "安全撤销版本 {}（{}）禁止作为回退目标",
                 prev.version, prev.extension_version_id
             ));
         }
         if let Some(inst) = reg.installations.get(&prev.extension_version_id) {
             if inst.status == "revoked" {
                 return Err(format!(
-                    "安全撤销版本 {}（{}）禁止作为回退目标（M06）",
+                    "安全撤销版本 {}（{}）禁止作为回退目标",
                     prev.version, prev.extension_version_id
                 ));
             }
@@ -3300,7 +3300,7 @@ impl DesktopMarketService {
         let live_status = desc.get("status").and_then(|v| v.as_str()).unwrap_or("");
         if live_status == "revoked" || live_status != "published" {
             return Err(format!(
-                "回退目标 {}@{} 当前云端状态为 {live_status}，禁止回退（M06）",
+                "回退目标 {}@{} 当前云端状态不可用，禁止回退",
                 extension_id, prev.version
             ));
         }
@@ -3397,7 +3397,7 @@ impl DesktopMarketService {
             .collect();
         if !active_using.is_empty() {
             return Err(format!(
-                "存在活动 Run（{}）正在使用扩展 {extension_id}，请先停止任务再卸载",
+                "存在进行中的运行（{}）正在使用扩展 {extension_id}，请先停止任务再卸载",
                 active_using.join(", ")
             ));
         }
@@ -4044,7 +4044,7 @@ impl DesktopMarketService {
             .find(|s| s.extension_id == token || s.name == token)
         else {
             return Err(format!(
-                "技能 '/{token}' 未安装、已被安全撤销或未获当前项目授权（A18）"
+                "技能 '/{token}' 未安装、已被安全撤销或未获当前项目授权"
             ));
         };
 

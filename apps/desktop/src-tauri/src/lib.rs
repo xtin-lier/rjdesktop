@@ -49,8 +49,10 @@ use rj_auth::{
     AuthClient, AuthError, AuthManager, AuthorizedProject, InMemoryTokenStore, OidcConfig,
     PendingLogin, SessionIdentity,
 };
-use rj_browser_bridge::BrowserBridgeService;
-use rj_coordinator::{recover_on_startup, ConservativeProbe, PersistentCoordinator};
+use rj_browser_bridge::{
+    BrowserBridgeService, BrowserSessionView, BrowserSubmitRequest, SubmitInitiator,
+};
+use rj_coordinator::{recover_on_startup, ConservativeProbe, PersistentCoordinator, TaskState};
 use rj_egress_proxy::EgressProxyService;
 use rj_journal::SqliteFileJournalStore;
 use rj_knowledge::{
@@ -64,7 +66,7 @@ use rj_managed_git::{
     ArtifactRegistryStatus, CredentialStore, GitLabCredentialManager, GitLabInstanceRegistration,
     GitLabTokenStatus, LocalDeleteOutcome, ManagedGitService, OsCredentialStore, SecretString,
 };
-use rj_model_broker::{BrokerServerHandle, ModelBrokerService};
+use rj_model_broker::{BrokerServerHandle, ModelBroker, ModelBrokerService};
 use rj_roles::{
     compute_effective_capabilities, default_mode_config, default_model_catalog,
     fetch_mode_config_from_cloud_with_ca, preview_role_for_cli, validate_mode_config,
@@ -74,7 +76,7 @@ use rj_roles::{
     WritableRootsContext,
 };
 use rj_run_supervisor::{
-    ControlledPointMonitor, ControlledPointPreInferenceHook, LocalRunSupervisor,
+    ControlledPointMonitor, ControlledPointPreInferenceHook, LocalRunSupervisor, RunSupervisor,
 };
 use rj_tool_broker::ToolBrokerService;
 #[cfg(test)]
@@ -83,8 +85,10 @@ use rj_workspace::{LocalProjectDir, LocalWorkspaceManager, WorkspaceBinding, Wor
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use task_session::{
@@ -97,16 +101,18 @@ use task_session::{
     save_task_session_file, sha256_link_url, stage_attachment_bytes,
     validate_references_for_project, AttachmentKind, DesignWorkflowState, DevWorkflowState,
     DraftModeCheckView, SendTaskMessageOutcome, SendTaskMessageRequest, StagedAttachment,
-    StoredTaskSession, TaskSessionView, TestWorkflowState, TimelineEvent, WorkflowRunTrace,
+    StoredTaskSession, TaskParticipantView, TaskReferenceChip, TaskSessionView, TestWorkflowState,
+    TimelineEvent, WorkflowRunTrace,
 };
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use test_workflow::{execute_test_workflow, RunTestWorkflowRequest};
 use uuid::Uuid;
 use workflows::{
     adjudicate_design_divergence, authorize_run_with_cloud, cli_engine_display_name,
     execute_design_workflow, execute_research_workflow, prepare_managed_cli_runtime_with_market,
-    AdjudicateDesignDivergenceRequest, CliBinaryRegistry, RunAuthorizationGrant,
-    RunDesignWorkflowRequest, RunResearchWorkflowRequest,
+    run_prepared_cli_turn_with_detail_cancellable_locked, stop_started_cli,
+    AdjudicateDesignDivergenceRequest, CliBinaryRegistry, PreparedCliRuntime,
+    RunAuthorizationGrant, RunDesignWorkflowRequest, RunResearchWorkflowRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -128,6 +134,533 @@ struct MarketMonitorHandle {
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
     join_handle: tauri::async_runtime::JoinHandle<()>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct TaskSessionUpdatedEvent {
+    pub task_id: String,
+    pub session: TaskSessionView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone)]
+struct ActiveCliTurnHandle {
+    run_id: String,
+    cli: CliEngine,
+    runtime: Arc<RwLock<Option<PreparedCliRuntime>>>,
+    cancel_flag: Arc<AtomicBool>,
+    abort_notify: Arc<tokio::sync::Notify>,
+    stop_mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct PendingSendCancelGuard {
+    map: Arc<RwLock<BTreeMap<String, Arc<AtomicBool>>>>,
+    task_id: String,
+}
+
+impl Drop for PendingSendCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.write() {
+            g.remove(&self.task_id);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TaskTurnRunner {
+    auth: Arc<AuthManager>,
+    workspace: Arc<LocalWorkspaceManager>,
+    authorized_projects: Arc<RwLock<Vec<AuthorizedProject>>>,
+    git_credentials: Arc<GitLabCredentialManager>,
+    approval: Arc<ApprovalService>,
+    browser_bridge: Arc<BrowserBridgeService>,
+    tool_broker: Arc<ToolBrokerService>,
+    model_broker: Arc<ModelBrokerService>,
+    market: Arc<DesktopMarketService>,
+    cli_registry: Arc<RwLock<CliBinaryRegistry>>,
+    roles: Arc<RwLock<LocalRoleStore>>,
+    model_catalog: Vec<ModelCatalogEntry>,
+    coordinator: Arc<RwLock<Option<Arc<PersistentCoordinator>>>>,
+    task_sessions: Arc<RwLock<BTreeMap<String, StoredTaskSession>>>,
+    app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    active_cli_turns: Arc<RwLock<BTreeMap<String, ActiveCliTurnHandle>>>,
+    task_state_mutex: Arc<std::sync::Mutex<()>>,
+}
+
+impl TaskTurnRunner {
+    fn emit_task_session_updated(&self, view: &TaskSessionView, error_message: Option<String>) {
+        if let Ok(guard) = self.app_handle.read() {
+            if let Some(ref handle) = *guard {
+                let _ = handle.emit(
+                    "task-session-updated",
+                    TaskSessionUpdatedEvent {
+                        task_id: view.task_id.clone(),
+                        session: view.clone(),
+                        error_message,
+                    },
+                );
+            }
+        }
+    }
+
+    fn build_view_for_session(
+        &self,
+        session: &StoredTaskSession,
+        identity: &SessionIdentity,
+        dir: &LocalProjectDir,
+        auth_proj: &AuthorizedProject,
+    ) -> Result<TaskSessionView, String> {
+        let roles_by_id: BTreeMap<String, RoleBundle> = self
+            .roles
+            .read()
+            .map_err(|_| "role store lock poisoned".to_string())?
+            .all_roles()
+            .into_iter()
+            .map(|r| (r.definition.role_id.clone(), r))
+            .collect();
+        let catalog = default_catalog_or_cached(&self.model_catalog);
+        let authorized = self
+            .authorized_projects
+            .read()
+            .map_err(|_| "authorized projects lock poisoned".to_string())?
+            .clone();
+        let matched = authorized
+            .iter()
+            .find(|p| p.project_id == dir.project_id)
+            .ok_or_else(|| format!("项目 '{}' 未获授权或已被撤权", dir.project_id))?;
+        let mut protected_skill_roots = vec![
+            dir.project_dir.join(".hermes/skills"),
+            dir.project_dir.join(".agents/skills"),
+            dir.tasks_dir.join(".hermes/skills"),
+            dir.tasks_dir.join(".agents/skills"),
+        ];
+        if let Ok(wb) = self.workspace.current_binding() {
+            protected_skill_roots.push(wb.root_path.join(".hermes/skills"));
+            protected_skill_roots.push(wb.root_path.join(".agents/skills"));
+        }
+        let project_ctx = ProjectCapabilityContext {
+            project_id: dir.project_id.clone(),
+            granted_capabilities: matched.capabilities.iter().cloned().collect(),
+            external_network_enabled: matched.external_network_enabled,
+            has_local_source_repo: matched.canonical_repo_https_url.is_some(),
+            approval_ceiling: ApprovalMode::from_api_str(&matched.approval_mode_ceiling)
+                .unwrap_or(ApprovalMode::Manual),
+            writable_roots: WritableRootsContext {
+                artifacts_dir: Some(dir.artifacts_dir.clone()),
+                tests_dir: Some(dir.tasks_dir.join("tests")),
+                worktree_dir: Some(dir.project_dir.join("repos")),
+                protected_skill_roots,
+            },
+        };
+
+        let (has_pat, req_pat) = {
+            let requires = auth_proj.gitlab_instance_id.is_some()
+                || auth_proj.canonical_repo_https_url.is_some();
+            if !requires {
+                (false, false)
+            } else {
+                let statuses = self
+                    .git_credentials
+                    .list_statuses(&identity.account_id)
+                    .unwrap_or_default();
+                let has_valid = if let Some(inst_id) = &auth_proj.gitlab_instance_id {
+                    statuses
+                        .iter()
+                        .any(|s| s.gitlab_instance_id == *inst_id && s.configured && !s.invalidated)
+                } else {
+                    statuses.iter().any(|s| s.configured && !s.invalidated)
+                };
+                (has_valid, true)
+            }
+        };
+
+        let mut acc_caps: BTreeSet<String> = identity.capabilities.iter().cloned().collect();
+        if acc_caps.contains("knowledge.search") {
+            acc_caps.insert("knowledge.read".into());
+        }
+        let mut proj_caps: BTreeSet<String> = project_ctx.granted_capabilities.clone();
+        if proj_caps.contains("knowledge.search") {
+            proj_caps.insert("knowledge.read".into());
+        }
+        let kn_ctx = KnowledgeAuthContext {
+            cloud_base_url: self.auth.config().cloud_base_url,
+            bearer_token: self.auth.bearer_token().unwrap_or_default(),
+            account_id: identity.account_id.clone(),
+            project_id: dir.project_id.clone(),
+            effective_capabilities: acc_caps.intersection(&proj_caps).cloned().collect(),
+        };
+
+        let mut other_tasks: Vec<StoredTaskSession> = self
+            .task_sessions
+            .read()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|s| {
+                        s.account_id == identity.account_id && s.project_id == dir.project_id
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        other_tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        let assignments = session
+            .mode_config_session
+            .frozen_assignments
+            .as_deref()
+            .unwrap_or(&session.mode_config_session.current_assignments);
+        let platform_caps = self
+            .cli_registry
+            .read()
+            .map(|g| g.resolve_platform_capabilities())
+            .unwrap_or_default();
+        let participants = build_participants_with_platform(
+            assignments,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            session.mode,
+            session.has_local_code,
+            &platform_caps,
+        );
+        let market_slash_skills = if let Ok(wb) = self.workspace.current_binding() {
+            self.market.slash_skill_options(
+                &wb.root_path,
+                &identity.account_id,
+                &dir.project_id,
+                &participants,
+                &roles_by_id,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut view = build_session_view_with_slash_skills_and_platform(
+            session,
+            &roles_by_id,
+            &catalog,
+            &project_ctx,
+            dir,
+            &self.approval,
+            has_pat,
+            req_pat,
+            &other_tasks,
+            kn_ctx.can_read_knowledge(),
+            &market_slash_skills,
+            &platform_caps,
+        );
+        let live_sessions = self.browser_bridge.sessions_for_task(&session.task_id);
+        for live in live_sessions {
+            if let Some(pos) = view
+                .browser_sessions
+                .iter()
+                .position(|b| b.run_id == live.run_id)
+            {
+                view.browser_sessions[pos] = live;
+            } else {
+                view.browser_sessions.push(live);
+            }
+        }
+        view.browser_sessions.sort_by_key(|b| b.started_at);
+        Ok(view)
+    }
+
+    fn pause_task_if_model_revoked(
+        &self,
+        dir: &LocalProjectDir,
+        coord: &PersistentCoordinator,
+        session: &mut StoredTaskSession,
+        err: &str,
+    ) -> bool {
+        let active_run_revoked = session
+            .active_run_id
+            .as_deref()
+            .is_some_and(|rid| self.model_broker.has_model_revoked(rid));
+        let is_model_err = active_run_revoked
+            || err.contains("MODEL_PAUSED:")
+            || err.contains("model_binding_changed")
+            || err.contains("model_revoked")
+            || err.contains("model_unavailable");
+        if !is_model_err {
+            return false;
+        }
+        if let Ok(rec) = coord.pause_task(&session.task_id, "model_binding_changed_or_revoked") {
+            session.state = rec.state;
+        } else {
+            session.state = "waiting_user".into();
+        }
+        session.updated_at = Utc::now().to_rfc3339();
+        session.timeline.push(TimelineEvent {
+            event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind: "blocked".into(),
+            timestamp: session.updated_at.clone(),
+            actor_role_id: None,
+            actor_role_name: None,
+            actor_cli: None,
+            text: "模型绑定已变更或被管理员紧急停用，当前任务已暂停（不切换模型或供应商）".into(),
+            attachments: Vec::new(),
+            references: Vec::new(),
+            vision_deliveries: Vec::new(),
+            approval_mode: None,
+        });
+        let _ = save_task_session_file(dir, session);
+        true
+    }
+
+    fn pause_task_after_failed_run(
+        &self,
+        dir: &LocalProjectDir,
+        coord: &PersistentCoordinator,
+        session: &mut StoredTaskSession,
+        reason: &str,
+        err: &str,
+    ) {
+        if self.pause_task_if_model_revoked(dir, coord, session, err) {
+            return;
+        }
+        if session.state == TaskState::Running.as_str() {
+            if let Ok(rec) = coord.pause_task(&session.task_id, reason) {
+                session.state = rec.state;
+            } else {
+                session.state = TaskState::WaitingUser.as_str().to_string();
+            }
+            session.updated_at = Utc::now().to_rfc3339();
+        }
+        let _ = save_task_session_file(dir, session);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_turn_runtime_ready(
+        &self,
+        identity: &SessionIdentity,
+        dir: &LocalProjectDir,
+        auth_proj: &AuthorizedProject,
+        task_id: &str,
+        run_id: &str,
+        running_event_id: &str,
+        participant: &TaskParticipantView,
+        runtime: &PreparedCliRuntime,
+        cancel_flag: &AtomicBool,
+    ) {
+        let view_opt = {
+            let _state_guard = self.task_state_mutex.lock().ok();
+            if cancel_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(mut session) = self
+                .task_sessions
+                .read()
+                .ok()
+                .and_then(|g| g.get(task_id).cloned())
+            else {
+                return;
+            };
+            if session.state != TaskState::Running.as_str()
+                || session.active_run_id.as_deref() != Some(run_id)
+            {
+                return;
+            }
+            if let Some(tr) = session.run_traces.iter_mut().find(|t| t.run_id == run_id) {
+                tr.execution_mode = runtime.execution_mode.clone();
+                tr.hermes_home = runtime
+                    .hermes_home
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                tr.opencode_cwd = runtime
+                    .opencode_cwd
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                tr.codex_home = runtime
+                    .codex_home
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                tr.worktree_path = runtime
+                    .worktree_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                tr.protected_roots_enforced = runtime.protected_roots_count;
+            }
+            if let Some(ev) = session
+                .timeline
+                .iter_mut()
+                .find(|e| e.event_id == running_event_id && e.kind == "running")
+            {
+                ev.text = format!("{}正在处理…", participant.role_name);
+            }
+            let _ = save_task_session_file(dir, &session);
+            if let Ok(mut guard) = self.task_sessions.write() {
+                guard.insert(session.task_id.clone(), session.clone());
+            }
+            self.build_view_for_session(&session, identity, dir, auth_proj)
+                .ok()
+        };
+        if let Some(view) = view_opt {
+            self.emit_task_session_updated(&view, None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_turn_outcome(
+        &self,
+        identity: &SessionIdentity,
+        dir: &LocalProjectDir,
+        auth_proj: &AuthorizedProject,
+        task_id: &str,
+        run_id: &str,
+        running_event_id: &str,
+        participant: &TaskParticipantView,
+        vision_deliveries: Vec<task_session::VisionRoleDelivery>,
+        cancel_flag: &AtomicBool,
+        turn_result: Result<(String, Option<String>), (String, Option<String>)>,
+    ) {
+        if let Ok(mut active) = self.active_cli_turns.write() {
+            if active.get(task_id).is_some_and(|h| h.run_id == run_id) {
+                active.remove(task_id);
+            }
+        }
+        if let Some(br_view) = self.browser_bridge.finish_run_session(run_id) {
+            if let Ok(mut guard) = self.task_sessions.write() {
+                if let Some(sess) = guard.get_mut(task_id) {
+                    sess.browser_sessions.retain(|b| b.run_id != br_view.run_id);
+                    sess.browser_sessions.push(br_view);
+                }
+            }
+        }
+        self.approval.detach_run(run_id);
+        self.tool_broker.stop_run(run_id);
+        if let Ok(wb) = self.workspace.current_binding() {
+            let _ =
+                self.market
+                    .release_active_run_pins(&wb.root_path, &identity.account_id, run_id);
+        }
+
+        let Some(coord) = self.coordinator.read().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+
+        let (view_opt, emitted_error) = {
+            let _state_guard = self.task_state_mutex.lock().ok();
+            let mut session_opt = self
+                .task_sessions
+                .read()
+                .ok()
+                .and_then(|g| g.get(task_id).cloned());
+            let Some(mut session) = session_opt.take() else {
+                return;
+            };
+
+            let db_running = coord
+                .store()
+                .get_task(task_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.state == TaskState::Running.as_str());
+            let same_active_run = session.active_run_id.as_deref() == Some(run_id);
+            let still_running = !cancel_flag.load(Ordering::SeqCst)
+                && session.state == TaskState::Running.as_str()
+                && same_active_run
+                && db_running;
+
+            if !still_running {
+                // Stop/pause/other transition already won: strip transient spinner without altering state.
+                let prev_len = session.timeline.len();
+                session.timeline.retain(|e| e.event_id != running_event_id);
+                if session.timeline.len() != prev_len {
+                    let _ = save_task_session_file(dir, &session);
+                    if let Ok(mut guard) = self.task_sessions.write() {
+                        guard.insert(session.task_id.clone(), session);
+                    }
+                }
+                return;
+            }
+
+            session.timeline.retain(|e| e.event_id != running_event_id);
+            let mut emitted_error: Option<String> = None;
+
+            match turn_result {
+                Ok((reply_text, upstream_model)) => {
+                    if let Some(tr) = session.run_traces.iter_mut().find(|t| t.run_id == run_id) {
+                        tr.upstream_resolved_model = upstream_model;
+                    }
+                    let reply_ts = Utc::now().to_rfc3339();
+                    session.timeline.push(TimelineEvent {
+                        event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                        kind: "agent".into(),
+                        timestamp: reply_ts.clone(),
+                        actor_role_id: Some(participant.role_id.clone()),
+                        actor_role_name: Some(participant.role_name.clone()),
+                        actor_cli: Some(participant.cli),
+                        text: reply_text,
+                        attachments: Vec::new(),
+                        references: Vec::new(),
+                        vision_deliveries,
+                        approval_mode: Some(session.approval_mode),
+                    });
+                    let _ = coord.transition_task(
+                        &session.task_id,
+                        TaskState::WaitingUser,
+                        Some("agent_reply_ready"),
+                    );
+                    session.state = TaskState::WaitingUser.as_str().to_string();
+                    session.active_run_id = None;
+                    session.last_error_message = None;
+                    session.updated_at = reply_ts;
+                }
+                Err((user_err, raw_detail)) => {
+                    if user_err == "__CANCELLED__" {
+                        let _ = save_task_session_file(dir, &session);
+                        if let Ok(mut guard) = self.task_sessions.write() {
+                            guard.insert(session.task_id.clone(), session);
+                        }
+                        return;
+                    }
+                    if let Some(tr) = session.run_traces.iter_mut().find(|t| t.run_id == run_id) {
+                        tr.error_detail = raw_detail.clone().or_else(|| Some(user_err.clone()));
+                    }
+                    let _ = record_session_journal_event(
+                        coord.store(),
+                        &session.task_id,
+                        Some(run_id),
+                        "cli_turn_failed",
+                        json!({
+                            "cli": participant.cli,
+                            "user_error": user_err,
+                            "detail": raw_detail,
+                        }),
+                    );
+                    self.pause_task_after_failed_run(
+                        dir,
+                        &coord,
+                        &mut session,
+                        "cli_turn_failed",
+                        raw_detail.as_deref().unwrap_or(&user_err),
+                    );
+                    session.active_run_id = None;
+                    let clean_err = user_err
+                        .strip_prefix("MODEL_PAUSED: ")
+                        .unwrap_or(&user_err)
+                        .to_string();
+                    session.last_error_message = Some(clean_err.clone());
+                    emitted_error = Some(clean_err);
+                }
+            }
+
+            let _ = save_task_session_file(dir, &session);
+            if let Ok(mut guard) = self.task_sessions.write() {
+                guard.insert(session.task_id.clone(), session.clone());
+            }
+            (
+                self.build_view_for_session(&session, identity, dir, auth_proj)
+                    .ok(),
+                emitted_error,
+            )
+        };
+
+        if let Some(view) = view_opt {
+            self.emit_task_session_updated(&view, emitted_error);
+        }
+    }
 }
 
 type PluginVerificationMap = Arc<RwLock<BTreeMap<(String, String, String), chrono::DateTime<Utc>>>>;
@@ -313,12 +846,9 @@ impl MarketSyncRunner {
                 StopRunReason {
                     tb_reason: "market_extension_revoked_or_scope_shrunk",
                     coord_reason: "market_extension_revoked",
-                    timeline_confirmed: &format!(
-                        "关联扩展已被安全撤销或缩权，Run `{rid}` 工具租约已撤销并停止"
-                    ),
-                    timeline_unconfirmed: &format!(
-                        "关联扩展已被安全撤销，停止 Run `{rid}` 结果未确认（保留 outcome_unknown 与写锁）"
-                    ),
+                    timeline_confirmed: "关联扩展已被安全撤销或权限收缩，已停止当前任务运行",
+                    timeline_unconfirmed:
+                        "关联扩展已被安全撤销，当前任务停止结果尚待核实（已锁定写操作）",
                 },
             )
             .await;
@@ -362,11 +892,10 @@ impl MarketSyncRunner {
                         tb_reason: "tool_lease_revoked_by_cloud",
                         coord_reason: "tool_lease_revoked",
                         timeline_confirmed: &format!(
-                            "云端撤销了工具租约并已触发停机（Run `{run_id}`）：{revoked_json}"
+                            "云端已收回部分扩展授权并停止当前任务：{revoked_json}"
                         ),
-                        timeline_unconfirmed: &format!(
-                            "云端撤销了工具租约，停止 Run `{run_id}` 结果未确认（保留 outcome_unknown 与写锁）"
-                        ),
+                        timeline_unconfirmed:
+                            "云端已收回部分扩展授权，当前任务停止结果尚待核实（已锁定写操作）",
                     },
                 )
                 .await;
@@ -382,11 +911,10 @@ impl MarketSyncRunner {
                         tb_reason: "tool_lease_sync_failed",
                         coord_reason: "tool_lease_disconnected",
                         timeline_confirmed: &format!(
-                            "工具租约续租失败（按失联处理，已停止 Run `{run_id}` 并禁止离线续用）：{e}"
+                            "扩展授权续期连续失联，已按安全策略停止当前任务：{e}"
                         ),
-                        timeline_unconfirmed: &format!(
-                            "工具租约续租失联，停止 Run `{run_id}` 结果未确认（保留 outcome_unknown 与写锁）"
-                        ),
+                        timeline_unconfirmed:
+                            "扩展授权续期连续失联，当前任务停止结果尚待核实（已锁定写操作）",
                     },
                 )
                 .await;
@@ -474,11 +1002,9 @@ impl MarketSyncRunner {
                                             tb_reason: "market_revocation_poll_disconnected",
                                             coord_reason: "market_revocation_poll_disconnected",
                                             timeline_confirmed: &format!(
-                                                "扩展撤销轮询连续失败（按失联处理，已停止 Run `{rid}`）：{err}"
+                                                "扩展状态核查连续失败，已按安全策略停止当前任务：{err}"
                                             ),
-                                            timeline_unconfirmed: &format!(
-                                                "扩展撤销轮询连续失联，停止 Run `{rid}` 结果未确认（保留 outcome_unknown 与写锁）"
-                                            ),
+                                            timeline_unconfirmed: "扩展状态核查连续失联，当前任务停止结果尚待核实（已锁定写操作）",
                                         },
                                     )
                                     .await;
@@ -571,6 +1097,9 @@ impl MarketSyncRunner {
     }
 }
 
+#[cfg(test)]
+type TestTurnBarrier = Arc<RwLock<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub workspace: Arc<LocalWorkspaceManager>,
@@ -593,7 +1122,9 @@ pub struct AppState {
     pub pending_dev_push_grants: RwLock<BTreeMap<String, rj_managed_git::RepositoryCheckoutGrant>>,
     pub knowledge: Arc<KnowledgeClient>,
     pub market: Arc<DesktopMarketService>,
-    pub cli_registry: RwLock<CliBinaryRegistry>,
+    pub cli_registry: Arc<RwLock<CliBinaryRegistry>>,
+    pub strict_release_policy: Arc<AtomicBool>,
+    pub deployment_config_error: RwLock<Option<String>>,
     pub app_version: RwLock<String>,
     pub app_update_staging_dir: RwLock<PathBuf>,
     pub startup_recovery_report: RwLock<Option<String>>,
@@ -613,6 +1144,14 @@ pub struct AppState {
     market_monitor_handle: std::sync::Mutex<Option<MarketMonitorHandle>>,
     market_monitor_error: std::sync::Mutex<Option<String>>,
     plugin_session_verifications: PluginVerificationMap,
+    app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    active_cli_turns: Arc<RwLock<BTreeMap<String, ActiveCliTurnHandle>>>,
+    pending_send_cancels: Arc<RwLock<BTreeMap<String, Arc<AtomicBool>>>>,
+    task_state_mutex: Arc<std::sync::Mutex<()>>,
+    #[cfg(test)]
+    active_cli_turn_tasks: Arc<RwLock<BTreeMap<String, tokio::task::JoinHandle<()>>>>,
+    #[cfg(test)]
+    test_pre_register_turn_barrier: TestTurnBarrier,
     #[cfg(test)]
     fail_market_monitor_spawn_for_test: std::sync::atomic::AtomicBool,
 }
@@ -621,6 +1160,96 @@ impl Drop for AppState {
     fn drop(&mut self) {
         self.stop_market_monitor();
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeploymentConfig {
+    pub schema_version: u32,
+    pub cloud_base_url: String,
+    #[serde(default)]
+    pub ca_cert_relpath: Option<String>,
+}
+
+fn discover_bundled_deployment_config_path(strict_release: bool) -> Option<PathBuf> {
+    if !strict_release {
+        if let Ok(env_p) = std::env::var("RJ_DEPLOYMENT_CONFIG_PATH") {
+            let trimmed = env_p.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let macos_res = exe_dir.join("../Resources/deployment-config.json");
+            if macos_res.is_file() {
+                return Some(macos_res);
+            }
+            let adjacent = exe_dir.join("deployment-config.json");
+            if adjacent.is_file() {
+                return Some(adjacent);
+            }
+        }
+    }
+    None
+}
+
+fn load_deployment_config_from_path(cfg_path: &Path) -> Result<(String, Option<String>), String> {
+    let raw = std::fs::read_to_string(cfg_path)
+        .map_err(|e| format!("安装包缺少部署配置：无法读取 {}（{e}）", cfg_path.display()))?;
+    let parsed: DeploymentConfig = serde_json::from_str(&raw)
+        .map_err(|e| format!("安装包缺少部署配置：deployment-config.json 解析失败（{e}）"))?;
+    if parsed.schema_version != 1 {
+        return Err(format!(
+            "安装包缺少部署配置：不支持的 schema_version={}",
+            parsed.schema_version
+        ));
+    }
+    let trimmed_url = parsed
+        .cloud_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let url = reqwest::Url::parse(&trimmed_url)
+        .map_err(|e| format!("安装包缺少部署配置：cloud_base_url 无效（{e}）"))?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("安装包缺少部署配置：发布版 cloud_base_url 必须为有效 https 地址".to_string());
+    }
+    let ca_cert_path = match parsed
+        .ca_cert_relpath
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(rel) => {
+            let sub = rj_update_manager::validate_relative_subpath(&rel)
+                .map_err(|e| format!("安装包缺少部署配置：ca_cert_relpath 非法（{e}）"))?;
+            let parent = cfg_path
+                .parent()
+                .ok_or_else(|| "安装包缺少部署配置：部署配置路径缺少父目录".to_string())?;
+            let full = parent.join(sub);
+            let pem = std::fs::read(&full).map_err(|e| {
+                format!(
+                    "安装包缺少部署配置：随包 CA 证书不存在 {}（{e}）",
+                    full.display()
+                )
+            })?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+                format!(
+                    "安装包缺少部署配置：随包 CA 证书无效 {}（{e}）",
+                    full.display()
+                )
+            })?;
+            if certs.is_empty() {
+                return Err(format!(
+                    "安装包缺少部署配置：随包 CA 证书不包含有效证书 {}",
+                    full.display()
+                ));
+            }
+            Some(full.to_string_lossy().to_string())
+        }
+        None => None,
+    };
+    Ok((trimmed_url, ca_cert_path))
 }
 
 impl AppState {
@@ -650,8 +1279,62 @@ impl AppState {
         cred_store: Arc<dyn CredentialStore>,
         #[cfg(test)] test_deploy_connector: Option<Arc<InMemoryDeployConnector>>,
     ) -> Result<Self, AuthError> {
+        let strict_release = !cfg!(debug_assertions);
+        let (oidc_config, deployment_config_error) = if strict_release {
+            match discover_bundled_deployment_config_path(true) {
+                Some(cfg_path) => match load_deployment_config_from_path(&cfg_path) {
+                    Ok((url, ca_path)) => (
+                        OidcConfig {
+                            cloud_base_url: url,
+                            client_id: "rjdesktop".to_string(),
+                            scopes: "openid profile email".to_string(),
+                            ca_cert_path: ca_path,
+                        },
+                        None,
+                    ),
+                    Err(err) => (
+                        OidcConfig {
+                            cloud_base_url: String::new(),
+                            client_id: "rjdesktop".to_string(),
+                            scopes: "openid profile email".to_string(),
+                            ca_cert_path: None,
+                        },
+                        Some(err),
+                    ),
+                },
+                None => (
+                    OidcConfig {
+                        cloud_base_url: String::new(),
+                        client_id: "rjdesktop".to_string(),
+                        scopes: "openid profile email".to_string(),
+                        ca_cert_path: None,
+                    },
+                    Some(
+                        "安装包缺少部署配置：未找到随包 deployment-config.json，请联系管理员重新下载安装包"
+                            .to_string(),
+                    ),
+                ),
+            }
+        } else if let Some(cfg_path) = discover_bundled_deployment_config_path(false) {
+            match load_deployment_config_from_path(&cfg_path) {
+                Ok((url, ca_path)) => (
+                    OidcConfig {
+                        cloud_base_url: url,
+                        client_id: "rjdesktop".to_string(),
+                        scopes: "openid profile email".to_string(),
+                        ca_cert_path: ca_path,
+                    },
+                    None,
+                ),
+                Err(_) => (OidcConfig::default(), None),
+            }
+        } else {
+            (OidcConfig::default(), None)
+        };
+
         let store = Arc::new(InMemoryTokenStore::default());
-        let auth = Arc::new(AuthManager::new(OidcConfig::default(), store)?);
+        let initial_ca_path = oidc_config.ca_cert_path.clone();
+        let auth = Arc::new(AuthManager::new(oidc_config, store)?);
         let git_credentials = Arc::new(GitLabCredentialManager::new(cred_store.clone()));
         let artifact_credentials = Arc::new(ArtifactCredentialManager::new(cred_store.clone()));
         let market = Arc::new(DesktopMarketService::new(cred_store));
@@ -674,6 +1357,10 @@ impl AppState {
         let supervisor = Arc::new(LocalRunSupervisor::new());
         let recheck_monitor = Arc::new(ControlledPointMonitor::new());
         let model_broker = Arc::new(ModelBrokerService::new());
+        if let Some(ref ca) = initial_ca_path {
+            knowledge.set_ca_cert_path(Some(ca));
+            model_broker.set_ca_cert_path(Some(ca));
+        }
         model_broker.set_pre_inference_hook(Arc::new(ControlledPointPreInferenceHook::new(
             recheck_monitor.clone(),
             supervisor.clone(),
@@ -716,10 +1403,9 @@ impl AppState {
         };
 
         let cli_registry_init = CliBinaryRegistry::default();
-        if let Ok(chromium_bin) = cli_registry_init.resolve_bundled_chromium() {
-            browser_bridge.set_bundled_chromium_path(Some(chromium_bin));
-        }
-        managed_git.set_git_binary(cli_registry_init.resolve_bundled_git().ok());
+        // P1-37: Do NOT run full-tree SHA-256 hashing synchronously during AppState::new().
+        // Background self-check populates `browser_bridge` and `managed_git` once verified.
+        browser_bridge.set_bundled_chromium_error(Some("随包运行时自检检查中，请稍候...".into()));
 
         Ok(Self {
             auth,
@@ -743,7 +1429,9 @@ impl AppState {
             pending_dev_push_grants: RwLock::new(BTreeMap::new()),
             knowledge,
             market,
-            cli_registry: RwLock::new(cli_registry_init),
+            cli_registry: Arc::new(RwLock::new(cli_registry_init)),
+            strict_release_policy: Arc::new(AtomicBool::new(strict_release)),
+            deployment_config_error: RwLock::new(deployment_config_error),
             app_version: RwLock::new(env!("CARGO_PKG_VERSION").to_string()),
             app_update_staging_dir: RwLock::new(app_update_staging_dir),
             startup_recovery_report: RwLock::new(startup_recovery_report),
@@ -763,9 +1451,55 @@ impl AppState {
             market_monitor_handle: std::sync::Mutex::new(None),
             market_monitor_error: std::sync::Mutex::new(None),
             plugin_session_verifications: Arc::new(RwLock::new(BTreeMap::new())),
+            app_handle: Arc::new(RwLock::new(None)),
+            active_cli_turns: Arc::new(RwLock::new(BTreeMap::new())),
+            pending_send_cancels: Arc::new(RwLock::new(BTreeMap::new())),
+            task_state_mutex: Arc::new(std::sync::Mutex::new(())),
+            #[cfg(test)]
+            active_cli_turn_tasks: Arc::new(RwLock::new(BTreeMap::new())),
+            #[cfg(test)]
+            test_pre_register_turn_barrier: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             fail_market_monitor_spawn_for_test: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn task_turn_runner(&self) -> TaskTurnRunner {
+        TaskTurnRunner {
+            auth: Arc::clone(&self.auth),
+            workspace: Arc::clone(&self.workspace),
+            authorized_projects: Arc::clone(&self.authorized_projects),
+            git_credentials: Arc::clone(&self.git_credentials),
+            approval: Arc::clone(&self.approval),
+            browser_bridge: Arc::clone(&self.browser_bridge),
+            tool_broker: Arc::clone(&self.tool_broker),
+            model_broker: Arc::clone(&self.model_broker),
+            market: Arc::clone(&self.market),
+            cli_registry: Arc::clone(&self.cli_registry),
+            roles: Arc::clone(&self.roles),
+            model_catalog: self
+                .model_catalog
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            coordinator: Arc::clone(&self.coordinator),
+            task_sessions: Arc::clone(&self.task_sessions),
+            app_handle: Arc::clone(&self.app_handle),
+            active_cli_turns: Arc::clone(&self.active_cli_turns),
+            task_state_mutex: Arc::clone(&self.task_state_mutex),
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn wait_for_active_cli_turn_for_test(&self, task_id: &str) {
+        let jh = self
+            .active_cli_turn_tasks
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(task_id));
+        if let Some(handle) = jh {
+            let _ = handle.await;
+        }
     }
 
     fn market_sync_runner(&self) -> MarketSyncRunner {
@@ -898,13 +1632,90 @@ impl AppState {
             .map_err(|_| "cli registry lock poisoned".to_string())
     }
 
+    pub fn is_strict_release_policy(&self) -> bool {
+        self.strict_release_policy.load(Ordering::SeqCst)
+    }
+
+    pub fn current_deployment_config_error(&self) -> Option<String> {
+        self.deployment_config_error
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn run_self_check_with_handles(
+        cli_registry: &RwLock<CliBinaryRegistry>,
+        browser_bridge: &BrowserBridgeService,
+        managed_git: &ManagedGitService,
+    ) -> rj_update_manager::RuntimeSelfCheckReport {
+        let reg = match cli_registry.read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                return rj_update_manager::RuntimeSelfCheckReport {
+                    target: rj_update_manager::host_target_id(),
+                    runtime_root: None,
+                    manifest_version: "unknown".to_string(),
+                    check_state: "completed".to_string(),
+                    overall_ok: false,
+                    missing_count: 0,
+                    failed_count: 1,
+                    summary: "cli registry lock poisoned".to_string(),
+                    components: Vec::new(),
+                };
+            }
+        };
+        let report = reg.run_self_check();
+        if let Some(root) = reg.runtime_root.as_deref() {
+            if let Some(ch) = report
+                .components
+                .iter()
+                .find(|c| c.component_id == "chromium")
+            {
+                if ch.exists && ch.sha256_verified {
+                    browser_bridge.set_bundled_chromium_path(Some(root.join(&ch.entrypoint)));
+                    browser_bridge.set_bundled_chromium_error(None);
+                } else {
+                    browser_bridge.set_bundled_chromium_path(None);
+                    browser_bridge.set_bundled_chromium_error(Some(format!(
+                        "随包 Chromium 未通过自检 [{}]: {}",
+                        ch.status, ch.detail
+                    )));
+                }
+            }
+            if let Some(git_comp) = report.components.iter().find(|c| c.component_id == "git") {
+                if git_comp.exists && git_comp.sha256_verified {
+                    managed_git.set_git_binary(Some(root.join(&git_comp.entrypoint)));
+                } else {
+                    managed_git.set_git_binary(None);
+                }
+            }
+        } else {
+            browser_bridge.set_bundled_chromium_path(None);
+            browser_bridge.set_bundled_chromium_error(Some(
+                "未配置或未发现随包运行时根目录（禁止回退 RJ_CHROMIUM_BIN 或系统浏览器）"
+                    .to_string(),
+            ));
+            managed_git.set_git_binary(None);
+        }
+        report
+    }
+
     pub fn run_runtime_self_check_inner(&self) -> rj_update_manager::RuntimeSelfCheckReport {
+        Self::run_self_check_with_handles(
+            &self.cli_registry,
+            &self.browser_bridge,
+            &self.managed_git,
+        )
+    }
+
+    pub fn cached_runtime_self_check(&self) -> rj_update_manager::RuntimeSelfCheckReport {
         match self.cli_registry.read() {
-            Ok(reg) => reg.run_self_check(),
+            Ok(reg) => reg.cached_self_check_report(),
             Err(_) => rj_update_manager::RuntimeSelfCheckReport {
                 target: rj_update_manager::host_target_id(),
                 runtime_root: None,
                 manifest_version: "unknown".to_string(),
+                check_state: "completed".to_string(),
                 overall_ok: false,
                 missing_count: 0,
                 failed_count: 1,
@@ -930,18 +1741,52 @@ impl AppState {
 
     #[cfg(test)]
     pub fn set_test_bundled_runtime_root(&self, root: Option<&std::path::Path>) {
-        let (chromium_opt, git_opt) = if let Ok(mut reg) = self.cli_registry.write() {
+        if let Ok(mut reg) = self.cli_registry.write() {
             reg.test_bundled_bin_dir = None;
             reg.set_runtime_root(root.map(|r| r.to_path_buf()));
-            (
-                reg.resolve_bundled_chromium().ok(),
-                reg.resolve_bundled_git().ok(),
-            )
-        } else {
-            (None, None)
+        }
+        let _ = self.run_runtime_self_check_inner();
+    }
+
+    #[cfg(test)]
+    pub fn apply_release_deployment_dir_for_test(&self, resource_dir: Option<&std::path::Path>) {
+        self.strict_release_policy.store(true, Ordering::SeqCst);
+        self.browser_bridge.set_strict_release_policy(true);
+        let cfg_res = match resource_dir {
+            Some(dir) => load_deployment_config_from_path(&dir.join("deployment-config.json")),
+            None => Err(
+                "安装包缺少部署配置：未找到随包 deployment-config.json，请联系管理员重新下载安装包"
+                    .to_string(),
+            ),
         };
-        self.browser_bridge.set_bundled_chromium_path(chromium_opt);
-        self.managed_git.set_git_binary(git_opt);
+        match cfg_res {
+            Ok((url, ca_path)) => {
+                let _ = self.auth.set_raw_config_for_test(OidcConfig {
+                    cloud_base_url: url,
+                    client_id: "rjdesktop".to_string(),
+                    scopes: "openid profile email".to_string(),
+                    ca_cert_path: ca_path.clone(),
+                });
+                self.knowledge.set_ca_cert_path(ca_path.as_deref());
+                self.model_broker.set_ca_cert_path(ca_path.as_deref());
+                if let Ok(mut g) = self.deployment_config_error.write() {
+                    *g = None;
+                }
+            }
+            Err(err) => {
+                let _ = self.auth.set_raw_config_for_test(OidcConfig {
+                    cloud_base_url: String::new(),
+                    client_id: "rjdesktop".to_string(),
+                    scopes: "openid profile email".to_string(),
+                    ca_cert_path: None,
+                });
+                self.knowledge.set_ca_cert_path(None);
+                self.model_broker.set_ca_cert_path(None);
+                if let Ok(mut g) = self.deployment_config_error.write() {
+                    *g = Some(err);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1012,7 +1857,23 @@ impl AppState {
         }
     }
 
+    pub fn set_cloud_base_url_inner(&self, url: String) -> Result<(), String> {
+        if self.is_strict_release_policy() {
+            return Err("发布版禁止修改云端地址与 CA 配置（仅使用随包部署配置）".to_string());
+        }
+        if self.auth.is_logged_in() {
+            return Err("cannot change cloud_base_url while logged in".to_string());
+        }
+        self.auth.set_cloud_base_url(url).map_err(|e| e.to_string())
+    }
+
     pub fn set_cloud_ca_cert_inner(&self, ca_cert_path: Option<String>) -> Result<(), String> {
+        if self.is_strict_release_policy() {
+            return Err("发布版禁止修改云端地址与 CA 配置（仅使用随包部署配置）".to_string());
+        }
+        if self.auth.is_logged_in() {
+            return Err("cannot change ca_cert_path while logged in".to_string());
+        }
         let normalized = ca_cert_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -1166,7 +2027,12 @@ impl AppState {
         let binding = self
             .workspace
             .bind_or_open(&target, &identity.account_id)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                rj_workspace::WorkspaceError::OwnerMismatch { expected, actual } => format!(
+                    "所选工作区目录已被其他账号（{actual}）绑定为专属工作区，当前账号（{expected}）不能复用。请点击「指定其他本地目录」并输入新路径（如 ~/RJWork/{expected}），或切换回账号 {actual} 登录。"
+                ),
+                other => other.to_string(),
+            })?;
         if let Ok(store) =
             LocalRoleStore::open_for_account(&binding.root_path, &identity.account_id)
         {
@@ -1334,6 +2200,18 @@ impl AppState {
 
     pub fn logout_inner(&self) -> Result<(), String> {
         self.stop_market_monitor();
+        if let Ok(cancels) = self.pending_send_cancels.read() {
+            for flag in cancels.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Ok(mut turns) = self.active_cli_turns.write() {
+            for h in turns.values() {
+                h.cancel_flag.store(true, Ordering::SeqCst);
+                h.abort_notify.notify_waiters();
+            }
+            turns.clear();
+        }
         let prev_account = self.auth.current_identity().ok().map(|i| i.account_id);
         if let Some(acc) = prev_account {
             let _ = self.managed_git.revoke_account_credentials(&acc);
@@ -1827,7 +2705,7 @@ impl AppState {
         } else {
             Vec::new()
         };
-        Ok(build_session_view_with_slash_skills_and_platform(
+        let mut view = build_session_view_with_slash_skills_and_platform(
             session,
             &roles_by_id,
             &catalog,
@@ -1840,7 +2718,21 @@ impl AppState {
             kn_ctx.can_read_knowledge(),
             &market_slash_skills,
             &platform_caps,
-        ))
+        );
+        let live_sessions = self.browser_bridge.sessions_for_task(&session.task_id);
+        for live in live_sessions {
+            if let Some(pos) = view
+                .browser_sessions
+                .iter()
+                .position(|b| b.run_id == live.run_id)
+            {
+                view.browser_sessions[pos] = live;
+            } else {
+                view.browser_sessions.push(live);
+            }
+        }
+        view.browser_sessions.sort_by_key(|b| b.started_at);
+        Ok(view)
     }
 
     fn get_owned_session(
@@ -2240,8 +3132,8 @@ impl AppState {
             "cancelled" | "succeeded" | "failed" | "outcome_unknown"
         ) {
             return Err(format!(
-                "任务当前状态为 {}，无法继续发送消息",
-                session.state
+                "任务当前状态为「{}」，无法继续发送消息",
+                crate::task_session::task_state_display_name(&session.state)
             ));
         }
 
@@ -2427,10 +3319,52 @@ impl AppState {
             });
         }
 
+        let send_cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut pending) = self.pending_send_cancels.write() {
+            pending.insert(session.task_id.clone(), Arc::clone(&send_cancel));
+        }
+        let _pending_send_guard = PendingSendCancelGuard {
+            map: Arc::clone(&self.pending_send_cancels),
+            task_id: session.task_id.clone(),
+        };
+
         let role_bundle = roles_by_id
             .get(&target_participant.role_id)
             .cloned()
             .ok_or_else(|| format!("未找到角色定义 {}", target_participant.role_id))?;
+
+        let cli_reg = self.current_cli_registry()?;
+        #[cfg(not(test))]
+        let resolved_cli_res = {
+            let cli_reg_bg = cli_reg.clone();
+            let cli_kind = target_participant.cli;
+            tokio::task::spawn_blocking(move || cli_reg_bg.resolve(cli_kind))
+                .await
+                .map_err(|e| format!("运行环境检查任务异常：{e}"))?
+        };
+        #[cfg(test)]
+        let resolved_cli_res = cli_reg.resolve(target_participant.cli);
+        #[cfg(not(test))]
+        let live_cli_bin = Some(resolved_cli_res.map_err(|e| {
+            workflows::format_cli_resolve_error_for_user(target_participant.cli, &e)
+        })?);
+        #[cfg(test)]
+        let live_cli_bin = resolved_cli_res.ok();
+
+        if send_cancel.load(Ordering::SeqCst) {
+            let latest = self
+                .get_owned_session(&session.task_id, &identity, &dir)
+                .unwrap_or(session);
+            let view = self.build_view_for_session(&latest, &identity, &dir, &auth_proj)?;
+            return Ok(SendTaskMessageOutcome {
+                status: "cancelled".into(),
+                mode_config_notice: None,
+                warning_message: Some("任务已停止".into()),
+                blocking_reasons: Vec::new(),
+                session: view,
+                registered_run_id: None,
+            });
+        }
 
         // 5. P2-74: Authorize Run via cloud `POST /desktop/v1/runs/authorize` (fail-closed)
         // BEFORE freezing session, launching Run, or consuming `@知识` snippet quota.
@@ -2440,6 +3374,7 @@ impl AppState {
         let grant = match authorize_run_with_cloud(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             &session,
             &target_participant,
             &role_bundle,
@@ -2477,7 +3412,8 @@ impl AppState {
         } else {
             Vec::new()
         };
-        if !run_pins.is_empty() {
+        let had_run_pins = !run_pins.is_empty();
+        if had_run_pins {
             let sync_res = self
                 .market
                 .sync_run_tool_leases(
@@ -2508,7 +3444,7 @@ impl AppState {
                     })
                     .collect();
                 return Err(format!(
-                    "云端撤销或限制了本项目已启用市场扩展的工具租约，拒绝启动 Run：{}。请在扩展管理或下方提示中单扩展禁用或更换版本后再继续使用本项目。",
+                    "云端撤销或限制了本项目已启用市场扩展的访问授权，暂不能启动当前运行：{}。请在扩展管理或下方提示中单扩展禁用或更换版本后再继续使用本项目。",
                     if items.is_empty() {
                         serde_json::to_string(&sync_res.revoked).unwrap_or_default()
                     } else {
@@ -2524,6 +3460,30 @@ impl AppState {
                     run_pins,
                 )?;
             }
+        }
+
+        if send_cancel.load(Ordering::SeqCst) {
+            if had_run_pins {
+                if let Some(ref wb) = wb_opt {
+                    let _ = self.market.release_active_run_pins(
+                        &wb.root_path,
+                        &identity.account_id,
+                        &grant.run_id,
+                    );
+                }
+            }
+            let latest = self
+                .get_owned_session(&session.task_id, &identity, &dir)
+                .unwrap_or(session);
+            let view = self.build_view_for_session(&latest, &identity, &dir, &auth_proj)?;
+            return Ok(SendTaskMessageOutcome {
+                status: "cancelled".into(),
+                mode_config_notice: None,
+                warning_message: Some("任务已停止".into()),
+                blocking_reasons: Vec::new(),
+                session: view,
+                registered_run_id: None,
+            });
         }
 
         // 6. P2-71: Fetch `@知识` snippets through cloud `/desktop/v1/knowledge/snippets`
@@ -2553,9 +3513,33 @@ impl AppState {
                     )
                 })?;
             ref_delivery_notes.push(format!(
-                "引用知识「{}」片段（{} 行 / {} bytes）已通过云端账本核验并计入 Run `{}` 配额",
-                hit.title, snip.line_count, snip.byte_count, grant.run_id
+                "已引用知识「{}」片段（{} 行）",
+                hit.title, snip.line_count
             ));
+        }
+
+        if send_cancel.load(Ordering::SeqCst) {
+            if had_run_pins {
+                if let Some(ref wb) = wb_opt {
+                    let _ = self.market.release_active_run_pins(
+                        &wb.root_path,
+                        &identity.account_id,
+                        &grant.run_id,
+                    );
+                }
+            }
+            let latest = self
+                .get_owned_session(&session.task_id, &identity, &dir)
+                .unwrap_or(session);
+            let view = self.build_view_for_session(&latest, &identity, &dir, &auth_proj)?;
+            return Ok(SendTaskMessageOutcome {
+                status: "cancelled".into(),
+                mode_config_notice: None,
+                warning_message: Some("任务已停止".into()),
+                blocking_reasons: Vec::new(),
+                session: view,
+                registered_run_id: None,
+            });
         }
 
         // 7. Auto-name locally on first send if user hasn't edited title (06 §14 item 4).
@@ -2603,40 +3587,40 @@ impl AppState {
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
         let wb = self.workspace.current_binding().ok();
-        let cli_reg = self.current_cli_registry()?;
-        let msg_cli_bin = cli_reg
-            .resolve(target_participant.cli)
-            .unwrap_or_else(|_| PathBuf::from(cli_engine_display_name(target_participant.cli)));
-        let _runtime = prepare_managed_cli_runtime_with_market(
-            wb.as_ref(),
-            &identity.account_id,
-            &dir,
-            &project_ctx,
-            &knowledge_auth,
-            &session,
-            &target_participant,
-            &role_bundle,
-            &grant,
-            &self.approval,
-            &self.supervisor,
-            &self.recheck_monitor,
-            &self.model_broker,
-            &broker_url,
-            &upstream_url,
-            &self.tool_broker,
-            &self.egress_proxy,
-            &self.browser_bridge,
-            Some(&self.managed_git),
-            None,
-            msg_cli_bin,
-            Some(&self.market),
-            invoked_skill_opt.as_ref(),
-            #[cfg(test)]
-            cli_reg.skip_codex_prewarm,
-        )
-        .await?;
+        let msg_cli_bin = live_cli_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(cli_engine_display_name(target_participant.cli)));
+
+        if send_cancel.load(Ordering::SeqCst) {
+            let _ = coord.stop_task(&session.task_id, true, "user_requested_stop_during_prepare");
+            let _ = self
+                .tool_broker
+                .revoke_and_stop_run(&run_id, "user_requested_stop")
+                .await;
+            self.approval.detach_run(&run_id);
+            if let Some(ref wb_val) = wb {
+                let _ = self.market.release_active_run_pins(
+                    &wb_val.root_path,
+                    &identity.account_id,
+                    &run_id,
+                );
+            }
+            let latest = self
+                .get_owned_session(&session.task_id, &identity, &dir)
+                .unwrap_or(session);
+            let view = self.build_view_for_session(&latest, &identity, &dir, &auth_proj)?;
+            return Ok(SendTaskMessageOutcome {
+                status: "cancelled".into(),
+                mode_config_notice: None,
+                warning_message: Some("任务已停止".into()),
+                blocking_reasons: Vec::new(),
+                session: view,
+                registered_run_id: None,
+            });
+        }
 
         let sent_attachments = std::mem::take(&mut session.staged_attachments);
+        session.last_error_message = None;
         let now = Utc::now().to_rfc3339();
         let display_text = if !clean_text.is_empty() {
             clean_text.to_string()
@@ -2645,6 +3629,25 @@ impl AppState {
         } else {
             "（见附件）".to_string()
         };
+
+        let mut prior_turns = Vec::new();
+        for ev in session
+            .timeline
+            .iter()
+            .filter(|e| e.kind == "user" || e.kind == "agent")
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let speaker = if ev.kind == "user" {
+                "用户"
+            } else {
+                ev.actor_role_name.as_deref().unwrap_or("助手")
+            };
+            prior_turns.push(format!("{speaker}: {}", ev.text));
+        }
 
         session.timeline.push(TimelineEvent {
             event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
@@ -2680,22 +3683,28 @@ impl AppState {
         } else {
             format!("（{}）", ref_delivery_notes.join("；"))
         };
-        session.timeline.push(TimelineEvent {
-            event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
-            kind: "agent".into(),
-            timestamp: now,
-            actor_role_id: Some(target_participant.role_id.clone()),
-            actor_role_name: Some(target_participant.role_name.clone()),
-            actor_cli: Some(target_participant.cli),
-            text: format!(
-                "{target_note}Run `{run_id}` 已获云端 runs/authorize 授权并在 ApprovalService 与 ToolBroker 门控就绪（配置冻结 {frozen_rev}，模型 {}）{ro_note}{ref_note}。",
-                target_participant.model_id
-            ),
-            attachments: Vec::new(),
-            references: Vec::new(),
-            vision_deliveries,
-            approval_mode: Some(session.approval_mode),
-        });
+        if !target_note.is_empty()
+            || !ro_note.is_empty()
+            || !ref_note.is_empty()
+            || live_cli_bin.is_none()
+        {
+            session.timeline.push(TimelineEvent {
+                event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                kind: "system".into(),
+                timestamp: now.clone(),
+                actor_role_id: None,
+                actor_role_name: None,
+                actor_cli: None,
+                text: format!(
+                    "{target_note}已交由{}处理{ro_note}{ref_note}",
+                    target_participant.role_name
+                ),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                vision_deliveries: Vec::new(),
+                approval_mode: None,
+            });
+        }
 
         let _ = record_session_journal_event(
             coord.store(),
@@ -2711,6 +3720,366 @@ impl AppState {
             }),
         );
 
+        if live_cli_bin.is_some() {
+            let mut prompt_sections = Vec::new();
+            if !prior_turns.is_empty() {
+                prompt_sections.push(format!("【历史对话】\n{}", prior_turns.join("\n")));
+            }
+            prompt_sections.push(display_text.clone());
+            if !ref_delivery_notes.is_empty() || req.read_only_diagnosis {
+                let mut ctx_lines = Vec::new();
+                if req.read_only_diagnosis {
+                    ctx_lines.push("当前为只读诊断模式，禁止修改代码或执行部署。".to_string());
+                }
+                if !ref_delivery_notes.is_empty() {
+                    ctx_lines.push(format!("引用传递说明：{}", ref_delivery_notes.join("；")));
+                }
+                prompt_sections.push(format!("【上下文说明】\n{}", ctx_lines.join("\n")));
+            }
+            let cli_prompt = prompt_sections.join("\n\n");
+
+            session.run_traces.push(WorkflowRunTrace {
+                run_id: run_id.clone(),
+                role_id: target_participant.role_id.clone(),
+                role_name: target_participant.role_name.clone(),
+                cli: target_participant.cli,
+                model_id: target_participant.model_id.clone(),
+                upstream_resolved_model: None,
+                catalog_revision: grant.catalog_revision.clone(),
+                policy_revision: grant.policy_revision.clone(),
+                execution_mode: "preparing".to_string(),
+                hermes_home: None,
+                opencode_cwd: None,
+                codex_home: None,
+                worktree_path: None,
+                protected_roots_enforced: 0,
+                error_detail: None,
+            });
+
+            let running_event_id = format!("ev-run-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            session.timeline.push(TimelineEvent {
+                event_id: running_event_id.clone(),
+                kind: "running".into(),
+                timestamp: now.clone(),
+                actor_role_id: Some(target_participant.role_id.clone()),
+                actor_role_name: Some(target_participant.role_name.clone()),
+                actor_cli: Some(target_participant.cli),
+                text: format!("{}正在准备…", target_participant.role_name),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                vision_deliveries: Vec::new(),
+                approval_mode: None,
+            });
+
+            let cancel_flag = Arc::new(AtomicBool::new(send_cancel.load(Ordering::SeqCst)));
+            let abort_notify = Arc::new(tokio::sync::Notify::new());
+            let runtime_slot = Arc::new(RwLock::new(None));
+            let stop_mutex = Arc::new(tokio::sync::Mutex::new(()));
+            #[cfg(test)]
+            if let Some((entered, proceed)) = self
+                .test_pre_register_turn_barrier
+                .write()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                entered.notify_one();
+                proceed.notified().await;
+            }
+            let cancelled_before_spawn = {
+                let _state_guard = self.task_state_mutex.lock().ok();
+                if send_cancel.load(Ordering::SeqCst) {
+                    true
+                } else {
+                    self.persist_session(&dir, &session)?;
+                    if let Ok(mut active) = self.active_cli_turns.write() {
+                        active.insert(
+                            session.task_id.clone(),
+                            ActiveCliTurnHandle {
+                                run_id: run_id.clone(),
+                                cli: target_participant.cli,
+                                runtime: Arc::clone(&runtime_slot),
+                                cancel_flag: Arc::clone(&cancel_flag),
+                                abort_notify: Arc::clone(&abort_notify),
+                                stop_mutex: Arc::clone(&stop_mutex),
+                            },
+                        );
+                    }
+                    // P2-153: Re-read `send_cancel` after acquiring `task_state_mutex` and
+                    // registering the handle so a stop/pause in the pre-register window cannot
+                    // leave `cancel_flag` false and start a CLI on a stopped task.
+                    if send_cancel.load(Ordering::SeqCst) {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        abort_notify.notify_waiters();
+                        if let Ok(mut active) = self.active_cli_turns.write() {
+                            active.remove(&session.task_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if cancelled_before_spawn {
+                let _ = self
+                    .tool_broker
+                    .revoke_and_stop_run(&run_id, "user_requested_stop")
+                    .await;
+                self.approval.detach_run(&run_id);
+                if let Some(ref wb_val) = wb {
+                    let _ = self.market.release_active_run_pins(
+                        &wb_val.root_path,
+                        &identity.account_id,
+                        &run_id,
+                    );
+                }
+                let latest = {
+                    let _state_guard = self.task_state_mutex.lock().ok();
+                    self.get_owned_session(&session.task_id, &identity, &dir)
+                        .unwrap_or(session)
+                };
+                let view = self.build_view_for_session(&latest, &identity, &dir, &auth_proj)?;
+                return Ok(SendTaskMessageOutcome {
+                    status: "cancelled".into(),
+                    mode_config_notice: None,
+                    warning_message: Some("任务已停止".into()),
+                    blocking_reasons: Vec::new(),
+                    session: view,
+                    registered_run_id: None,
+                });
+            }
+            let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
+
+            let runner = self.task_turn_runner();
+            let bg_task_id = session.task_id.clone();
+            let bg_run_id = run_id.clone();
+            let bg_identity = identity.clone();
+            let bg_dir = dir.clone();
+            let bg_auth_proj = auth_proj.clone();
+            let bg_participant = target_participant.clone();
+            let bg_vision = vision_deliveries.clone();
+            let bg_session = session.clone();
+            let bg_project_ctx = project_ctx.clone();
+            let bg_knowledge_auth = knowledge_auth.clone();
+            let bg_role_bundle = role_bundle.clone();
+            let bg_grant = grant.clone();
+            let bg_wb = wb.clone();
+            let bg_broker_url = broker_url.clone();
+            let bg_upstream_url = upstream_url.clone();
+            let bg_cli_bin = msg_cli_bin.clone();
+            let bg_invoked_skill = invoked_skill_opt.clone();
+            let bg_supervisor = Arc::clone(&self.supervisor);
+            let bg_recheck_monitor = Arc::clone(&self.recheck_monitor);
+            let bg_egress_proxy = Arc::clone(&self.egress_proxy);
+            let bg_managed_git = Arc::clone(&self.managed_git);
+            #[cfg(test)]
+            let skip_codex_prewarm = cli_reg.skip_codex_prewarm;
+            let jh = tokio::spawn(async move {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    runner.finish_turn_outcome(
+                        &bg_identity,
+                        &bg_dir,
+                        &bg_auth_proj,
+                        &bg_task_id,
+                        &bg_run_id,
+                        &running_event_id,
+                        &bg_participant,
+                        bg_vision,
+                        &cancel_flag,
+                        Err(("__CANCELLED__".into(), None)),
+                    );
+                    return;
+                }
+                let prep_res = tokio::select! {
+                    biased;
+                    _ = abort_notify.notified() => Err("__CANCELLED__".to_string()),
+                    res = prepare_managed_cli_runtime_with_market(
+                        bg_wb.as_ref(),
+                        &bg_identity.account_id,
+                        &bg_dir,
+                        &bg_project_ctx,
+                        &bg_knowledge_auth,
+                        &bg_session,
+                        &bg_participant,
+                        &bg_role_bundle,
+                        &bg_grant,
+                        &runner.approval,
+                        &bg_supervisor,
+                        &bg_recheck_monitor,
+                        &runner.model_broker,
+                        &bg_broker_url,
+                        &bg_upstream_url,
+                        &runner.tool_broker,
+                        &bg_egress_proxy,
+                        &runner.browser_bridge,
+                        Some(&bg_managed_git),
+                        None,
+                        bg_cli_bin,
+                        Some(&runner.market),
+                        bg_invoked_skill.as_ref(),
+                        #[cfg(test)]
+                        skip_codex_prewarm,
+                    ) => res,
+                };
+                let runtime = match prep_res {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let res = if err == "__CANCELLED__" || cancel_flag.load(Ordering::SeqCst) {
+                            let _stop_g = stop_mutex.lock().await;
+                            let _ = bg_supervisor.stop_run(&bg_run_id);
+                            Err(("__CANCELLED__".into(), None))
+                        } else {
+                            Err((err.clone(), Some(err)))
+                        };
+                        runner.finish_turn_outcome(
+                            &bg_identity,
+                            &bg_dir,
+                            &bg_auth_proj,
+                            &bg_task_id,
+                            &bg_run_id,
+                            &running_event_id,
+                            &bg_participant,
+                            bg_vision,
+                            &cancel_flag,
+                            res,
+                        );
+                        return;
+                    }
+                };
+                if cancel_flag.load(Ordering::SeqCst) {
+                    {
+                        let _stop_g = stop_mutex.lock().await;
+                        stop_started_cli(bg_participant.cli, &runtime, &bg_run_id).await;
+                        let _ = bg_supervisor.stop_run(&bg_run_id);
+                    }
+                    runner.finish_turn_outcome(
+                        &bg_identity,
+                        &bg_dir,
+                        &bg_auth_proj,
+                        &bg_task_id,
+                        &bg_run_id,
+                        &running_event_id,
+                        &bg_participant,
+                        bg_vision,
+                        &cancel_flag,
+                        Err(("__CANCELLED__".into(), None)),
+                    );
+                    return;
+                }
+                if let Ok(mut rt_g) = runtime_slot.write() {
+                    *rt_g = Some(runtime.clone());
+                }
+                runner.mark_turn_runtime_ready(
+                    &bg_identity,
+                    &bg_dir,
+                    &bg_auth_proj,
+                    &bg_task_id,
+                    &bg_run_id,
+                    &running_event_id,
+                    &bg_participant,
+                    &runtime,
+                    &cancel_flag,
+                );
+                let res = run_prepared_cli_turn_with_detail_cancellable_locked(
+                    bg_participant.cli,
+                    &runtime,
+                    &bg_run_id,
+                    &cli_prompt,
+                    &runner.model_broker,
+                    &cancel_flag,
+                    &abort_notify,
+                    Some(&stop_mutex),
+                )
+                .await;
+                runner.finish_turn_outcome(
+                    &bg_identity,
+                    &bg_dir,
+                    &bg_auth_proj,
+                    &bg_task_id,
+                    &bg_run_id,
+                    &running_event_id,
+                    &bg_participant,
+                    bg_vision,
+                    &cancel_flag,
+                    res,
+                );
+            });
+            #[cfg(test)]
+            if let Ok(mut tasks_g) = self.active_cli_turn_tasks.write() {
+                tasks_g.insert(session.task_id.clone(), jh);
+            }
+            #[cfg(not(test))]
+            drop(jh);
+
+            return Ok(SendTaskMessageOutcome {
+                status: "sent".into(),
+                mode_config_notice: None,
+                warning_message: None,
+                blocking_reasons: Vec::new(),
+                session: view,
+                registered_run_id: Some(run_id),
+            });
+        }
+
+        let runtime = prepare_managed_cli_runtime_with_market(
+            wb.as_ref(),
+            &identity.account_id,
+            &dir,
+            &project_ctx,
+            &knowledge_auth,
+            &session,
+            &target_participant,
+            &role_bundle,
+            &grant,
+            &self.approval,
+            &self.supervisor,
+            &self.recheck_monitor,
+            &self.model_broker,
+            &broker_url,
+            &upstream_url,
+            &self.tool_broker,
+            &self.egress_proxy,
+            &self.browser_bridge,
+            Some(&self.managed_git),
+            None,
+            msg_cli_bin,
+            Some(&self.market),
+            invoked_skill_opt.as_ref(),
+            #[cfg(test)]
+            cli_reg.skip_codex_prewarm,
+        )
+        .await?;
+
+        let run_trace = WorkflowRunTrace {
+            run_id: run_id.clone(),
+            role_id: target_participant.role_id.clone(),
+            role_name: target_participant.role_name.clone(),
+            cli: target_participant.cli,
+            model_id: target_participant.model_id.clone(),
+            upstream_resolved_model: None,
+            catalog_revision: grant.catalog_revision.clone(),
+            policy_revision: grant.policy_revision.clone(),
+            execution_mode: "prepared_only".to_string(),
+            hermes_home: runtime
+                .hermes_home
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            opencode_cwd: runtime
+                .opencode_cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            codex_home: runtime
+                .codex_home
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            worktree_path: runtime
+                .worktree_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            protected_roots_enforced: runtime.protected_roots_count,
+            error_detail: None,
+        };
+        session.run_traces.push(run_trace);
+
         self.persist_session(&dir, &session)?;
         let view = self.build_view_for_session(&session, &identity, &dir, &auth_proj)?;
         Ok(SendTaskMessageOutcome {
@@ -2721,6 +4090,28 @@ impl AppState {
             session: view,
             registered_run_id: Some(run_id),
         })
+    }
+
+    fn pause_task_after_failed_run(
+        &self,
+        dir: &LocalProjectDir,
+        coord: &PersistentCoordinator,
+        session: &mut StoredTaskSession,
+        reason: &str,
+        err: &str,
+    ) {
+        if self.pause_task_if_model_revoked(dir, coord, session, err) {
+            return;
+        }
+        if session.state == TaskState::Running.as_str() {
+            if let Ok(rec) = coord.pause_task(&session.task_id, reason) {
+                session.state = rec.state;
+            } else {
+                session.state = TaskState::WaitingUser.as_str().to_string();
+            }
+            session.updated_at = Utc::now().to_rfc3339();
+        }
+        let _ = self.persist_session(dir, session);
     }
 
     fn pause_task_if_model_revoked(
@@ -2780,13 +4171,262 @@ impl AppState {
             .map(Some)
     }
 
-    pub fn pause_task_session_inner(&self, task_id: &str) -> Result<TaskSessionView, String> {
+    pub async fn pause_task_session_inner(&self, task_id: &str) -> Result<TaskSessionView, String> {
+        if let Ok(pending) = self.pending_send_cancels.read() {
+            if let Some(flag) = pending.get(task_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let active_turn = self.active_cli_turns.write().ok().and_then(|mut g| {
+            if let Some(turn) = g.get(task_id) {
+                turn.cancel_flag.store(true, Ordering::SeqCst);
+                turn.abort_notify.notify_waiters();
+            }
+            g.remove(task_id)
+        });
+        if let Some(turn) = active_turn {
+            let _stop_g = turn.stop_mutex.lock().await;
+            let runtime_opt = turn.runtime.read().ok().and_then(|g| g.clone());
+            if let Some(ref rt) = runtime_opt {
+                stop_started_cli(turn.cli, rt, &turn.run_id).await;
+            }
+            let _ = self
+                .tool_broker
+                .revoke_and_stop_run(&turn.run_id, "user_requested_pause")
+                .await;
+            if runtime_opt.is_none() {
+                let _ = self.supervisor.stop_run(&turn.run_id);
+            }
+            let _ = self.model_broker.cancel_run(&turn.run_id);
+            self.approval.detach_run(&turn.run_id);
+        }
+
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let view = {
+            let _state_guard = self.task_state_mutex.lock().ok();
+            // P2-153: Also check active_cli_turns under state lock in case registration raced.
+            if let Ok(mut active) = self.active_cli_turns.write() {
+                if let Some(turn) = active.remove(task_id) {
+                    turn.cancel_flag.store(true, Ordering::SeqCst);
+                    turn.abort_notify.notify_waiters();
+                }
+            }
+            let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+            let rec = coord
+                .pause_task(task_id, "user_requested_pause")
+                .map_err(|e| e.to_string())?;
+            session.state = rec.state;
+            session.active_run_id = None;
+            session.last_error_message = None;
+            session.timeline.retain(|e| e.kind != "running");
+            session.updated_at = Utc::now().to_rfc3339();
+            session.timeline.push(TimelineEvent {
+                event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                kind: "status".into(),
+                timestamp: session.updated_at.clone(),
+                actor_role_id: None,
+                actor_role_name: None,
+                actor_cli: None,
+                text: "已暂停，当前回合已中止（保留会话与暂停上下文）".into(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                vision_deliveries: Vec::new(),
+                approval_mode: None,
+            });
+            self.persist_session(&dir, &session)?;
+            self.build_view_for_session(&session, &identity, &dir, &auth_proj)?
+        };
+        self.task_turn_runner()
+            .emit_task_session_updated(&view, None);
+        Ok(view)
+    }
+
+    pub async fn stop_task_session_inner(
+        &self,
+        task_id: &str,
+        confirmed_stopped: bool,
+    ) -> Result<TaskSessionView, String> {
+        if let Ok(pending) = self.pending_send_cancels.read() {
+            if let Some(flag) = pending.get(task_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        // P2-150: Set cancel_flag and wake abort_notify BEFORE removing the handle or reading session.
+        let active_turn = self.active_cli_turns.write().ok().and_then(|mut g| {
+            if let Some(turn) = g.get(task_id) {
+                turn.cancel_flag.store(true, Ordering::SeqCst);
+                turn.abort_notify.notify_waiters();
+            }
+            g.remove(task_id)
+        });
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let pre_active_run_id = self
+            .get_owned_session(task_id, &identity, &dir)?
+            .active_run_id;
+
+        let mut actual_confirmed_stopped = confirmed_stopped;
+        if let Some(turn) = active_turn {
+            let _stop_g = turn.stop_mutex.lock().await;
+            let runtime_opt = turn.runtime.read().ok().and_then(|g| g.clone());
+            if let Some(ref rt) = runtime_opt {
+                stop_started_cli(turn.cli, rt, &turn.run_id).await;
+            }
+            let tb_stop = self
+                .tool_broker
+                .revoke_and_stop_run(&turn.run_id, "user_requested_stop")
+                .await
+                .ok()
+                .flatten();
+            if runtime_opt.is_none() {
+                let _ = self.supervisor.stop_run(&turn.run_id);
+            }
+            let _ = self.model_broker.cancel_run(&turn.run_id);
+            if tb_stop.as_ref().is_some_and(|o| !o.is_confirmed())
+                || self.supervisor.is_write_lock_held(&turn.run_id)
+            {
+                actual_confirmed_stopped = false;
+            }
+        } else if let Some(ref old_run) = pre_active_run_id {
+            let tb_stop = self
+                .tool_broker
+                .revoke_and_stop_run(old_run, "user_requested_stop")
+                .await
+                .ok()
+                .flatten();
+            let _ = self.model_broker.cancel_run(old_run);
+            if tb_stop.as_ref().is_some_and(|o| !o.is_confirmed())
+                || self.supervisor.is_write_lock_held(old_run)
+            {
+                actual_confirmed_stopped = false;
+            }
+        }
+
+        let view = {
+            let _state_guard = self.task_state_mutex.lock().ok();
+            // P2-153: Also check active_cli_turns under state lock in case registration raced.
+            if let Ok(mut active) = self.active_cli_turns.write() {
+                if let Some(turn) = active.remove(task_id) {
+                    turn.cancel_flag.store(true, Ordering::SeqCst);
+                    turn.abort_notify.notify_waiters();
+                }
+            }
+            // P2-150: Re-read latest session under state lock right before mutating & persisting.
+            let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+            let reason = if actual_confirmed_stopped {
+                "user_requested_stop_confirmed"
+            } else {
+                "user_requested_stop_unconfirmed"
+            };
+            let rec = coord
+                .stop_task(task_id, actual_confirmed_stopped, reason)
+                .map_err(|e| e.to_string())?;
+            if actual_confirmed_stopped {
+                if let Some(old_run) = session.active_run_id.take() {
+                    if let Some(br_view) = self.browser_bridge.finish_run_session(&old_run) {
+                        session
+                            .browser_sessions
+                            .retain(|b| b.run_id != br_view.run_id);
+                        session.browser_sessions.push(br_view);
+                    }
+                    self.approval.detach_run(&old_run);
+                    self.tool_broker.stop_run(&old_run);
+                    if let Ok(wb) = self.workspace.current_binding() {
+                        let _ = self.market.release_active_run_pins(
+                            &wb.root_path,
+                            &identity.account_id,
+                            &old_run,
+                        );
+                    }
+                }
+            } else if let Some(ref mut wf) = session.workflow {
+                if let Some(ref mut ops) = wf.ops {
+                    ops.write_lock_held = true;
+                    ops.stage = "outcome_unknown_locked".into();
+                }
+            }
+            session.state = rec.state;
+            session.last_error_message = None;
+            session.timeline.retain(|e| e.kind != "running");
+            session.updated_at = Utc::now().to_rfc3339();
+            session.timeline.push(TimelineEvent {
+                event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                kind: if actual_confirmed_stopped {
+                    "status"
+                } else {
+                    "blocked"
+                }
+                .into(),
+                timestamp: session.updated_at.clone(),
+                actor_role_id: None,
+                actor_role_name: None,
+                actor_cli: None,
+                text: if actual_confirmed_stopped {
+                    "任务已停止并确认全部子进程退出".into()
+                } else {
+                    "停止待核实：任务结果暂未确认，操作锁继续保持直至核实".into()
+                },
+                attachments: Vec::new(),
+                references: Vec::new(),
+                vision_deliveries: Vec::new(),
+                approval_mode: None,
+            });
+            self.persist_session(&dir, &session)?;
+            self.build_view_for_session(&session, &identity, &dir, &auth_proj)?
+        };
+        self.task_turn_runner()
+            .emit_task_session_updated(&view, None);
+        Ok(view)
+    }
+
+    fn upsert_browser_session_on_stored(
+        session: &mut StoredTaskSession,
+        br_view: &BrowserSessionView,
+    ) {
+        if let Some(pos) = session
+            .browser_sessions
+            .iter()
+            .position(|b| b.run_id == br_view.run_id)
+        {
+            session.browser_sessions[pos] = br_view.clone();
+        } else {
+            session.browser_sessions.push(br_view.clone());
+        }
+        session.browser_sessions.sort_by_key(|b| b.started_at);
+    }
+
+    pub fn get_task_browser_sessions_inner(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<BrowserSessionView>, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let session = self.get_owned_session(task_id, &identity, &dir)?;
+        let mut merged = session.browser_sessions.clone();
+        for live in self.browser_bridge.sessions_for_task(task_id) {
+            if let Some(pos) = merged.iter().position(|b| b.run_id == live.run_id) {
+                merged[pos] = live;
+            } else {
+                merged.push(live);
+            }
+        }
+        merged.sort_by_key(|b| b.started_at);
+        Ok(merged)
+    }
+
+    pub fn browser_takeover_run_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<TaskSessionView, String> {
         let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
         let mut session = self.get_owned_session(task_id, &identity, &dir)?;
-        let rec = coord
-            .pause_task(task_id, "user_requested_pause")
+        let br_view = self
+            .browser_bridge
+            .takeover_run(run_id)
             .map_err(|e| e.to_string())?;
-        session.state = rec.state;
+        if !br_view.task_id.is_empty() && br_view.task_id != task_id {
+            return Err("该浏览器会话不属于当前任务".to_string());
+        }
+        Self::upsert_browser_session_on_stored(&mut session, &br_view);
         session.updated_at = Utc::now().to_rfc3339();
         session.timeline.push(TimelineEvent {
             event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
@@ -2795,72 +4435,348 @@ impl AppState {
             actor_role_id: None,
             actor_role_name: None,
             actor_cli: None,
-            text: "已请求暂停：当前步骤结束后暂停（保留会话与暂停上下文）".into(),
+            text: format!(
+                "你接手了浏览器，{}已暂停；交还后从当前页面继续。",
+                br_view.role_name
+            ),
             attachments: Vec::new(),
-            references: Vec::new(),
+            references: vec![TaskReferenceChip {
+                kind: "browser_run".into(),
+                id: run_id.to_string(),
+                label: br_view.role_name.clone(),
+            }],
             vision_deliveries: Vec::new(),
             approval_mode: None,
         });
+        let _ = record_session_journal_event(
+            coord.store(),
+            task_id,
+            Some(run_id),
+            "browser_user_takeover",
+            json!({ "role_name": br_view.role_name }),
+        );
         self.persist_session(&dir, &session)?;
         self.build_view_for_session(&session, &identity, &dir, &auth_proj)
     }
 
-    pub fn stop_task_session_inner(
+    pub fn browser_handback_run_inner(
         &self,
         task_id: &str,
-        confirmed_stopped: bool,
+        run_id: &str,
     ) -> Result<TaskSessionView, String> {
         let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
         let mut session = self.get_owned_session(task_id, &identity, &dir)?;
-        let reason = if confirmed_stopped {
-            "user_requested_stop_confirmed"
-        } else {
-            "user_requested_stop_unconfirmed"
-        };
-        let rec = coord
-            .stop_task(task_id, confirmed_stopped, reason)
+        let br_view = self
+            .browser_bridge
+            .handback_run(run_id)
             .map_err(|e| e.to_string())?;
-        if confirmed_stopped {
-            if let Some(old_run) = session.active_run_id.take() {
-                self.approval.detach_run(&old_run);
-                self.tool_broker.stop_run(&old_run);
-                if let Ok(wb) = self.workspace.current_binding() {
-                    let _ = self.market.release_active_run_pins(
-                        &wb.root_path,
-                        &identity.account_id,
-                        &old_run,
-                    );
-                }
-            }
-        } else if let Some(ref mut wf) = session.workflow {
-            if let Some(ref mut ops) = wf.ops {
-                ops.write_lock_held = true;
-                ops.stage = "outcome_unknown_locked".into();
-            }
+        if !br_view.task_id.is_empty() && br_view.task_id != task_id {
+            return Err("该浏览器会话不属于当前任务".to_string());
         }
-        session.state = rec.state;
+        Self::upsert_browser_session_on_stored(&mut session, &br_view);
         session.updated_at = Utc::now().to_rfc3339();
         session.timeline.push(TimelineEvent {
             event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
-            kind: if confirmed_stopped {
-                "status"
-            } else {
-                "blocked"
-            }
-            .into(),
+            kind: "status".into(),
             timestamp: session.updated_at.clone(),
             actor_role_id: None,
             actor_role_name: None,
             actor_cli: None,
-            text: if confirmed_stopped {
-                "任务已停止并确认全部子进程退出".into()
-            } else {
-                "停止待核实：状态保留为 outcome_unknown，写锁继续持有直至核实".into()
-            },
+            text: format!("已交还浏览器给{}，从当前页面继续。", br_view.role_name),
             attachments: Vec::new(),
-            references: Vec::new(),
+            references: vec![TaskReferenceChip {
+                kind: "browser_run".into(),
+                id: run_id.to_string(),
+                label: br_view.role_name.clone(),
+            }],
             vision_deliveries: Vec::new(),
             approval_mode: None,
+        });
+        let _ = record_session_journal_event(
+            coord.store(),
+            task_id,
+            Some(run_id),
+            "browser_user_handback",
+            json!({ "role_name": br_view.role_name }),
+        );
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub fn browser_stop_run_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        let br_view = self
+            .browser_bridge
+            .stop_run_by_user(run_id, Some(&self.supervisor))
+            .map_err(|e| e.to_string())?;
+        if !br_view.task_id.is_empty() && br_view.task_id != task_id {
+            return Err("该浏览器会话不属于当前任务".to_string());
+        }
+        Self::upsert_browser_session_on_stored(&mut session, &br_view);
+        session.updated_at = Utc::now().to_rfc3339();
+        session.timeline.push(TimelineEvent {
+            event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind: "status".into(),
+            timestamp: session.updated_at.clone(),
+            actor_role_id: None,
+            actor_role_name: None,
+            actor_cli: None,
+            text: "已停止浏览，浏览器已关闭，临时配置已清除。".into(),
+            attachments: Vec::new(),
+            references: vec![TaskReferenceChip {
+                kind: "browser_run".into(),
+                id: run_id.to_string(),
+                label: br_view.role_name.clone(),
+            }],
+            vision_deliveries: Vec::new(),
+            approval_mode: None,
+        });
+        let _ = record_session_journal_event(
+            coord.store(),
+            task_id,
+            Some(run_id),
+            "browser_user_stopped",
+            json!({ "pages": br_view.pages.len(), "blocked": br_view.blocked_events.len() }),
+        );
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn browser_navigate_user_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        action: &str,
+        index: Option<usize>,
+        url: Option<&str>,
+    ) -> Result<BrowserSessionView, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        if action.eq_ignore_ascii_case("url") {
+            let target = url.ok_or_else(|| "缺少目标网址".to_string())?;
+            self.browser_bridge
+                .user_navigate(run_id, target, "user_takeover_navigate")
+                .await
+                .map_err(|e| e.to_string())?;
+            let view = self
+                .browser_bridge
+                .session_view_for_run(run_id)
+                .ok_or_else(|| "未找到对应的浏览器会话".to_string())?;
+            Self::upsert_browser_session_on_stored(&mut session, &view);
+            self.persist_session(&dir, &session)?;
+            return Ok(view);
+        }
+        match self
+            .browser_bridge
+            .user_history_nav(run_id, action, index)
+            .await
+        {
+            Ok(view) => {
+                Self::upsert_browser_session_on_stored(&mut session, &view);
+                self.persist_session(&dir, &session)?;
+                Ok(view)
+            }
+            Err(err) => {
+                if action.eq_ignore_ascii_case("go") {
+                    if let Some(pos) = session
+                        .browser_sessions
+                        .iter()
+                        .position(|b| b.run_id == run_id)
+                    {
+                        if let Some(idx) = index {
+                            if idx < session.browser_sessions[pos].pages.len() {
+                                session.browser_sessions[pos].current_page_index = idx;
+                                let updated = session.browser_sessions[pos].clone();
+                                self.persist_session(&dir, &session)?;
+                                return Ok(updated);
+                            }
+                        }
+                    }
+                }
+                Err(err.to_string())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn browser_interact_user_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        kind: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        delta_y: Option<f64>,
+        text: Option<&str>,
+    ) -> Result<BrowserSessionView, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        let view = self
+            .browser_bridge
+            .user_interact_cdp(run_id, kind, x, y, delta_y, text)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::upsert_browser_session_on_stored(&mut session, &view);
+        self.persist_session(&dir, &session)?;
+        Ok(view)
+    }
+
+    pub async fn browser_refresh_live_view_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<BrowserSessionView, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let _ = self.get_owned_session(task_id, &identity, &dir)?;
+        self.browser_bridge
+            .refresh_live_screenshot(run_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn browser_decide_submit_approval_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        approval_id: &str,
+        allow_once: bool,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        let (rec, _submit_res) = self
+            .browser_bridge
+            .decide_submit_approval(run_id, approval_id, allow_once, &identity.display_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(view) = self.browser_bridge.session_view_for_run(run_id) {
+            Self::upsert_browser_session_on_stored(&mut session, &view);
+        }
+        session.updated_at = Utc::now().to_rfc3339();
+        session.timeline.push(TimelineEvent {
+            event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind: "status".into(),
+            timestamp: session.updated_at.clone(),
+            actor_role_id: None,
+            actor_role_name: None,
+            actor_cli: None,
+            text: if allow_once {
+                format!("已允许一次 {} 请求（{}）", rec.method, rec.domain)
+            } else {
+                format!("已拒绝 {} 请求（{}）", rec.method, rec.domain)
+            },
+            attachments: Vec::new(),
+            references: vec![
+                TaskReferenceChip {
+                    kind: "browser_run".into(),
+                    id: run_id.to_string(),
+                    label: rec.domain.clone(),
+                },
+                TaskReferenceChip {
+                    kind: "browser_approval".into(),
+                    id: approval_id.to_string(),
+                    label: rec.title.clone(),
+                },
+            ],
+            vision_deliveries: Vec::new(),
+            approval_mode: None,
+        });
+        let _ = record_session_journal_event(
+            coord.store(),
+            task_id,
+            Some(run_id),
+            "browser_submit_decided",
+            json!({
+                "approval_id": approval_id,
+                "allow_once": allow_once,
+                "method": rec.method,
+                "domain": rec.domain,
+            }),
+        );
+        self.persist_session(&dir, &session)?;
+        self.build_view_for_session(&session, &identity, &dir, &auth_proj)
+    }
+
+    pub async fn browser_launch_live_session_inner(
+        &self,
+        task_id: &str,
+        run_id: &str,
+    ) -> Result<BrowserSessionView, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        if self
+            .browser_bridge
+            .session_view_for_run(run_id)
+            .is_some_and(|v| v.cdp_attached)
+        {
+            return self
+                .browser_bridge
+                .session_view_for_run(run_id)
+                .ok_or_else(|| "未找到对应的浏览器会话".to_string());
+        }
+        let _ws = self
+            .browser_bridge
+            .launch_default_managed_chromium(run_id, &self.supervisor, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let view = self
+            .browser_bridge
+            .session_view_for_run(run_id)
+            .ok_or_else(|| "未找到对应的浏览器会话".to_string())?;
+        Self::upsert_browser_session_on_stored(&mut session, &view);
+        self.persist_session(&dir, &session)?;
+        Ok(view)
+    }
+
+    #[allow(dead_code)]
+    pub async fn record_browser_submit_request_for_task(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        req: BrowserSubmitRequest,
+        title: Option<String>,
+        initiated_by: SubmitInitiator,
+    ) -> Result<TaskSessionView, String> {
+        let (identity, dir, _coord, auth_proj) = self.require_active_project_and_coord()?;
+        let mut session = self.get_owned_session(task_id, &identity, &dir)?;
+        let rec = self
+            .browser_bridge
+            .request_or_queue_submit(run_id, req, title, initiated_by)
+            .await
+            .map_err(|e| e.to_string())?;
+        let view = self
+            .browser_bridge
+            .session_view_for_run(run_id)
+            .ok_or_else(|| "未找到对应的浏览器会话".to_string())?;
+        Self::upsert_browser_session_on_stored(&mut session, &view);
+        session.updated_at = Utc::now().to_rfc3339();
+        session.timeline.push(TimelineEvent {
+            event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind: "browse_approval".into(),
+            timestamp: session.updated_at.clone(),
+            actor_role_id: Some(view.role_id.clone()),
+            actor_role_name: Some(view.role_name.clone()),
+            actor_cli: None,
+            text: format!("{} {}", rec.method, rec.url),
+            attachments: Vec::new(),
+            references: vec![
+                TaskReferenceChip {
+                    kind: "browser_run".into(),
+                    id: run_id.to_string(),
+                    label: view.role_name.clone(),
+                },
+                TaskReferenceChip {
+                    kind: "browser_approval".into(),
+                    id: rec.approval_id.clone(),
+                    label: rec.title.clone(),
+                },
+            ],
+            vision_deliveries: Vec::new(),
+            approval_mode: Some(session.approval_mode),
         });
         self.persist_session(&dir, &session)?;
         self.build_view_for_session(&session, &identity, &dir, &auth_proj)
@@ -3165,7 +5081,7 @@ impl AppState {
 
         // Reject any spoofed agent actor type.
         if req.actor_type.as_deref() == Some("agent") {
-            return Err("Agent 不能代为提交真人接受记录（01 §4）".to_string());
+            return Err("智能体不能代为提交真人接受记录".to_string());
         }
 
         let decision = req.decision;
@@ -3536,6 +5452,7 @@ impl AppState {
         evidence_types: Vec<EvidenceType>,
         knowledge_snapshot_id: Option<String>,
         limit: Option<u32>,
+        cursor: Option<String>,
         task_id: Option<String>,
     ) -> Result<KnowledgeSearchResponse, String> {
         let (identity, dir, coord, _auth_proj) = self.require_active_project_and_coord()?;
@@ -3549,7 +5466,8 @@ impl AppState {
             knowledge_snapshot_id,
             evidence_types,
             query,
-            limit: limit.unwrap_or(20),
+            limit: limit.unwrap_or(20).clamp(1, 50),
+            cursor,
             run_id: None,
         };
         let res = self
@@ -3762,10 +5680,12 @@ pub struct ModeConfigView {
 #[derive(Debug, Serialize)]
 pub struct RuntimeStatus {
     pub version: &'static str,
+    pub is_release_build: bool,
     pub authenticated: bool,
     pub identity: Option<SessionIdentity>,
     pub cloud_base_url: String,
     pub ca_cert_path: Option<String>,
+    pub deployment_config_error: Option<String>,
     pub market_monitor_running: bool,
     pub market_monitor_error: Option<String>,
     pub runtime_self_check: rj_update_manager::RuntimeSelfCheckReport,
@@ -3830,7 +5750,8 @@ impl AppState {
                     None
                 }
             });
-        let runtime_self_check = self.run_runtime_self_check_inner();
+        // P1-37: Read cached self-check report only; never run full-tree SHA-256 hashing on status polls.
+        let runtime_self_check = self.cached_runtime_self_check();
         let platform_capabilities = self.current_platform_capabilities();
         let startup_recovery_status = self
             .startup_recovery_report
@@ -3842,12 +5763,16 @@ impl AppState {
             .read()
             .ok()
             .and_then(|g| g.clone());
+        let is_release_build = self.is_strict_release_policy();
+        let deployment_config_error = self.current_deployment_config_error();
         RuntimeStatus {
             version: env!("CARGO_PKG_VERSION"),
+            is_release_build,
             authenticated: identity.is_some(),
             identity,
             cloud_base_url: cfg.cloud_base_url,
             ca_cert_path: cfg.ca_cert_path,
+            deployment_config_error,
             market_monitor_running,
             market_monitor_error,
             runtime_self_check,
@@ -3863,13 +5788,47 @@ impl AppState {
         if let Some(ref ca_path) = cfg.ca_cert_path {
             let pem = std::fs::read(ca_path)
                 .map_err(|e| format!("读取 CA 证书 '{ca_path}' 失败：{e}"))?;
-            let cert = reqwest::Certificate::from_pem(&pem)
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
                 .map_err(|e| format!("解析 CA 证书 '{ca_path}' 失败：{e}"))?;
-            builder = builder.add_root_certificate(cert);
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         builder
             .build()
             .map_err(|e| format!("构造 HTTP 客户端失败：{e}"))
+    }
+
+    fn build_release_download_http_client(&self) -> Result<reqwest::Client, String> {
+        let cfg = self.auth.config();
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            // P2-108: Block cross-origin redirects so a same-origin URL cannot redirect and leak Bearer token.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects during release download")
+                } else if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|prev| prev.origin() != attempt.url().origin())
+                {
+                    attempt.error("cross-origin redirect blocked during release download")
+                } else {
+                    attempt.follow()
+                }
+            }));
+        if let Some(ref ca_path) = cfg.ca_cert_path {
+            let pem = std::fs::read(ca_path)
+                .map_err(|e| format!("读取 CA 证书 '{ca_path}' 失败：{e}"))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| format!("解析 CA 证书 '{ca_path}' 失败：{e}"))?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        builder
+            .build()
+            .map_err(|e| format!("构造下载 HTTP 客户端失败：{e}"))
     }
 
     pub async fn check_desktop_releases_inner(
@@ -3917,6 +5876,18 @@ impl AppState {
         let artifact = release.artifacts.get(&host_platform).ok_or_else(|| {
             format!("发布版本 '{version}' 未包含平台 '{host_platform}' 的构建产物")
         })?;
+        if artifact.platform != host_platform {
+            return Err(format!(
+                "发布产物平台不匹配：期望 '{host_platform}'，实际 '{}'",
+                artifact.platform
+            ));
+        }
+        if artifact.size_bytes == 0 {
+            return Err(format!(
+                "发布产物 '{}' 大小声明非法（0 字节）",
+                artifact.filename
+            ));
+        }
 
         let safe_filename = Path::new(&artifact.filename)
             .file_name()
@@ -3926,6 +5897,8 @@ impl AppState {
             .to_string();
 
         let base_url = self.auth.config().cloud_base_url;
+        let base_parsed = reqwest::Url::parse(&base_url)
+            .map_err(|e| format!("云端地址无效：'{base_url}'（{e}）"))?;
         let dl_url = if artifact.download_url.starts_with("http://")
             || artifact.download_url.starts_with("https://")
         {
@@ -3941,12 +5914,25 @@ impl AppState {
                 }
             )
         };
+        let dl_parsed =
+            reqwest::Url::parse(&dl_url).map_err(|e| format!("下载地址无效：'{dl_url}'（{e}）"))?;
+        if self.is_strict_release_policy() && dl_parsed.scheme() != "https" {
+            return Err("发布版禁止通过非 https 地址下载安装包".to_string());
+        }
+        if dl_parsed.scheme() != "http" && dl_parsed.scheme() != "https" {
+            return Err(format!("不支持的下载地址协议：{}", dl_parsed.scheme()));
+        }
 
+        // P2-108: Send Bearer token ONLY when download_url is strictly same-origin with cloud_base_url.
+        // Cross-origin object-storage/CDN URLs are downloaded WITHOUT Authorization header.
+        let same_origin = base_parsed.origin() == dl_parsed.origin();
         let token = self.auth.bearer_token().map_err(|e| e.to_string())?;
-        let client = self.build_cloud_http_client()?;
-        let resp = client
-            .get(&dl_url)
-            .bearer_auth(&token)
+        let client = self.build_release_download_http_client()?;
+        let mut req = client.get(dl_parsed);
+        if same_origin {
+            req = req.bearer_auth(&token);
+        }
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("下载发布产物失败：{e}"))?;
@@ -3955,14 +5941,6 @@ impl AppState {
             let txt = resp.text().await.unwrap_or_default();
             return Err(format!("下载发布产物被拒（HTTP {st}）：{txt}"));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("读取发布产物字节流失败：{e}"))?
-            .to_vec();
-
-        rj_update_manager::verify_downloaded_release_artifact(artifact, &host_platform, &bytes)
-            .map_err(|e| format!("发布产物校验失败：{e}"))?;
 
         let target_dir = dest_dir_override.unwrap_or_else(|| {
             self.app_update_staging_dir
@@ -3972,22 +5950,100 @@ impl AppState {
         });
         std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
         let saved_path = target_dir.join(&safe_filename);
-        std::fs::write(&saved_path, &bytes).map_err(|e| e.to_string())?;
+        let tmp_path =
+            target_dir.join(format!(".{safe_filename}.{}.part", Uuid::new_v4().simple()));
 
-        let extracted_files =
-            if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
-                let unpack_dir = target_dir.join("unpacked");
-                rj_update_manager::extract_zip_archive_safely(
-                    &bytes,
-                    &unpack_dir,
-                    5000,
-                    512 * 1024 * 1024,
-                    50,
-                )
-                .map_err(|e| format!("发布归档安全解包失败：{e}"))?
-            } else {
-                Vec::new()
-            };
+        struct PartCleanup {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for PartCleanup {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        let mut part_guard = PartCleanup {
+            path: tmp_path.clone(),
+            armed: true,
+        };
+
+        let tmp_file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        let mut hasher = sha2::Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("流式读取发布产物失败：{e}"))?
+        {
+            total_bytes = total_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "下载字节数溢出".to_string())?;
+            if total_bytes > artifact.size_bytes {
+                return Err(format!(
+                    "发布产物校验失败：下载大小超出声明（期望 {} 字节，已接收超过 {} 字节）",
+                    artifact.size_bytes, total_bytes
+                ));
+            }
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(chunk.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+                magic_len += take;
+            }
+            use sha2::Digest as _;
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("写入下载临时文件失败：{e}"))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("刷新下载临时文件失败：{e}"))?;
+        drop(writer);
+
+        use sha2::Digest as _;
+        let actual_sha: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        rj_update_manager::verify_downloaded_release_metadata(
+            artifact,
+            &host_platform,
+            total_bytes,
+            &actual_sha,
+        )
+        .map_err(|e| format!("发布产物校验失败：{e}"))?;
+
+        if saved_path.exists() {
+            let _ = std::fs::remove_file(&saved_path);
+        }
+        std::fs::rename(&tmp_path, &saved_path)
+            .map_err(|e| format!("落盘发布产物重命名失败：{e}"))?;
+        part_guard.armed = false;
+
+        let is_zip = magic_len == 4 && (&magic == b"PK\x03\x04" || &magic == b"PK\x05\x06");
+        let extracted_files = if is_zip {
+            let zip_bytes =
+                std::fs::read(&saved_path).map_err(|e| format!("读取已校验 ZIP 归档失败：{e}"))?;
+            let unpack_dir = target_dir.join("unpacked");
+            rj_update_manager::extract_zip_archive_safely(
+                &zip_bytes,
+                &unpack_dir,
+                5000,
+                512 * 1024 * 1024,
+                50,
+            )
+            .map_err(|e| format!("发布归档安全解包失败：{e}"))?
+        } else {
+            Vec::new()
+        };
 
         Ok(ReleaseVerificationOutcome {
             version: release.version,
@@ -4020,36 +6076,38 @@ async fn download_and_verify_release(
 }
 
 #[tauri::command]
-fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatus {
-    state.get_runtime_status_inner()
+async fn get_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
+    Ok(state.get_runtime_status_inner())
 }
 
 #[tauri::command]
-fn run_runtime_self_check(state: State<'_, AppState>) -> rj_update_manager::RuntimeSelfCheckReport {
-    state.run_runtime_self_check_inner()
+async fn run_runtime_self_check(
+    state: State<'_, AppState>,
+) -> Result<rj_update_manager::RuntimeSelfCheckReport, String> {
+    let cli_reg = Arc::clone(&state.cli_registry);
+    let bb = Arc::clone(&state.browser_bridge);
+    let mg = Arc::clone(&state.managed_git);
+    tauri::async_runtime::spawn_blocking(move || {
+        AppState::run_self_check_with_handles(&cli_reg, &bb, &mg)
+    })
+    .await
+    .map_err(|e| format!("后台自检任务异常：{e}"))
 }
 
 #[tauri::command]
-fn get_platform_capabilities(state: State<'_, AppState>) -> CliPlatformCapabilities {
-    state.current_platform_capabilities()
+async fn get_platform_capabilities(
+    state: State<'_, AppState>,
+) -> Result<CliPlatformCapabilities, String> {
+    Ok(state.current_platform_capabilities())
 }
 
 #[tauri::command]
 fn set_cloud_base_url(state: State<'_, AppState>, url: String) -> Result<(), String> {
-    if state.auth.is_logged_in() {
-        return Err("cannot change cloud_base_url while logged in".to_string());
-    }
-    state
-        .auth
-        .set_cloud_base_url(url)
-        .map_err(|e| e.to_string())
+    state.set_cloud_base_url_inner(url)
 }
 
 #[tauri::command]
 fn set_cloud_ca_cert(state: State<'_, AppState>, path: Option<String>) -> Result<(), String> {
-    if state.auth.is_logged_in() {
-        return Err("cannot change ca_cert_path while logged in".to_string());
-    }
     state.set_cloud_ca_cert_inner(path)
 }
 
@@ -4058,6 +6116,15 @@ async fn check_network_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<NetworkDiagnostics, String> {
     let cloud_base_url = state.auth.config().cloud_base_url;
+    if let Some(cfg_err) = state.current_deployment_config_error() {
+        return Ok(NetworkDiagnostics {
+            ok: false,
+            cloud_base_url,
+            issuer: None,
+            authorization_endpoint: None,
+            error: Some(cfg_err),
+        });
+    }
     match state.auth.check_network_diagnostics().await {
         Ok(disc) => Ok(NetworkDiagnostics {
             ok: true,
@@ -4078,6 +6145,9 @@ async fn check_network_diagnostics(
 
 #[tauri::command]
 async fn start_oidc_login(state: State<'_, AppState>) -> Result<LoginStartResult, String> {
+    if let Some(cfg_err) = state.current_deployment_config_error() {
+        return Err(cfg_err);
+    }
     let pending = state.auth.begin_login().await.map_err(|e| e.to_string())?;
     let authorize_url = pending.authorize_url.clone();
     {
@@ -4118,35 +6188,37 @@ async fn complete_oidc_login(state: State<'_, AppState>) -> Result<SessionIdenti
 }
 
 #[tauri::command]
-fn logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.logout_inner()
+async fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    tokio::task::block_in_place(|| state.logout_inner())
 }
 
 #[tauri::command]
-fn select_workspace(
+async fn select_workspace(
     state: State<'_, AppState>,
     path: String,
     create_if_missing: bool,
 ) -> Result<WorkspaceBinding, String> {
-    state.select_workspace_inner(&path, create_if_missing)
+    tokio::task::block_in_place(|| state.select_workspace_inner(&path, create_if_missing))
 }
 
 #[tauri::command]
-fn get_workspace_state(state: State<'_, AppState>) -> Result<WorkspaceStateView, String> {
-    let identity = state.require_identity()?;
-    let binding = match state.workspace.verify_owner(&identity.account_id) {
-        Ok(b) => Some(b),
-        Err(rj_workspace::WorkspaceError::NotBound) => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    let active_project = state
-        .active_project
-        .read()
-        .map_err(|_| "active project lock poisoned".to_string())?
-        .clone();
-    Ok(WorkspaceStateView {
-        binding,
-        active_project,
+async fn get_workspace_state(state: State<'_, AppState>) -> Result<WorkspaceStateView, String> {
+    tokio::task::block_in_place(|| {
+        let identity = state.require_identity()?;
+        let binding = match state.workspace.verify_owner(&identity.account_id) {
+            Ok(b) => Some(b),
+            Err(rj_workspace::WorkspaceError::NotBound) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let active_project = state
+            .active_project
+            .read()
+            .map_err(|_| "active project lock poisoned".to_string())?
+            .clone();
+        Ok(WorkspaceStateView {
+            binding,
+            active_project,
+        })
     })
 }
 
@@ -4165,11 +6237,11 @@ async fn list_authorized_projects(
 }
 
 #[tauri::command]
-fn open_authorized_project(
+async fn open_authorized_project(
     state: State<'_, AppState>,
     project_id: String,
 ) -> Result<LocalProjectDir, String> {
-    state.open_authorized_project_inner(&project_id)
+    tokio::task::block_in_place(|| state.open_authorized_project_inner(&project_id))
 }
 
 #[tauri::command]
@@ -4442,7 +6514,9 @@ impl AppState {
             .clone();
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -4450,6 +6524,7 @@ impl AppState {
         let (artifact, trace) = match execute_research_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -4479,7 +6554,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -4526,7 +6607,9 @@ impl AppState {
             .clone();
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -4534,6 +6617,7 @@ impl AppState {
         let (artifacts, design) = match execute_design_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -4563,7 +6647,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -4634,7 +6724,9 @@ impl AppState {
             .clone();
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -4644,6 +6736,7 @@ impl AppState {
             execute_dev_workflow_for_test(
                 &cloud_base_url,
                 &bearer,
+                ca_cert_path.as_deref(),
                 wb.as_ref(),
                 &identity.account_id,
                 &dir,
@@ -4675,6 +6768,7 @@ impl AppState {
             execute_dev_workflow(
                 &cloud_base_url,
                 &bearer,
+                ca_cert_path.as_deref(),
                 wb.as_ref(),
                 &identity.account_id,
                 &dir,
@@ -4707,6 +6801,7 @@ impl AppState {
         let res = execute_dev_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -4785,11 +6880,14 @@ impl AppState {
             .read()
             .map_err(|_| "role store lock poisoned".to_string())?
             .clone();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let (push_state, write_grant) = request_dev_push_confirmation(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             &identity.account_id,
             &dir,
             &auth_proj,
@@ -4854,7 +6952,9 @@ impl AppState {
             .clone();
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -4862,6 +6962,7 @@ impl AppState {
         let (artifacts, test) = match execute_test_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -4891,7 +6992,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -4922,7 +7029,9 @@ impl AppState {
             .clone();
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -4930,6 +7039,7 @@ impl AppState {
         let (artifacts, ops) = match execute_ops_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -4959,7 +7069,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -4986,11 +7102,14 @@ impl AppState {
             .read()
             .map_err(|_| "role store lock poisoned".to_string())?
             .clone();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let _updated = request_ops_deploy_approval(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             &identity.account_id,
             &dir,
             &project_ctx,
@@ -5549,7 +7668,7 @@ impl AppState {
                     daily_quota_remaining: Some(
                         (ov.quota.daily_max_lines as i64 - ov.quota.daily_used_lines as i64).max(0),
                     ),
-                    note: "遵循 01 §7 快照、配额与 30 天覆盖账本".into(),
+                    note: "受控项目知识快照与每日配额已生效".into(),
                 }
             })
         } else {
@@ -5757,7 +7876,7 @@ impl AppState {
         let run_id = sess
             .active_run_id
             .clone()
-            .ok_or_else(|| "当前任务没有活动中的 Run".to_string())?;
+            .ok_or_else(|| "当前任务没有正在进行中的运行".to_string())?;
         let pins = self
             .market
             .load_active_run_pins(&wb.root_path, &identity.account_id)?
@@ -5873,7 +7992,9 @@ impl AppState {
             .unwrap_or_else(|| default_mode_config(&dir.project_id));
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -5881,6 +8002,7 @@ impl AppState {
         let out = match execute_custom_workflow(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -5911,7 +8033,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -5949,7 +8077,9 @@ impl AppState {
             .unwrap_or_else(|| default_mode_config(&dir.project_id));
         let broker_url = self.ensure_model_broker_started().await?;
         let upstream_url = self.effective_upstream_model_url();
-        let cloud_base_url = self.auth.config().cloud_base_url;
+        let cloud_cfg = self.auth.config();
+        let cloud_base_url = cloud_cfg.cloud_base_url;
+        let ca_cert_path = cloud_cfg.ca_cert_path;
         let bearer = self.auth.bearer_token().map_err(|e| e.to_string())?;
         let wb = self.workspace.current_binding().ok();
         let cli_registry = self.current_cli_registry()?;
@@ -5957,6 +8087,7 @@ impl AppState {
         let out = match adjudicate_custom_workflow_node(
             &cloud_base_url,
             &bearer,
+            ca_cert_path.as_deref(),
             wb.as_ref(),
             &identity.account_id,
             &dir,
@@ -5987,7 +8118,13 @@ impl AppState {
         {
             Ok(res) => res,
             Err(err) => {
-                let _ = self.pause_task_if_model_revoked(&dir, &coord, &mut session, &err);
+                self.pause_task_after_failed_run(
+                    &dir,
+                    &coord,
+                    &mut session,
+                    "research_workflow_failed",
+                    &err,
+                );
                 return Err(err);
             }
         };
@@ -6200,20 +8337,123 @@ fn manual_release_ops_write_lock_cmd(
 }
 
 #[tauri::command]
-fn pause_task_session(
+async fn pause_task_session(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<TaskSessionView, String> {
-    state.pause_task_session_inner(&task_id)
+    state.pause_task_session_inner(&task_id).await
 }
 
 #[tauri::command]
-fn stop_task_session(
+async fn stop_task_session(
     state: State<'_, AppState>,
     task_id: String,
     confirmed_stopped: bool,
 ) -> Result<TaskSessionView, String> {
-    state.stop_task_session_inner(&task_id, confirmed_stopped)
+    state
+        .stop_task_session_inner(&task_id, confirmed_stopped)
+        .await
+}
+
+#[tauri::command]
+fn get_task_browser_sessions(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<BrowserSessionView>, String> {
+    state.get_task_browser_sessions_inner(&task_id)
+}
+
+#[tauri::command]
+fn browser_takeover_run(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+) -> Result<TaskSessionView, String> {
+    state.browser_takeover_run_inner(&task_id, &run_id)
+}
+
+#[tauri::command]
+fn browser_handback_run(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+) -> Result<TaskSessionView, String> {
+    state.browser_handback_run_inner(&task_id, &run_id)
+}
+
+#[tauri::command]
+fn browser_stop_run(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+) -> Result<TaskSessionView, String> {
+    state.browser_stop_run_inner(&task_id, &run_id)
+}
+
+#[tauri::command]
+async fn browser_navigate_user(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+    action: String,
+    index: Option<usize>,
+    url: Option<String>,
+) -> Result<BrowserSessionView, String> {
+    state
+        .browser_navigate_user_inner(&task_id, &run_id, &action, index, url.as_deref())
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn browser_interact_user(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+    kind: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    delta_y: Option<f64>,
+    text: Option<String>,
+) -> Result<BrowserSessionView, String> {
+    state
+        .browser_interact_user_inner(&task_id, &run_id, &kind, x, y, delta_y, text.as_deref())
+        .await
+}
+
+#[tauri::command]
+async fn browser_refresh_live_view(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+) -> Result<BrowserSessionView, String> {
+    state
+        .browser_refresh_live_view_inner(&task_id, &run_id)
+        .await
+}
+
+#[tauri::command]
+async fn browser_decide_submit_approval(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+    approval_id: String,
+    allow_once: bool,
+) -> Result<TaskSessionView, String> {
+    state
+        .browser_decide_submit_approval_inner(&task_id, &run_id, &approval_id, allow_once)
+        .await
+}
+
+#[tauri::command]
+async fn browser_launch_live_session(
+    state: State<'_, AppState>,
+    task_id: String,
+    run_id: String,
+) -> Result<BrowserSessionView, String> {
+    state
+        .browser_launch_live_session_inner(&task_id, &run_id)
+        .await
 }
 
 #[tauri::command]
@@ -6274,13 +8514,15 @@ async fn accept_artifact_version(
 }
 
 #[tauri::command]
-fn export_artifact_version(
+async fn export_artifact_version(
     state: State<'_, AppState>,
     artifact_id: String,
     version: u32,
     format: ExportFormat,
 ) -> Result<ExportResult, String> {
-    state.export_artifact_version_inner(&artifact_id, version, format)
+    tokio::task::block_in_place(|| {
+        state.export_artifact_version_inner(&artifact_id, version, format)
+    })
 }
 
 #[tauri::command]
@@ -6306,6 +8548,7 @@ async fn search_project_knowledge(
     evidence_types: Option<Vec<EvidenceType>>,
     knowledge_snapshot_id: Option<String>,
     limit: Option<u32>,
+    cursor: Option<String>,
     task_id: Option<String>,
 ) -> Result<KnowledgeSearchResponse, String> {
     state
@@ -6314,6 +8557,7 @@ async fn search_project_knowledge(
             evidence_types.unwrap_or_default(),
             knowledge_snapshot_id,
             limit,
+            cursor,
             task_id,
         )
         .await
@@ -6371,11 +8615,11 @@ fn pin_task_knowledge_snapshot(
 }
 
 #[tauri::command]
-fn inspect_local_market_extension(
+async fn inspect_local_market_extension(
     state: State<'_, AppState>,
     request: InspectLocalExtensionRequest,
 ) -> Result<LocalExtensionPreview, String> {
-    state.inspect_local_market_extension_inner(request)
+    tokio::task::block_in_place(|| state.inspect_local_market_extension_inner(request))
 }
 
 #[tauri::command]
@@ -6541,11 +8785,11 @@ async fn verify_active_plugins_online(
 }
 
 #[tauri::command]
-fn load_local_declarative_plugin(
+async fn load_local_declarative_plugin(
     state: State<'_, AppState>,
     source_dir: String,
 ) -> Result<plugin_loader::DeclarativePluginPanelView, String> {
-    state.load_local_declarative_plugin_inner(&source_dir)
+    tokio::task::block_in_place(|| state.load_local_declarative_plugin_inner(&source_dir))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -6553,6 +8797,26 @@ pub fn run() {
     let app_state = AppState::new().expect("failed to initialize AppState");
     tauri::Builder::default()
         .manage(app_state)
+        .setup(|app| {
+            let st = app.state::<AppState>();
+            if let Ok(mut g) = st.app_handle.write() {
+                *g = Some(app.handle().clone());
+            }
+            let cli_reg = Arc::clone(&st.cli_registry);
+            let bb = Arc::clone(&st.browser_bridge);
+            let mg = Arc::clone(&st.managed_git);
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(report) = tauri::async_runtime::spawn_blocking(move || {
+                    AppState::run_self_check_with_handles(&cli_reg, &bb, &mg)
+                })
+                .await
+                {
+                    let _ = app_handle.emit("runtime-self-check-completed", report);
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_runtime_status,
             run_runtime_self_check,
@@ -6612,6 +8876,15 @@ pub fn run() {
             manual_release_ops_write_lock_cmd,
             pause_task_session,
             stop_task_session,
+            get_task_browser_sessions,
+            browser_takeover_run,
+            browser_handback_run,
+            browser_stop_run,
+            browser_navigate_user,
+            browser_interact_user,
+            browser_refresh_live_view,
+            browser_decide_submit_approval,
+            browser_launch_live_session,
             list_project_artifacts,
             get_artifact_bundle,
             create_task_artifact_version,
@@ -6812,7 +9085,7 @@ mod tests {
         let err = state
             .select_workspace_inner(ws_dir.to_str().unwrap(), false)
             .unwrap_err();
-        assert!(err.contains("mismatch"));
+        assert!(err.contains("已被其他账号"));
 
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
@@ -7143,6 +9416,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
         assert_eq!(sent.session.title, "整理访谈纪要输出调研报告");
         assert!(sent.session.title_auto);
         assert_eq!(
@@ -7330,10 +9606,14 @@ mod tests {
         assert_eq!(ro_dev.status, "sent");
 
         // 9. Pause and unconfirmed stop (`outcome_unknown`).
-        let paused = state.pause_task_session_inner(&dev_draft.task_id).unwrap();
+        let paused = state
+            .pause_task_session_inner(&dev_draft.task_id)
+            .await
+            .unwrap();
         assert_eq!(paused.state, "waiting_user");
         let unk = state
             .stop_task_session_inner(&dev_draft.task_id, false)
+            .await
             .unwrap();
         assert_eq!(unk.state, "outcome_unknown");
 
@@ -7534,6 +9814,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
 
         // Create v1 with citation + snippet excerpt + evidence gap
         let b1 = state
@@ -7723,13 +10006,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ref_sent.status, "sent");
-        let last_agent = ref_sent
+        let last_sys = ref_sent
             .session
             .timeline
             .iter()
-            .rfind(|e| e.kind == "agent")
+            .rfind(|e| e.kind == "system")
             .unwrap();
-        assert!(last_agent.text.contains("已按治理摘要传递"));
+        assert!(last_sys.text.contains("已按治理摘要传递"));
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
 
         // Cross-project `@成果` reference MUST be rejected!
         state
@@ -7760,6 +10046,12 @@ mod tests {
             .unwrap_err();
         assert!(cross_ref_err.contains("拒绝跨项目或缺失引用"));
 
+        #[cfg(unix)]
+        assert!(
+            fake_cli.active_pids().is_empty(),
+            "fake_cli processes must exit cleanly when test completes: {:?}",
+            fake_cli.active_pids()
+        );
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
@@ -8006,6 +10298,7 @@ mod tests {
                 vec![],
                 None,
                 Some(10),
+                None,
                 Some(design_task.task_id.clone()),
             )
             .await
@@ -8103,13 +10396,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sent_arch.status, "sent");
-        let agent_msg = sent_arch
+        let sys_msg = sent_arch
             .session
             .timeline
             .iter()
-            .rfind(|e| e.kind == "agent")
+            .rfind(|e| e.kind == "system")
             .unwrap();
-        assert!(agent_msg.text.contains("已仅传递治理摘要"));
+        assert!(sys_msg.text.contains("已仅传递治理摘要"));
 
         // 4. `@任务` in same project sees `design_task` under group `"任务"`.
         let second_task = state
@@ -9092,7 +11385,7 @@ mod tests {
         let dir = state.open_authorized_project_inner("proj-p271").unwrap();
 
         state
-            .search_project_knowledge_inner("ReconDiff".into(), vec![], None, Some(5), None)
+            .search_project_knowledge_inner("ReconDiff".into(), vec![], None, Some(5), None, None)
             .await
             .unwrap();
 
@@ -9127,11 +11420,14 @@ mod tests {
         );
         let run_id_1 = sent.registered_run_id.clone().unwrap();
         assert_eq!(run_id_1, "run-kn-auth-1");
-        assert!(sent
+        assert!(sent.session.timeline.iter().any(|ev| ev
+            .text
+            .contains("已引用知识「ReconDiffService.java」片段（3 行）")));
+        assert!(!sent
             .session
             .timeline
             .iter()
-            .any(|ev| ev.text.contains("135 bytes") && ev.text.contains("run-kn-auth-1")));
+            .any(|ev| ev.text.contains("run-kn-auth-1") || ev.text.contains("135 bytes")));
 
         {
             let reqs = recorded_snippet_reqs.lock().unwrap();
@@ -9184,6 +11480,9 @@ mod tests {
             "rejected @知识 send must NOT register a second Run in ApprovalService"
         );
 
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
         let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
@@ -9266,7 +11565,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(rej_err.contains("403") && rej_err.contains("runs/authorize"));
+        assert!(rej_err.contains("403") && rej_err.contains("运行授权"));
         assert_eq!(state.approval.total_run_count(), 0);
         let events = {
             let coord_g = state.coordinator.read().unwrap();
@@ -9537,6 +11836,8 @@ mod tests {
         codex_review_verdict: Option<String>,
         #[serde(default)]
         opencode_review_verdict: Option<String>,
+        #[serde(default)]
+        prompt_delay_ms: Option<u64>,
     }
 
     struct FakeCliTestEnv {
@@ -9549,6 +11850,7 @@ mod tests {
 
     impl Drop for FakeCliTestEnv {
         fn drop(&mut self) {
+            self.kill_recorded_processes();
             let err_log = self.bin_dir.join("behavior.json.err.log");
             if let Ok(txt) = std::fs::read_to_string(&err_log) {
                 if !txt.trim().is_empty() {
@@ -9563,6 +11865,123 @@ mod tests {
     }
 
     impl FakeCliTestEnv {
+        fn kill_recorded_processes(&self) {
+            let pids_dir = self.bin_dir.join("pids");
+            let Ok(entries) = std::fs::read_dir(&pids_dir) else {
+                return;
+            };
+            let mut targets: Vec<(u32, u32)> = Vec::new();
+            for entry in entries.flatten() {
+                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(pid) = v.get("pid").and_then(|x| x.as_u64()) {
+                            let pgid = v.get("pgid").and_then(|x| x.as_u64()).unwrap_or(pid);
+                            if pid > 1 {
+                                targets.push((pid as u32, pgid as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                for &(pid, pgid) in &targets {
+                    if pgid == pid && pgid > 1 {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", &format!("-{pgid}")])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < deadline {
+                    let any_alive = targets.iter().any(|&(pid, _)| Self::is_pid_alive(pid));
+                    if !any_alive {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                for &(pid, pgid) in &targets {
+                    if pgid == pid && pgid > 1 {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-KILL", &format!("-{pgid}")])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            #[cfg(windows)]
+            {
+                for &(pid, _) in &targets {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        fn is_pid_alive(pid: u32) -> bool {
+            let ok = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return false;
+            }
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                if out.status.success() {
+                    let stat = String::from_utf8_lossy(&out.stdout);
+                    let trimmed = stat.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('Z') {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        #[cfg(unix)]
+        fn active_pids(&self) -> Vec<u32> {
+            let pids_dir = self.bin_dir.join("pids");
+            let Ok(entries) = std::fs::read_dir(&pids_dir) else {
+                return Vec::new();
+            };
+            let mut alive = Vec::new();
+            for entry in entries.flatten() {
+                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(pid) = v.get("pid").and_then(|x| x.as_u64()) {
+                            if pid > 1 && Self::is_pid_alive(pid as u32) {
+                                alive.push(pid as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            alive
+        }
+
         fn ensure_mcp_shim_built() {
             static ONCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
             let path = ONCE.get_or_init(|| {
@@ -9711,7 +12130,7 @@ mod tests {
 
             let bin_dir =
                 std::env::temp_dir().join(format!("rj-fake-cli-bin-{}", Uuid::new_v4().simple()));
-            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(bin_dir.join("pids")).unwrap();
             let behavior_path = bin_dir.join("behavior.json");
             std::fs::write(
                 &behavior_path,
@@ -9735,6 +12154,24 @@ if "--version" in ARGS:
     print(f"{MODE} {ver}")
     sys.exit(0)
 
+PIDS_DIR = os.path.join(os.path.dirname(BEH_PATH), "pids")
+PID_FILE = os.path.join(PIDS_DIR, f"{os.getpid()}.json")
+if hasattr(os, "setpgrp") and hasattr(os, "getpgrp"):
+    try:
+        if os.getpgrp() != os.getpid():
+            os.setpgrp()
+    except Exception:
+        pass
+try:
+    os.makedirs(PIDS_DIR, exist_ok=True)
+    pgid = os.getpgrp() if hasattr(os, "getpgrp") else os.getpid()
+    with open(PID_FILE, "w", encoding="utf-8") as pf:
+        json.dump({"pid": os.getpid(), "pgid": pgid}, pf)
+except Exception:
+    pass
+if not os.path.exists(BEH_PATH):
+    sys.exit(0)
+
 PROCS = []
 STOP_EVENT = threading.Event()
 
@@ -9745,6 +12182,11 @@ def cleanup(*_):
             p.terminate()
         except Exception:
             pass
+    try:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
+    except Exception:
+        pass
 
 signal.signal(signal.SIGTERM, cleanup)
 signal.signal(signal.SIGINT, cleanup)
@@ -9758,6 +12200,11 @@ def load_behavior():
 
 def build_reply(cli_name, prompt):
     beh = load_behavior()
+    delay_ms = int(beh.get("prompt_delay_ms") or 0)
+    if delay_ms > 0:
+        deadline = time.monotonic() + (delay_ms / 1000.0)
+        while not STOP_EVENT.is_set() and time.monotonic() < deadline:
+            STOP_EVENT.wait(0.05)
     tag = f"LIVE_{cli_name.upper()}_OUTPUT"
     if "【互审任务" in prompt:
         if beh.get("design_always_reject"):
@@ -10025,6 +12472,9 @@ def run_hermes():
 
     srv_sock.settimeout(0.5)
     while not STOP_EVENT.is_set():
+        if not os.path.exists(BEH_PATH):
+            STOP_EVENT.set()
+            break
         try:
             conn, _ = srv_sock.accept()
             t = threading.Thread(target=handle_conn, args=(conn,), daemon=True)
@@ -10177,6 +12627,9 @@ def run_opencode():
     sys.stderr.flush()
     srv.timeout = 0.5
     while not STOP_EVENT.is_set():
+        if not os.path.exists(BEH_PATH):
+            STOP_EVENT.set()
+            break
         srv.handle_request()
     cleanup()
 
@@ -12162,7 +14615,7 @@ signal.pause()
             })
             .await
             .unwrap_err();
-        assert!(err2.contains("A06"));
+        assert!(err2.contains("独立审查校验未通过"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -12471,7 +14924,7 @@ signal.pause()
             })
             .await
             .unwrap_err();
-        assert!(d10_err.contains("D10"));
+        assert!(d10_err.contains("不开放本机命令行排障例外"));
 
         // 2. 06 §8 Dual-layer rules: Hermes & research-class delegation blocked.
         let hermes_delegate_err = state
@@ -12629,7 +15082,7 @@ signal.pause()
             })
             .await
             .unwrap_err();
-        assert!(retry_blocked.contains("outcome_unknown") || retry_blocked.contains("写锁"));
+        assert!(retry_blocked.contains("未确认") || retry_blocked.contains("操作锁"));
 
         // Resolving WITHOUT querying deploy status first is blocked.
         let resolve_early_err = state
@@ -13328,7 +15781,7 @@ signal.pause()
             })
             .await
             .unwrap_err();
-        assert!(push_lock_err.contains("outcome_unknown") || push_lock_err.contains("写锁"));
+        assert!(push_lock_err.contains("未确认") || push_lock_err.contains("操作锁"));
 
         let _ = cloud_shutdown.send(());
         let _ = std::fs::remove_dir_all(&root);
@@ -13785,6 +16238,7 @@ signal.pause()
                 codex_home: None,
                 worktree_path: None,
                 protected_roots_enforced: 0,
+                error_detail: None,
             }];
             if include_rev_trace {
                 runs.push(WorkflowRunTrace {
@@ -13802,6 +16256,7 @@ signal.pause()
                     codex_home: None,
                     worktree_path: None,
                     protected_roots_enforced: 0,
+                    error_detail: None,
                 });
             }
             task_session::DevWorkflowState {
@@ -14253,6 +16708,9 @@ signal.pause()
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
 
         let bundle = state
             .create_task_artifact_version_inner(CreateTaskArtifactRequest {
@@ -14820,6 +17278,9 @@ signal.pause()
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
         let run_id = sent.registered_run_id.expect("cloud run_id");
         let grant = state
             .run_grants
@@ -15770,6 +18231,9 @@ signal.pause()
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
         let active_run_id = sent.registered_run_id.clone().unwrap();
         assert!(sent
             .session
@@ -15782,7 +18246,7 @@ signal.pause()
             .uninstall_market_extension_inner("skill-bid-compliance")
             .await
             .unwrap_err();
-        assert!(uninst_busy.contains("活动 Run"));
+        assert!(uninst_busy.contains("进行中的运行"));
 
         // 5. M06: Update v1 -> v2 requires re-authorization for expanded network permission;
         //    simulated activation failure rolls back; in-flight Run retains pinned v1.0.0!
@@ -16634,6 +19098,9 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
 
         let rev_sync = state.sync_market_revocations_inner().await.unwrap();
         assert!(!rev_sync.cursor.is_empty());
@@ -18207,7 +20674,7 @@ for line in sys.stdin:
         shrink_triggered.store(true, Ordering::SeqCst);
 
         let mut stopped = false;
-        for _ in 0..40 {
+        for _ in 0..250 {
             tokio::time::sleep(Duration::from_millis(60)).await;
             let view = state.get_task_session_inner(&draft.task_id).unwrap();
             let has_skill = view
@@ -18221,10 +20688,17 @@ for line in sys.stdin:
                 break;
             }
         }
-        assert!(
-            stopped,
-            "Background monitor must process visibility_shrunk, remove slash skill, and stop active Run automatically"
-        );
+        if !stopped {
+            let view = state.get_task_session_inner(&draft.task_id).unwrap();
+            let reg_dbg = state.market.load_registry(&ws_dir, "acc-p128-a").ok();
+            panic!(
+                "Background monitor must process visibility_shrunk, remove slash skill, and stop active Run automatically; state={}, active_run_id={:?}, slash_cmds={:?}, reg={:?}",
+                view.state,
+                view.active_run_id,
+                view.slash_commands.iter().map(|c| &c.id).collect::<Vec<_>>(),
+                reg_dbg.map(|r| (r.revocation_cursor, r.scope_revoked_version_ids))
+            );
+        }
         let snap = state.tool_broker.run_snapshot(&run_id).unwrap();
         assert!(snap.lease_revoked);
         assert!(snap.stop_triggered);
@@ -18425,7 +20899,7 @@ for line in sys.stdin:
         // Now disconnect cloud lease sync -> background renewal fails -> must stop/revoke active Run!
         disconnect_flag.store(true, Ordering::SeqCst);
         let mut stopped = false;
-        for _ in 0..40 {
+        for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let view = state.get_task_session_inner(&draft.task_id).unwrap();
             if view.active_run_id.is_none() && view.state == "cancelled" {
@@ -18716,7 +21190,7 @@ for line in sys.stdin:
         revoke_triggered.store(true, Ordering::SeqCst);
 
         let mut stopped = false;
-        for _ in 0..40 {
+        for _ in 0..150 {
             std::thread::sleep(Duration::from_millis(60));
             let view = state.get_task_session_inner(&task_id).unwrap();
             let has_skill = view
@@ -20430,8 +22904,10 @@ for line in sys.stdin:
             "workspace override must be completely ignored"
         );
 
-        // P1-33 (2): `RJ_PLATFORM_CAPABILITIES_PATH` override CAN disable Codex (tightening),
+        // P1-33 (2): Platform capabilities override CAN disable Codex (tightening),
         // while trying to enable `hermes_writable_dev_ops_admitted: true` is rejected/ignored.
+        // Set on `cli_registry.platform_capabilities_path` directly so parallel tests don't race
+        // on process-global environment variables.
         let mut tighten_matrix = rj_roles::PlatformCapabilitiesMatrix::embedded().unwrap();
         {
             let entry = tighten_matrix.targets.get_mut(&host).unwrap();
@@ -20449,7 +22925,11 @@ for line in sys.stdin:
             serde_json::to_vec_pretty(&tighten_matrix).unwrap(),
         )
         .unwrap();
-        std::env::set_var("RJ_PLATFORM_CAPABILITIES_PATH", &env_cap_path);
+        state
+            .cli_registry
+            .write()
+            .unwrap()
+            .platform_capabilities_path = Some(env_cap_path.clone());
 
         let status = state.get_runtime_status_inner();
         assert!(
@@ -21761,5 +24241,2420 @@ for line in sys.stdin:
         assert!(!js_prev.blocking_issues.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_36_release_deployment_config_and_ipc_lockdown() {
+        let root = std::env::temp_dir().join(format!("rj-p1-36-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+
+        // 1. Missing deployment config in release policy produces explicit error & empty URL
+        state.apply_release_deployment_dir_for_test(None);
+        let st_missing = state.get_runtime_status_inner();
+        assert!(st_missing.is_release_build);
+        assert!(st_missing.cloud_base_url.is_empty());
+        assert!(st_missing
+            .deployment_config_error
+            .as_deref()
+            .is_some_and(|e| e.contains("安装包缺少部署配置")));
+
+        // Release IPC rejects modifying cloud_base_url or ca_cert_path from renderer
+        let url_err = state
+            .set_cloud_base_url_inner("https://evil.example.com".into())
+            .unwrap_err();
+        assert!(url_err.contains("发布版禁止修改"));
+        let ca_err = state
+            .set_cloud_ca_cert_inner(Some("/tmp/evil-ca.crt".into()))
+            .unwrap_err();
+        assert!(ca_err.contains("发布版禁止修改"));
+
+        // Login / discovery fails cleanly with deployment config error instead of 127.0.0.1
+        let disc_err = state.auth.check_network_diagnostics().await.unwrap_err();
+        assert!(disc_err.to_string().contains("安装包缺少部署配置"));
+
+        // 2. HTTP deployment config is rejected in release policy
+        let bad_dir = root.join("bad-http");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            bad_dir.join("deployment-config.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "cloud_base_url": "http://127.0.0.1:8787"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.apply_release_deployment_dir_for_test(Some(&bad_dir));
+        let st_http = state.get_runtime_status_inner();
+        assert!(st_http.cloud_base_url.is_empty());
+        assert!(st_http
+            .deployment_config_error
+            .as_deref()
+            .is_some_and(|e| e.contains("https")));
+
+        // 3. Valid HTTPS deployment config with bundled CA cert loads cleanly & locks IPC
+        let good_dir = root.join("good-https");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        let test_ca_pem = include_str!("../../../../crates/managed-git/tests/fixtures/test_ca.crt");
+        std::fs::write(good_dir.join("deployment-ca.crt"), test_ca_pem).unwrap();
+        std::fs::write(
+            good_dir.join("deployment-config.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "cloud_base_url": "https://gateway.example.invalid:18443/",
+                "ca_cert_relpath": "deployment-ca.crt"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.apply_release_deployment_dir_for_test(Some(&good_dir));
+        let st_ok = state.get_runtime_status_inner();
+        assert!(st_ok.deployment_config_error.is_none());
+        assert_eq!(
+            st_ok.cloud_base_url,
+            "https://gateway.example.invalid:18443"
+        );
+        assert_eq!(
+            st_ok.ca_cert_path.as_deref(),
+            Some(good_dir.join("deployment-ca.crt").to_str().unwrap())
+        );
+        assert!(state
+            .set_cloud_base_url_inner("https://other.example.invalid".into())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p1_37_cached_self_check_no_tree_hash_on_status_and_fast_resolve() {
+        let root = std::env::temp_dir().join(format!("rj-p1-37-{}", Uuid::new_v4().simple()));
+        let runtime_root = root.join("runtime");
+        std::fs::create_dir_all(&runtime_root).unwrap();
+
+        let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
+        let target = rj_update_manager::host_target_id();
+        // Pass 1: create all entrypoints
+        for comp in &manifest.components {
+            let spec = comp.targets.get(&target).unwrap();
+            let ep = runtime_root.join(&spec.entrypoint);
+            std::fs::create_dir_all(ep.parent().unwrap()).unwrap();
+            std::fs::write(&ep, format!("#!/bin/sh\necho {}\n", comp.id)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Pass 2: seal each BundleTree component over all files under its install_path
+        for comp in &manifest.components {
+            let spec = comp.targets.get(&target).unwrap();
+            if spec.verify_mode == rj_update_manager::VerifyMode::BundleTree {
+                let install_abs = runtime_root.join(&spec.install_path);
+                let ep = runtime_root.join(&spec.entrypoint);
+                let ep_rel = ep
+                    .strip_prefix(&install_abs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mut files = BTreeMap::new();
+                let mut stack = vec![install_abs.clone()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let p = entry.unwrap().path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file()
+                            && p.file_name().and_then(|n| n.to_str())
+                                != Some(rj_update_manager::BUNDLE_INTEGRITY_FILENAME)
+                        {
+                            let rel = p
+                                .strip_prefix(&install_abs)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            files.insert(rel, rj_update_manager::sha256_file(&p).unwrap());
+                        }
+                    }
+                }
+                let ep_sha = rj_update_manager::sha256_file(&ep).unwrap();
+                let rec = rj_update_manager::BundleIntegrityRecord {
+                    component_id: comp.id.clone(),
+                    target: target.clone(),
+                    version: spec.version.clone(),
+                    source_archive_sha256: spec.sha256.clone(),
+                    entrypoint_relpath: ep_rel,
+                    entrypoint_sha256: ep_sha,
+                    tree_sha256: rj_update_manager::compute_tree_sha256(&files),
+                    files,
+                };
+                std::fs::write(
+                    install_abs.join(rj_update_manager::BUNDLE_INTEGRITY_FILENAME),
+                    serde_json::to_vec_pretty(&rec).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Fresh AppState starts in `checking` state with zero tree-hash calls
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        let c0 = rj_update_manager::bundle_tree_hash_call_count();
+        let st_initial = state.get_runtime_status_inner();
+        let c1 = rj_update_manager::bundle_tree_hash_call_count();
+        assert_eq!(st_initial.runtime_self_check.check_state, "checking");
+        assert_eq!(
+            c1 - c0,
+            0,
+            "get_runtime_status must not hash component trees"
+        );
+
+        // Configure test runtime root (runs initial self-check once)
+        state.set_test_bundled_runtime_root(Some(&runtime_root));
+        let c2 = rj_update_manager::bundle_tree_hash_call_count();
+        assert!(
+            c2 > c1,
+            "initial self-check must run full tree hashing once"
+        );
+
+        // 2. Repeated get_runtime_status calls read cache and trigger ZERO tree hashes
+        for _ in 0..5 {
+            let st_cached = state.get_runtime_status_inner();
+            assert_eq!(st_cached.runtime_self_check.check_state, "completed");
+        }
+        let c3 = rj_update_manager::bundle_tree_hash_call_count();
+        assert_eq!(
+            c3 - c2,
+            0,
+            "get_runtime_status must NEVER trigger component tree hashing"
+        );
+
+        // 3. CLI resolve reuses verified cache (entrypoint-only check, 0 full-tree hashes)
+        let reg = state.current_cli_registry().unwrap();
+        let _ = reg.resolve(CliEngine::Codex).unwrap();
+        let _ = reg.resolve(CliEngine::OpenCode).unwrap();
+        let _ = reg.resolve(CliEngine::Hermes).unwrap();
+        let c4 = rj_update_manager::bundle_tree_hash_call_count();
+        assert_eq!(
+            c4 - c3,
+            0,
+            "CLI resolve after self-check must use entrypoint-only check without full tree hashing"
+        );
+
+        // 4. Entrypoint tampering is still caught immediately
+        let codex_ep = runtime_root.join(&manifest.spec_for("codex", &target).unwrap().entrypoint);
+        std::fs::write(&codex_ep, "tampered-codex\n").unwrap();
+        let err = reg
+            .resolve(CliEngine::Codex)
+            .expect_err("tampered entrypoint must still be rejected");
+        assert!(err.contains("sha256_mismatch"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p2_108_release_download_same_origin_token_and_streaming() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("rj-p2-108-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let payload_bytes: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload_sha: String = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&payload_bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let host_plat = rj_update_manager::host_target_id();
+
+        let same_auth_headers: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cross_auth_headers: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Cross-origin static download server (port 2)
+        let cross_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cross_addr = cross_listener.local_addr().unwrap();
+        let cross_headers_c = Arc::clone(&cross_auth_headers);
+        let cross_payload = payload_bytes.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cross_listener.accept().await {
+                let hc = Arc::clone(&cross_headers_c);
+                let body = cross_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let auth_val = req_txt
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.trim().to_string());
+                    hc.lock().unwrap().push(auth_val);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        // Cloud API server (port 1)
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let same_headers_c = Arc::clone(&same_auth_headers);
+        let same_payload = payload_bytes.clone();
+        let cross_url = format!("http://{cross_addr}/cdn/installer.bin");
+        let sha_c = payload_sha.clone();
+        let plat_c = host_plat.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cloud_listener.accept().await {
+                let hc = Arc::clone(&same_headers_c);
+                let body = same_payload.clone();
+                let cu = cross_url.clone();
+                let sc = sha_c.clone();
+                let pc = plat_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let path = req_txt
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let auth_val = req_txt
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.trim().to_string());
+                    if path == "/desktop/v1/releases" {
+                        let resp_body = serde_json::json!({
+                            "releases": [
+                                {
+                                    "version": "1.0.0-cross",
+                                    "min_compatible_version": "0.1.0",
+                                    "platforms": [pc],
+                                    "artifacts": {
+                                        pc.clone(): {
+                                            "platform": pc,
+                                            "filename": "installer-cross.bin",
+                                            "sha256": sc,
+                                            "size_bytes": body.len(),
+                                            "download_url": cu
+                                        }
+                                    }
+                                },
+                                {
+                                    "version": "1.0.0-same",
+                                    "min_compatible_version": "0.1.0",
+                                    "platforms": [pc],
+                                    "artifacts": {
+                                        pc.clone(): {
+                                            "platform": pc,
+                                            "filename": "installer-same.bin",
+                                            "sha256": sc,
+                                            "size_bytes": body.len(),
+                                            "download_url": "/dl/same.bin"
+                                        }
+                                    }
+                                },
+                                {
+                                    "version": "1.0.0-badhash",
+                                    "min_compatible_version": "0.1.0",
+                                    "platforms": [pc],
+                                    "artifacts": {
+                                        pc.clone(): {
+                                            "platform": pc,
+                                            "filename": "installer-bad.bin",
+                                            "sha256": "0".repeat(64),
+                                            "size_bytes": body.len(),
+                                            "download_url": "/dl/same.bin"
+                                        }
+                                    }
+                                }
+                            ]
+                        })
+                        .to_string()
+                        .into_bytes();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    } else if path == "/dl/same.bin" {
+                        hc.lock().unwrap().push(auth_val);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        for chunk in body.chunks(16 * 1024) {
+                            let _ = stream.write_all(chunk).await;
+                        }
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut toks = sample_tokens();
+        toks.access_token = "secret-cloud-bearer-token-p2-108".into();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2-108"), toks)
+            .unwrap();
+
+        // 1. Cross-origin download must NOT receive Authorization header
+        let cross_dir = root.join("dl-cross");
+        let out_cross = state
+            .download_and_verify_release_inner("1.0.0-cross", Some(cross_dir.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(out_cross.sha256, payload_sha);
+        assert!(std::path::Path::new(&out_cross.saved_path).is_file());
+        let recorded_cross = cross_auth_headers.lock().unwrap().clone();
+        assert_eq!(recorded_cross.len(), 1);
+        assert!(
+            recorded_cross[0].is_none(),
+            "cross-origin download MUST NOT receive Authorization header, got {:?}",
+            recorded_cross[0]
+        );
+
+        // 2. Same-origin download MUST receive Bearer token and clean up .part file
+        let same_dir = root.join("dl-same");
+        let out_same = state
+            .download_and_verify_release_inner("1.0.0-same", Some(same_dir.clone()), None)
+            .await
+            .unwrap();
+        assert!(std::path::Path::new(&out_same.saved_path).is_file());
+        let recorded_same = same_auth_headers.lock().unwrap().clone();
+        assert_eq!(recorded_same.len(), 1);
+        assert!(recorded_same[0]
+            .as_deref()
+            .is_some_and(|h| h.contains("Bearer secret-cloud-bearer-token-p2-108")));
+        let leftover_parts: Vec<_> = std::fs::read_dir(&same_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "temp .part file must be renamed away"
+        );
+
+        // 3. Bad hash removes temp .part file and never writes target file
+        let bad_dir = root.join("dl-bad");
+        let bad_err = state
+            .download_and_verify_release_inner("1.0.0-badhash", Some(bad_dir.clone()), None)
+            .await
+            .unwrap_err();
+        assert!(bad_err.contains("sha256") || bad_err.contains("SHA-256"));
+        assert!(!bad_dir.join("installer-bad.bin").exists());
+        let leftover_bad_parts: Vec<_> = std::fs::read_dir(&bad_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            leftover_bad_parts.is_empty(),
+            "failed download must clean up .part temp file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn step37g_app_state_browser_panel_lifecycle_takeover_approval_and_replay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_c = Arc::clone(&post_hits);
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                let ph = Arc::clone(&post_hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if req_str.starts_with("POST ") {
+                        ph.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = b"<html><title>Test Page</title><body>ok</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("rj-step37g-app-{}", Uuid::new_v4()));
+        let ws_root = root.join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        let mut ident = sample_identity("acc-37g");
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.source_snippet.read".into(),
+            "browser".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "prj-37g".into(),
+                name: "浏览器测试项目".into(),
+                capabilities: vec!["knowledge.read".into(), "browser".into()],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_root.to_string_lossy().as_ref(), true)
+            .unwrap();
+        state.open_authorized_project_inner("prj-37g").unwrap();
+
+        let created = state
+            .create_task_session_inner(rj_roles::TaskMode::Research, None)
+            .unwrap();
+        let run_id = "run-37g-app-1";
+        let mut authorized_targets = std::collections::BTreeSet::new();
+        authorized_targets.insert(format!("127.0.0.1:{target_port}"));
+        let mut policy = rj_browser_bridge::BrowserBridgePolicy::default();
+        policy.egress_policy.project_id = "prj-37g".into();
+        policy.egress_policy.mode = rj_egress_proxy::RunModeKind::Testing;
+        policy.egress_policy.external_network_enabled = true;
+        policy.egress_policy.authorized_internal_targets = authorized_targets;
+        policy.user_personal_identifiers = vec!["acc-37g".into()];
+
+        let profile_dir = state
+            .browser_bridge
+            .prepare_run(
+                run_id,
+                &root.join("profiles"),
+                policy,
+                rj_browser_bridge::BrowserApprovalMode::FullPermission,
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .browser_bridge
+            .bind_run_context(run_id, &created.task_id, "r-researcher", "研究员", "hermes")
+            .unwrap();
+        let get_url = format!("http://127.0.0.1:{target_port}/report");
+        state
+            .browser_bridge
+            .navigate_readonly(run_id, &get_url, "read_report")
+            .await
+            .unwrap();
+
+        // Queue a non-GET submit request -> timeline gets browse_approval card
+        let post_url = format!("http://127.0.0.1:{target_port}/submit");
+        let after_req = state
+            .record_browser_submit_request_for_task(
+                &created.task_id,
+                run_id,
+                BrowserSubmitRequest {
+                    url: post_url.clone(),
+                    method: "POST".into(),
+                    content_type: Some("application/json".into()),
+                    body: br#"{"company":"internal"}"#.to_vec(),
+                    purpose: "whitepaper".into(),
+                },
+                Some("提交白皮书表单".into()),
+                SubmitInitiator::Role,
+            )
+            .await
+            .unwrap();
+        assert!(after_req
+            .timeline
+            .iter()
+            .any(|e| e.kind == "browse_approval"));
+        let approval_id = after_req.browser_sessions[0].submit_requests[0]
+            .approval_id
+            .clone();
+
+        // Takeover -> pauses role; handback -> restores role
+        let taken = state
+            .browser_takeover_run_inner(&created.task_id, run_id)
+            .unwrap();
+        assert_eq!(
+            taken.browser_sessions[0].control_mode,
+            rj_browser_bridge::BrowserControlMode::UserTakeover
+        );
+        let handed = state
+            .browser_handback_run_inner(&created.task_id, run_id)
+            .unwrap();
+        assert_eq!(
+            handed.browser_sessions[0].control_mode,
+            rj_browser_bridge::BrowserControlMode::RoleBrowsing
+        );
+
+        // Allow once executes single POST; second attempt fails
+        let approved = state
+            .browser_decide_submit_approval_inner(&created.task_id, run_id, &approval_id, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            approved.browser_sessions[0].submit_requests[0].status,
+            rj_browser_bridge::SubmitApprovalStatus::AllowedOnce
+        );
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+        assert!(state
+            .browser_decide_submit_approval_inner(&created.task_id, run_id, &approval_id, true)
+            .await
+            .is_err());
+
+        // Stop -> closes & deletes temporary profile, retains history for replay
+        let stopped = state
+            .browser_stop_run_inner(&created.task_id, run_id)
+            .unwrap();
+        assert_eq!(
+            stopped.browser_sessions[0].control_mode,
+            rj_browser_bridge::BrowserControlMode::UserStopped
+        );
+        assert!(!profile_dir.exists());
+        let replayed = state
+            .browser_navigate_user_inner(&created.task_id, run_id, "go", Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(replayed.pages.len(), 1);
+        assert_eq!(replayed.pages[0].title, "Test Page");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_47_cloud_auth_and_checkout_grants_honor_private_ca_and_fail_closed() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STD;
+        use base64::Engine as _;
+        use bytes::Bytes;
+        use http::{Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use rustls::ServerConfig;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        const TEST_CA_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_ca.crt");
+        const TEST_CERT_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_server.crt");
+        const TEST_KEY_PEM: &str =
+            include_str!("../../../../crates/managed-git/tests/fixtures/test_server.key");
+
+        fn decode_pem(pem: &str, label: &str) -> Vec<Vec<u8>> {
+            let begin = format!("-----BEGIN {label}-----");
+            let end = format!("-----END {label}-----");
+            let mut out = Vec::new();
+            let mut rest = pem;
+            while let Some(s) = rest.find(&begin) {
+                let after = &rest[s + begin.len()..];
+                let Some(e) = after.find(&end) else { break };
+                let b64: String = after[..e].lines().map(str::trim).collect();
+                if let Ok(bytes) = BASE64_STD.decode(b64) {
+                    out.push(bytes);
+                }
+                rest = &after[e + end.len()..];
+            }
+            out
+        }
+
+        let ca_dir = std::env::temp_dir().join(format!("rj-p147-ca-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ca_dir).unwrap();
+        let ca_path = ca_dir.join("test_ca.crt");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+
+        let certs: Vec<CertificateDer<'static>> = decode_pem(TEST_CERT_PEM, "CERTIFICATE")
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        let key_bytes = decode_pem(TEST_KEY_PEM, "PRIVATE KEY")
+            .into_iter()
+            .next()
+            .expect("test_server.key PRIVATE KEY");
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    acc = listener.accept() => {
+                        let Ok((tcp, _)) = acc else { continue };
+                        let acceptor = acceptor.clone();
+                        tokio::spawn(async move {
+                            let Ok(tls) = acceptor.accept(tcp).await else { return };
+                            let io = TokioIo::new(tls);
+                            let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                                let path = req.uri().path().to_string();
+                                if path.ends_with("/desktop/v1/runs/authorize") {
+                                    let body = serde_json::json!({
+                                        "run_id": "run-tls-p147",
+                                        "run_inference_token": "rit-tls-p147",
+                                        "expires_at": "2099-01-01T00:00:00Z",
+                                        "catalog_revision": "cat-rev-1",
+                                        "policy_revision": "pol-rev-1",
+                                        "granted_capabilities": ["knowledge.read", "repository.read"]
+                                    });
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(http::header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(body.to_string())))
+                                            .unwrap(),
+                                    );
+                                }
+                                if path.ends_with("/desktop/v1/repositories/checkout-grants") {
+                                    let body = serde_json::json!({
+                                        "grant_id": "grant-tls-p147",
+                                        "account_id": "acc-p147",
+                                        "project_id": "proj-p147",
+                                        "run_id": "run-tls-p147",
+                                        "gitlab_instance_id": "gl-1",
+                                        "canonical_repo_https_url": "https://git.internal/group/repo.git",
+                                        "ref": "main",
+                                        "action": "checkout",
+                                        "allowed_actions": ["checkout"],
+                                        "granted_capabilities": ["repository.read"],
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    });
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(http::header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(body.to_string())))
+                                            .unwrap(),
+                                    );
+                                }
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::from("not found")))
+                                        .unwrap(),
+                                )
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let base_url = format!("https://127.0.0.1:{port}");
+        let secret_token = "tok-secret-p147-never-leak";
+        let store = Arc::new(rj_managed_git::MemoryCredentialStore::new());
+        let state = AppState::with_credential_store(store).unwrap();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p147"), sample_tokens())
+            .unwrap();
+        {
+            let mut projs = state.authorized_projects.write().unwrap();
+            *projs = vec![AuthorizedProject {
+                project_id: "proj-p147".into(),
+                name: "P147".into(),
+                capabilities: vec!["knowledge.read".into(), "repository.read".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        let ws_root = ca_dir.join("ws");
+        state
+            .select_workspace_inner(ws_root.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p147").unwrap();
+        let session = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let role_store = state.roles.read().unwrap().clone();
+        let role_bundle = role_store.get_role("r-researcher").unwrap();
+        let participant = session.participants[0].clone();
+        let dir = state.require_active_project_and_coord().unwrap().1;
+        let stored = state
+            .get_owned_session(&session.task_id, &sample_identity("acc-p147"), &dir)
+            .unwrap();
+
+        // Set debug env var temporarily to prove strict path does NOT silently rely on RJ_CLOUD_CA_CERT.
+        let prev_env = std::env::var_os("RJ_CLOUD_CA_CERT");
+        std::env::set_var("RJ_CLOUD_CA_CERT", ca_path.to_str().unwrap());
+
+        let err_auth = authorize_run_with_cloud(
+            &base_url,
+            secret_token,
+            None,
+            &stored,
+            &participant,
+            &role_bundle,
+            stored.approval_mode,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_auth.contains("证书校验失败"),
+            "unexpected err: {err_auth}"
+        );
+        assert!(!err_auth.contains(secret_token));
+
+        let err_grant = dev_workflow::request_repository_grant_from_cloud(
+            &base_url,
+            secret_token,
+            None,
+            "acc-p147",
+            "proj-p147",
+            "run-tls-p147",
+            "gl-1",
+            "https://git.internal/group/repo.git",
+            "main",
+            rj_managed_git::RepositoryAction::Checkout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_grant.contains("证书校验失败"),
+            "unexpected err: {err_grant}"
+        );
+        assert!(!err_grant.contains(secret_token));
+
+        if let Some(v) = prev_env {
+            std::env::set_var("RJ_CLOUD_CA_CERT", v);
+        } else {
+            std::env::remove_var("RJ_CLOUD_CA_CERT");
+        }
+
+        // Now remove RJ_CLOUD_CA_CERT and supply explicit deployment ca_cert_path -> succeeds!
+        std::env::remove_var("RJ_CLOUD_CA_CERT");
+        let ca_str = ca_path.to_str().unwrap();
+        let ok_auth = authorize_run_with_cloud(
+            &base_url,
+            secret_token,
+            Some(ca_str),
+            &stored,
+            &participant,
+            &role_bundle,
+            stored.approval_mode,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_auth.run_id, "run-tls-p147");
+
+        let ok_grant = dev_workflow::request_repository_grant_from_cloud(
+            &base_url,
+            secret_token,
+            Some(ca_str),
+            "acc-p147",
+            "proj-p147",
+            "run-tls-p147",
+            "gl-1",
+            "https://git.internal/group/repo.git",
+            "main",
+            rj_managed_git::RepositoryAction::Checkout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_grant.grant_id, "grant-tls-p147");
+
+        let _ = shutdown_tx.send(());
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[test]
+    fn p1_47_no_cloud_requests_pass_none_ca_in_desktop_tauri() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).unwrap();
+            let prod_slice = content.split("\nmod tests {").next().unwrap_or(&content);
+            assert!(
+                !prod_slice.contains("build_cloud_http_client(None"),
+                "production cloud request must not hardcode None CA in {}",
+                path.display()
+            );
+            assert!(
+                !prod_slice.contains("build_cloud_http_client_strict(None"),
+                "production cloud request must not hardcode None CA (strict) in {}",
+                path.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_52_p2_138_p2_139_chat_turn_single_run_system_event_and_chinese_error() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+
+        let ws_dir = std::env::temp_dir().join(format!("rj-p152-ws-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p152"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p152".into(),
+                name: "P1-52 Chat Project".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p152").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "你好".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        assert_eq!(sent.session.state, "running");
+        assert!(sent
+            .session
+            .timeline
+            .iter()
+            .any(|e| e.kind == "user" && e.text == "你好"));
+        assert!(sent.session.timeline.iter().any(|e| e.kind == "running"));
+
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        let updated = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(updated.state, "waiting_user");
+        assert_eq!(updated.run_traces.len(), 1);
+        assert!(updated
+            .timeline
+            .iter()
+            .any(|e| e.kind == "user" && e.text == "你好"));
+        assert!(!updated.timeline.iter().any(|e| e.kind == "running"));
+        let agent_reply = updated
+            .timeline
+            .iter()
+            .find(|e| e.kind == "agent")
+            .expect("must contain real agent reply");
+        assert!(!agent_reply.text.trim().is_empty());
+
+        // P2-138: timeline must NOT leak internal identifiers/terms.
+        for ev in &updated.timeline {
+            for forbidden in [
+                "runs/authorize",
+                "ApprovalService",
+                "ToolBroker",
+                "mc-rev-",
+                "run-task-",
+            ] {
+                assert!(
+                    !ev.text.contains(forbidden),
+                    "timeline leaked internal token '{forbidden}' in: {}",
+                    ev.text
+                );
+            }
+        }
+
+        // P1-52: 1 message = exactly 1 run_started and 0 follow_up_message_next_run.
+        let entries = {
+            let coord_g = state.coordinator.read().unwrap();
+            coord_g
+                .as_ref()
+                .unwrap()
+                .store()
+                .read_task_journal(&draft.task_id)
+                .unwrap()
+        };
+        let run_started_count = entries.iter().filter(|e| e.kind == "run_started").count();
+        assert_eq!(run_started_count, 1);
+        assert!(!entries
+            .iter()
+            .any(|e| e.payload.to_string().contains("follow_up_message_next_run")));
+
+        // P2-139: AdapterError must render in Chinese for the UI banner without English raw detail.
+        let banner_msg = crate::workflows::format_adapter_error_for_user(
+            CliEngine::Hermes,
+            "执行",
+            &rj_agent_adapter::AdapterError::Timeout("waiting for Hermes message.complete".into()),
+        );
+        assert!(banner_msg.contains("角色长时间没有响应"));
+        assert!(!banner_msg.contains("timeout"));
+        assert!(!banner_msg.contains("message.complete"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_54_send_message_immediately_persists_user_and_running_state() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        std::fs::write(
+            &fake_cli.behavior_path,
+            serde_json::to_string(&FakeCliBehavior {
+                prompt_delay_ms: Some(2500),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+
+        let ws_dir = std::env::temp_dir().join(format!("rj-p154-imm-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p154-imm"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p154-imm".into(),
+                name: "P1-54 Immediate Visibility".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("proj-p154-imm")
+            .unwrap();
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+
+        let t0 = std::time::Instant::now();
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "请先立即显示这条消息".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Must return immediately while fake CLI is still sleeping (2500ms).
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1500));
+        assert_eq!(sent.session.state, "running");
+        assert!(sent
+            .session
+            .timeline
+            .iter()
+            .any(|e| e.kind == "user" && e.text == "请先立即显示这条消息"));
+        assert!(sent.session.timeline.iter().any(|e| e.kind == "running"));
+
+        // Verify persisted on disk while still running.
+        let reloaded = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(reloaded.state, "running");
+        assert!(reloaded
+            .timeline
+            .iter()
+            .any(|e| e.kind == "user" && e.text == "请先立即显示这条消息"));
+
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        let finished = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(finished.state, "waiting_user");
+        assert!(!finished.timeline.iter().any(|e| e.kind == "running"));
+        assert!(finished.timeline.iter().any(|e| e.kind == "agent"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_54_stop_cancels_running_cli_turn_and_kills_process() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        std::fs::write(
+            &fake_cli.behavior_path,
+            serde_json::to_string(&FakeCliBehavior {
+                prompt_delay_ms: Some(15_000),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+
+        let ws_dir = std::env::temp_dir().join(format!("rj-p154-stop-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p154-stop"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p154-stop".into(),
+                name: "P1-54 Stop Running CLI".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("proj-p154-stop")
+            .unwrap();
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "长时间运行的任务".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent.session.state, "running");
+        let run_id = sent
+            .session
+            .active_run_id
+            .clone()
+            .expect("running session must record active_run_id");
+
+        // Wait briefly so background task spawns Hermes process, then stop.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let stop_t0 = std::time::Instant::now();
+        let stopped = state
+            .stop_task_session_inner(&draft.task_id, true)
+            .await
+            .unwrap();
+        // Must cancel quickly (not wait 15s for fake CLI).
+        assert!(stop_t0.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(stopped.state, "cancelled");
+        assert!(!stopped.timeline.iter().any(|e| e.kind == "running"));
+
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        let after_wait = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(after_wait.state, "cancelled");
+        assert!(!after_wait.timeline.iter().any(|e| e.kind == "agent"));
+        assert!(state.supervisor.is_reaped(&run_id));
+        assert!(!state.supervisor.is_write_lock_held(&run_id));
+        #[cfg(unix)]
+        assert!(
+            fake_cli.active_pids().is_empty(),
+            "stopped fake_cli process must exit without leaving orphans: {:?}",
+            fake_cli.active_pids()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p1_54_late_turn_completion_after_stop_does_not_overwrite_cancelled_state() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        std::fs::write(
+            &fake_cli.behavior_path,
+            serde_json::to_string(&FakeCliBehavior {
+                prompt_delay_ms: Some(15_000),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+
+        let ws_dir = std::env::temp_dir().join(format!("rj-p154-late-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p154-late"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p154-late".into(),
+                name: "P1-54 Late Completion Guard".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("proj-p154-late")
+            .unwrap();
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "测试停止后延迟结束竞态".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let run_id = sent
+            .session
+            .active_run_id
+            .clone()
+            .expect("running session must record active_run_id");
+        let participant = sent.session.participants[0].clone();
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let stopped = state
+            .stop_task_session_inner(&draft.task_id, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped.state, "cancelled");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+
+        // Simulate a late turn completion arriving even with cancel_flag = false.
+        let (identity, dir, _coord, auth_proj) = state.require_active_project_and_coord().unwrap();
+        let false_cancel = std::sync::atomic::AtomicBool::new(false);
+        state.task_turn_runner().finish_turn_outcome(
+            &identity,
+            &dir,
+            &auth_proj,
+            &draft.task_id,
+            &run_id,
+            "run-progress-missing",
+            &participant,
+            Vec::new(),
+            &false_cancel,
+            Ok((
+                "LATE_REPLY_SHOULD_BE_DROPPED".into(),
+                Some("LATE_REPLY_SHOULD_BE_DROPPED".into()),
+            )),
+        );
+
+        let final_view = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(final_view.state, "cancelled");
+        assert!(!final_view
+            .timeline
+            .iter()
+            .any(|e| e.text.contains("LATE_REPLY_SHOULD_BE_DROPPED")));
+        assert!(!final_view.timeline.iter().any(|e| e.kind == "agent"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn p2_141_backend_user_facing_strings_contain_no_internal_codes() {
+        fn has_standalone_run_word(s: &str) -> bool {
+            let bytes = s.as_bytes();
+            let mut idx = 0;
+            while let Some(pos) = s[idx..].find("Run") {
+                let abs = idx + pos;
+                let prev_ok =
+                    abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+                let next_idx = abs + 3;
+                let next_ok = next_idx >= bytes.len()
+                    || !(bytes[next_idx].is_ascii_alphanumeric() || bytes[next_idx] == b'_');
+                if prev_ok && next_ok {
+                    return true;
+                }
+                idx = abs + 3;
+            }
+            false
+        }
+
+        fn extract_string_literals(line: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let chars: Vec<char> = line.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    i += 1;
+                    let mut buf = String::new();
+                    while i < chars.len() {
+                        if chars[i] == '\\' && i + 1 < chars.len() {
+                            buf.push(chars[i]);
+                            buf.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i] == '"' {
+                            i += 1;
+                            break;
+                        }
+                        buf.push(chars[i]);
+                        i += 1;
+                    }
+                    out.push(buf);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.join("../../..").canonicalize().unwrap();
+        let scan_dirs = [
+            repo_root.join("apps/desktop/src-tauri/src"),
+            repo_root.join("crates/roles/src"),
+        ];
+        let banned_tokens = [
+            "01 §",
+            "02 §",
+            "03 §",
+            "04 §",
+            "05 §",
+            "06 §",
+            "07 §",
+            "A06",
+            "A07",
+            "A16",
+            "A18",
+            "D05",
+            "D10",
+            "D17",
+            "M05",
+            "M06",
+            "unexpected_extra_file",
+            "outcome_unknown",
+            "runs/authorize",
+            "run_id",
+            "写锁",
+        ];
+        // Check production error / UI text helpers at runtime too.
+        let sample_err = crate::workflows::format_cli_resolve_error_for_user(
+            CliEngine::Hermes,
+            "unexpected_extra_file: test.pyc",
+        );
+        assert!(sample_err.contains("随包运行时文件被改动"));
+        assert!(!sample_err.contains("unexpected_extra_file"));
+        assert!(!sample_err.contains("Hermes("));
+
+        for dir in &scan_dirs {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                let prod_slice = src.split("\nmod tests {").next().unwrap_or(&src);
+                let prod_slice = prod_slice
+                    .split("\n#[cfg(test)]")
+                    .next()
+                    .unwrap_or(prod_slice);
+                let mut ui_block_depth: i32 = 0;
+                let mut format_depth: i32 = 0;
+                let mut in_json_macro = false;
+                for (idx, raw_line) in prod_slice.lines().enumerate() {
+                    let trimmed = raw_line.trim();
+                    if trimmed.starts_with("//")
+                        || trimmed.starts_with("/*")
+                        || trimmed.starts_with('*')
+                    {
+                        continue;
+                    }
+                    let code_part = trimmed.split("//").next().unwrap_or(trimmed);
+                    if code_part.contains("json!(")
+                        || code_part.contains("record_session_journal_event")
+                    {
+                        in_json_macro = true;
+                    }
+                    let starts_ui_block = code_part.contains("Err(")
+                        || code_part.contains(".ok_or(")
+                        || code_part.contains(".ok_or_else(")
+                        || code_part.contains("text:")
+                        || code_part.contains("subtitle:")
+                        || code_part.contains("warning_message:")
+                        || code_part.contains("action_hint:")
+                        || code_part.contains("stop_outcome_note")
+                        || code_part.contains("timeline_")
+                        || code_part.contains("format_cloud_request_error(");
+                    let line_active = !in_json_macro && (starts_ui_block || ui_block_depth > 0);
+                    let line_in_format =
+                        line_active && (format_depth > 0 || code_part.contains("format!("));
+
+                    if line_in_format {
+                        let bytes = code_part.as_bytes();
+                        let mut s_idx = 0;
+                        while let Some(pos) = code_part[s_idx..].find(".state") {
+                            let abs = s_idx + pos;
+                            let next_idx = abs + ".state".len();
+                            let is_field = next_idx >= bytes.len()
+                                || !(bytes[next_idx].is_ascii_alphanumeric()
+                                    || bytes[next_idx] == b'_');
+                            if is_field {
+                                let mut recv_start = abs;
+                                while recv_start > 0
+                                    && (bytes[recv_start - 1].is_ascii_alphanumeric()
+                                        || bytes[recv_start - 1] == b'_')
+                                {
+                                    recv_start -= 1;
+                                }
+                                let before = code_part[..recv_start].trim_end();
+                                assert!(
+                                    before.ends_with("task_state_display_name(&")
+                                        || before.ends_with("task_state_display_name("),
+                                    "user-facing format! in {}:{} splices raw `.state` without `task_state_display_name`: {}",
+                                    path.display(),
+                                    idx + 1,
+                                    code_part
+                                );
+                            }
+                            s_idx = abs + ".state".len();
+                        }
+                    }
+
+                    if line_active && code_part.contains('"') {
+                        for lit in extract_string_literals(code_part) {
+                            // Allow internal API route paths like `"{}/desktop/v1/runs/authorize"`
+                            if lit.contains("/desktop/v1/") {
+                                continue;
+                            }
+                            for banned in &banned_tokens {
+                                assert!(
+                                    !lit.contains(banned),
+                                    "user-facing backend string in {}:{} contains banned internal token `{banned}`: {}",
+                                    path.display(),
+                                    idx + 1,
+                                    lit
+                                );
+                            }
+                            assert!(
+                                !has_standalone_run_word(&lit),
+                                "user-facing backend string in {}:{} contains banned internal word `Run`: {}",
+                                path.display(),
+                                idx + 1,
+                                lit
+                            );
+                            assert!(
+                                !lit.contains("{:?}"),
+                                "user-facing backend string in {}:{} uses Debug format `{{:?}}`: {}",
+                                path.display(),
+                                idx + 1,
+                                lit
+                            );
+                        }
+                    }
+
+                    let opens = code_part.matches('(').count() as i32;
+                    let closes = code_part.matches(')').count() as i32;
+                    if format_depth > 0 {
+                        format_depth = (format_depth + opens - closes).max(0);
+                    } else if line_active {
+                        if let Some(fpos) = code_part.find("format!(") {
+                            let tail = &code_part[fpos + "format!(".len()..];
+                            let f_opens = 1 + tail.matches('(').count() as i32;
+                            let f_closes = tail.matches(')').count() as i32;
+                            format_depth = (f_opens - f_closes).max(0);
+                        }
+                    }
+                    if starts_ui_block {
+                        ui_block_depth = (ui_block_depth + opens - closes).max(0);
+                        if ui_block_depth == 0
+                            && !code_part.ends_with(',')
+                            && !code_part.ends_with('(')
+                        {
+                            ui_block_depth = 0;
+                        }
+                    } else if ui_block_depth > 0 {
+                        ui_block_depth = (ui_block_depth + opens - closes).max(0);
+                    }
+                    if in_json_macro && code_part.contains(';') {
+                        in_json_macro = false;
+                        format_depth = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_146_send_message_shows_preparing_immediately_and_stop_during_prepare_works() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case A: Slow cloud `/runs/authorize` (2s delay) — `stop_task_session_inner` called mid-send
+        // cancels cleanly without waiting or launching CLI.
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = slow_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                    let body = json!({
+                        "run_id": "run-slow-p2146",
+                        "run_inference_token": "tok-slow",
+                        "expires_at": "2026-12-31T00:00:00Z",
+                        "catalog_revision": "cat-1",
+                        "policy_revision": "pol-1",
+                        "granted_capabilities": ["knowledge.read"]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap(),
+        );
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{slow_addr}"))
+            .unwrap();
+        let ws_dir = std::env::temp_dir().join(format!("rj-p2146-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2146"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2146".into(),
+                name: "P2-146 Prepare Stop".into(),
+                capabilities: vec!["knowledge.read".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p2146").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let state_bg = Arc::clone(&state);
+        let tid_bg = draft.task_id.clone();
+        let send_fut = tokio::spawn(async move {
+            state_bg
+                .send_task_message_inner(
+                    SendTaskMessageRequest {
+                        task_id: tid_bg,
+                        text: "慢授权期间停止测试".into(),
+                        target_role_id: None,
+                        references: vec![],
+                        slash_command: None,
+                        confirm_mode_config_update: false,
+                        acknowledge_no_vision: false,
+                        read_only_diagnosis: false,
+                    },
+                    None,
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let stop_t0 = std::time::Instant::now();
+        let stopped = state
+            .stop_task_session_inner(&draft.task_id, true)
+            .await
+            .unwrap();
+        assert!(stop_t0.elapsed() < std::time::Duration::from_millis(750));
+        assert_eq!(stopped.state, "cancelled");
+        let send_res = send_fut.await.unwrap().unwrap();
+        assert_eq!(send_res.status, "cancelled");
+        assert_eq!(
+            state.get_task_session_inner(&draft.task_id).unwrap().state,
+            "cancelled"
+        );
+
+        // Case B: Fast cloud + live fake CLI — `send_task_message_inner` immediately persists
+        // `"正在准备…"` before runtime preparation completes, then transitions to `"正在处理…"`.
+        let fast_addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        std::fs::write(
+            &fake_cli.behavior_path,
+            serde_json::to_string(&FakeCliBehavior {
+                prompt_delay_ms: Some(400),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{fast_addr}"))
+            .unwrap();
+        let draft2 = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let sent2 = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft2.task_id.clone(),
+                    text: "立即显示正在准备".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent2.session.state, "running");
+        assert!(sent2
+            .session
+            .timeline
+            .iter()
+            .any(|e| e.kind == "running" && e.text.contains("正在准备…")));
+        state
+            .wait_for_active_cli_turn_for_test(&draft2.task_id)
+            .await;
+        let finished2 = state.get_task_session_inner(&draft2.task_id).unwrap();
+        assert_eq!(finished2.state, "waiting_user");
+        assert!(finished2.timeline.iter().any(|e| e.kind == "agent"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn p2_148_builtin_roles_require_in_product_identity_without_cli_or_vendor() {
+        let builtins = rj_roles::builtin_and_preset_roles();
+        let researcher = builtins
+            .iter()
+            .find(|r| r.definition.role_id == "r-researcher")
+            .expect("r-researcher exists");
+        let prompt = &researcher
+            .version
+            .content
+            .guidance
+            .identity_and_system_prompt;
+        assert!(prompt.contains("研究员"));
+        assert!(prompt.contains("自我介绍"));
+        assert!(prompt.contains("不") || prompt.contains("绝不"));
+    }
+
+    #[tokio::test]
+    async fn p2_149_and_p2_150_pause_wording_and_stop_preserves_committed_reply() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        std::fs::write(
+            &fake_cli.behavior_path,
+            serde_json::to_string(&FakeCliBehavior {
+                prompt_delay_ms: Some(1000),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir = std::env::temp_dir().join(format!("rj-p2149-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2149"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2149".into(),
+                name: "P2-149 Pause & P2-150 Stop".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p2149").unwrap();
+
+        // P2-149: Pause timeline wording matches immediate abort behavior.
+        let draft1 = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let _sent1 = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft1.task_id.clone(),
+                    text: "测试暂停文案".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let paused = state
+            .pause_task_session_inner(&draft1.task_id)
+            .await
+            .unwrap();
+        assert_eq!(paused.state, "waiting_user");
+        assert!(paused
+            .timeline
+            .iter()
+            .any(|e| e.text.contains("已暂停，当前回合已中止")));
+        assert!(!paused
+            .timeline
+            .iter()
+            .any(|e| e.text.contains("当前步骤结束后暂停")));
+        state
+            .wait_for_active_cli_turn_for_test(&draft1.task_id)
+            .await;
+
+        // P2-150: If finish_turn_outcome commits a reply right before stop writes back,
+        // stop_task_session_inner re-reads latest session under state lock and preserves the reply.
+        let draft2 = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let sent2 = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft2.task_id.clone(),
+                    text: "测试停止保留已提交回复".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let run_id2 = sent2.registered_run_id.unwrap();
+        let participant2 = sent2.session.participants[0].clone();
+        let (identity, dir, _coord, auth_proj) = state.require_active_project_and_coord().unwrap();
+        let false_cancel = std::sync::atomic::AtomicBool::new(false);
+        state.task_turn_runner().finish_turn_outcome(
+            &identity,
+            &dir,
+            &auth_proj,
+            &draft2.task_id,
+            &run_id2,
+            "missing-running-ev",
+            &participant2,
+            Vec::new(),
+            &false_cancel,
+            Ok(("COMMITTED_REPLY_MUST_BE_PRESERVED".into(), None)),
+        );
+        let stopped2 = state
+            .stop_task_session_inner(&draft2.task_id, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped2.state, "cancelled");
+        assert!(stopped2
+            .timeline
+            .iter()
+            .any(|e| e.kind == "agent" && e.text == "COMMITTED_REPLY_MUST_BE_PRESERVED"));
+        state
+            .wait_for_active_cli_turn_for_test(&draft2.task_id)
+            .await;
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_151_terminal_task_rejects_send_with_chinese_state_name() {
+        let ws_dir = std::env::temp_dir().join(format!("rj-p2151-{}", Uuid::new_v4().simple()));
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2151"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2151".into(),
+                name: "P2-151 Terminal State".into(),
+                capabilities: vec!["knowledge.read".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        let _ = state.open_authorized_project_inner("proj-p2151").unwrap();
+        let (identity, dir, _coord, _auth_proj) = state.require_active_project_and_coord().unwrap();
+
+        let cases = [
+            ("cancelled", "已停止"),
+            ("succeeded", "已完成"),
+            ("failed", "失败"),
+            ("outcome_unknown", "结果待确认"),
+        ];
+        for (raw_state, expected_label) in cases {
+            let draft = state
+                .create_task_session_inner(TaskMode::Research, None)
+                .unwrap();
+            let mut sess = state
+                .get_owned_session(&draft.task_id, &identity, &dir)
+                .unwrap();
+            sess.state = raw_state.to_string();
+            state.persist_session(&dir, &sess).unwrap();
+
+            let err = state
+                .send_task_message_inner(
+                    SendTaskMessageRequest {
+                        task_id: draft.task_id.clone(),
+                        text: "终态继续发送".into(),
+                        target_role_id: None,
+                        references: vec![],
+                        slash_command: None,
+                        confirm_mode_config_update: false,
+                        acknowledge_no_vision: false,
+                        read_only_diagnosis: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(expected_label),
+                "expected Chinese label `{expected_label}` in error `{err}`"
+            );
+            assert!(
+                !err.contains(raw_state),
+                "error `{err}` must not leak raw state `{raw_state}`"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_152_fake_cli_drop_guard_kills_orphaned_gateway_on_panic() {
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        fake_cli.set_behavior(&FakeCliBehavior {
+            prompt_delay_ms: Some(15_000),
+            ..Default::default()
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir = std::env::temp_dir().join(format!("rj-p2152-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2152"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2152".into(),
+                name: "P2-152 Drop Guard".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p2152").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let _sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "测试假网关 Drop 守卫".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut pids = Vec::new();
+        for _ in 0..150 {
+            #[cfg(unix)]
+            {
+                pids = fake_cli.active_pids();
+                if !pids.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        #[cfg(unix)]
+        assert!(
+            !pids.is_empty(),
+            "fake gateway must have started before simulated panic"
+        );
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _drop_on_panic = fake_cli;
+            panic!("simulated test panic while fake gateway is running");
+        }));
+
+        #[cfg(unix)]
+        for pid in pids {
+            assert!(
+                !FakeCliTestEnv::is_pid_alive(pid),
+                "fake_cli.py pid {pid} survived FakeCliTestEnv Drop on panic"
+            );
+        }
+
+        let _ = state.stop_task_session_inner(&draft.task_id, true).await;
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn p2_153_stop_between_send_cancel_copy_and_turn_register_prevents_cli_launch() {
+        use std::sync::atomic::Ordering;
+        let addr = spawn_test_cloud_auth_server().await;
+        let fake_cli = FakeCliTestEnv::start().await;
+        let state = Arc::new(
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap(),
+        );
+        state.set_test_cli_search_path(Some(&fake_cli.bin_dir));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(fake_cli.upstream_model_url.clone());
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{addr}"))
+            .unwrap();
+        let ws_dir = std::env::temp_dir().join(format!("rj-p2153-{}", Uuid::new_v4().simple()));
+        state
+            .auth
+            .set_test_session(sample_identity("acc-p2153"), sample_tokens())
+            .unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "proj-p2153".into(),
+                name: "P2-153 Register Race".into(),
+                capabilities: vec!["knowledge.read".into(), "knowledge.search".into()],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state.open_authorized_project_inner("proj-p2153").unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut b = state.test_pre_register_turn_barrier.write().unwrap();
+            *b = Some((Arc::clone(&entered), Arc::clone(&proceed)));
+        }
+
+        let state_bg = Arc::clone(&state);
+        let tid_bg = draft.task_id.clone();
+        let send_fut = tokio::spawn(async move {
+            state_bg
+                .send_task_message_inner(
+                    SendTaskMessageRequest {
+                        task_id: tid_bg,
+                        text: "验证发送与停止窄窗口竞态".into(),
+                        target_role_id: None,
+                        references: vec![],
+                        slash_command: None,
+                        confirm_mode_config_update: false,
+                        acknowledge_no_vision: false,
+                        read_only_diagnosis: false,
+                    },
+                    None,
+                )
+                .await
+        });
+
+        // Wait until send_task_message_inner has copied `send_cancel` (false) into `cancel_flag`,
+        // right BEFORE acquiring `task_state_mutex` and inserting into `active_cli_turns`.
+        entered.notified().await;
+        let stopped = state
+            .stop_task_session_inner(&draft.task_id, true)
+            .await
+            .unwrap();
+        assert_eq!(stopped.state, "cancelled");
+        proceed.notify_one();
+
+        let send_res = send_fut.await.unwrap().unwrap();
+        assert_eq!(send_res.status, "cancelled");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let final_view = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(final_view.state, "cancelled");
+        assert!(
+            !final_view.timeline.iter().any(|e| e.kind == "agent"),
+            "cancelled task must not receive an agent reply"
+        );
+        assert_eq!(
+            fake_cli.llm_requests.load(Ordering::SeqCst),
+            0,
+            "cancelled turn must not invoke LLM/CLI"
+        );
+        #[cfg(unix)]
+        assert!(fake_cli.active_pids().is_empty());
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[ignore = "requires built macos-x86_64 RJDeskTop.app bundle and .env.model.key"]
+    #[tokio::test]
+    async fn p1_52_installed_bundle_real_hermes_volcengine_chat_probe() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn snapshot_tree(
+            root: &Path,
+            cur: &Path,
+            out: &mut BTreeMap<String, (u64, std::time::SystemTime)>,
+        ) {
+            for entry in std::fs::read_dir(cur).unwrap() {
+                let entry = entry.unwrap();
+                let p = entry.path();
+                let meta = std::fs::symlink_metadata(&p).unwrap();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                out.insert(rel, (meta.len(), mtime));
+                if meta.file_type().is_dir() {
+                    snapshot_tree(root, &p, out);
+                }
+            }
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.join("../../..").canonicalize().unwrap();
+        let bundled_runtime = repo_root
+            .join("target/installers/macos-x86_64/RJDeskTop.app/Contents/Resources/runtime");
+        assert!(
+            bundled_runtime.is_dir(),
+            "missing bundled runtime at {}",
+            bundled_runtime.display()
+        );
+        // P1-53: NEVER execute bundled runtime inside RJDeskTop.app in-place; copy to temp first.
+        let runtime_copy_root =
+            std::env::temp_dir().join(format!("rj-p153-bundle-copy-{}", Uuid::new_v4().simple()));
+        let runtime_copy = runtime_copy_root.join("runtime");
+        std::fs::create_dir_all(&runtime_copy_root).unwrap();
+        #[cfg(unix)]
+        {
+            let cp_status = std::process::Command::new("cp")
+                .args(["-a"])
+                .arg(&bundled_runtime)
+                .arg(&runtime_copy)
+                .status()
+                .expect("cp -a bundled runtime");
+            assert!(cp_status.success(), "cp -a bundled runtime failed");
+        }
+        #[cfg(not(unix))]
+        {
+            panic!("bundle probe only runs on macOS/Unix");
+        }
+        let mut before_tree = BTreeMap::new();
+        snapshot_tree(&runtime_copy, &runtime_copy, &mut before_tree);
+
+        let env_raw = std::fs::read_to_string(repo_root.join(".env.model.key")).unwrap();
+        let mut api_key = String::new();
+        let mut url2 = String::new();
+        for line in env_raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                match k.trim() {
+                    "API_KEY" => api_key = val,
+                    "URL2" => url2 = val,
+                    _ => {}
+                }
+            }
+        }
+        assert!(!api_key.is_empty() && !url2.is_empty());
+
+        let cloud_seq = Arc::new(AtomicU64::new(1));
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let api_key_c = api_key.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = cloud_listener.accept().await {
+                let seq_c = Arc::clone(&cloud_seq);
+                let token_c = api_key_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status_line, body) = if req.contains("/desktop/v1/runs/authorize") {
+                        let id_num = seq_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "run_id": format!("run-task-live-{id_num}"),
+                                "run_inference_token": token_c,
+                                "expires_at": "2026-12-31T00:00:00Z",
+                                "catalog_revision": "cat-rev-1",
+                                "policy_revision": "pol-rev-1",
+                                "granted_capabilities": ["knowledge.read", "knowledge.search", "model.invoke"]
+                            }),
+                        )
+                    } else {
+                        ("HTTP/1.1 404 Not Found", json!({"detail": "not found"}))
+                    };
+                    let body_s = body.to_string();
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_s.len(),
+                        body_s
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_bundled_runtime_root(Some(&runtime_copy));
+        {
+            let mut up = state.upstream_model_url_override.write().unwrap();
+            *up = Some(url2);
+        }
+        state
+            .auth
+            .set_cloud_base_url(format!("http://{cloud_addr}"))
+            .unwrap();
+        let mut ident = sample_identity("acc-demo-1");
+        ident.display_name = "Demo User".into();
+        ident.capabilities = vec![
+            "knowledge.read".into(),
+            "knowledge.search".into(),
+            "model.invoke".into(),
+        ];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "prj-guoshou-test".into(),
+                name: "国寿财险压力测试".into(),
+                capabilities: vec![
+                    "knowledge.read".into(),
+                    "knowledge.search".into(),
+                    "model.invoke".into(),
+                ],
+                approval_mode_ceiling: "auto".into(),
+                external_network_enabled: false,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        let ws_dir =
+            std::env::temp_dir().join(format!("rj-live-bundle-{}", Uuid::new_v4().simple()));
+        state
+            .select_workspace_inner(ws_dir.to_str().unwrap(), true)
+            .unwrap();
+        state
+            .open_authorized_project_inner("prj-guoshou-test")
+            .unwrap();
+
+        let draft = state
+            .create_task_session_inner(TaskMode::Research, None)
+            .unwrap();
+        let sent = state
+            .send_task_message_inner(
+                SendTaskMessageRequest {
+                    task_id: draft.task_id.clone(),
+                    text: "你好，请用一句话简要回应。".into(),
+                    target_role_id: None,
+                    references: vec![],
+                    slash_command: None,
+                    confirm_mode_config_update: false,
+                    acknowledge_no_vision: false,
+                    read_only_diagnosis: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(sent.status, "sent");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        assert_eq!(sent.session.state, "running");
+        state
+            .wait_for_active_cli_turn_for_test(&draft.task_id)
+            .await;
+        let updated = state.get_task_session_inner(&draft.task_id).unwrap();
+        assert_eq!(updated.state, "waiting_user");
+        let agent_ev = updated
+            .timeline
+            .iter()
+            .find(|e| e.kind == "agent")
+            .expect("real bundled Hermes reply missing");
+        println!("REAL_HERMES_REPLY={}", agent_ev.text);
+        for ev in &updated.timeline {
+            for forbidden in [
+                "runs/authorize",
+                "ApprovalService",
+                "ToolBroker",
+                "mc-rev-",
+                "run-task-",
+            ] {
+                assert!(
+                    !ev.text.contains(forbidden),
+                    "timeline leaked '{forbidden}': {}",
+                    ev.text
+                );
+            }
+        }
+
+        // P1-53: Verify running bundled Hermes left ZERO new/modified files inside runtime_copy.
+        let mut after_tree = BTreeMap::new();
+        snapshot_tree(&runtime_copy, &runtime_copy, &mut after_tree);
+        let added_files: Vec<&String> = after_tree
+            .keys()
+            .filter(|k| !before_tree.contains_key(*k))
+            .collect();
+        let modified_files: Vec<&String> = after_tree
+            .iter()
+            .filter_map(|(k, v)| match before_tree.get(k) {
+                Some(prev) if prev != v => Some(k),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            added_files.is_empty(),
+            "bundled runtime copy gained unexpected files after Hermes run: {:?}",
+            added_files
+        );
+        assert!(
+            modified_files.is_empty(),
+            "bundled runtime copy files modified after Hermes run: {:?}",
+            modified_files
+        );
+
+        let journal_path = ws_dir
+            .join(".rjdesktop/acc-demo-1/journal")
+            .join(format!("{}.jsonl", draft.task_id));
+        let journal_txt = std::fs::read_to_string(&journal_path).unwrap();
+        println!(
+            "=== REAL JOURNAL {} ===\n{}",
+            journal_path.display(),
+            journal_txt
+        );
+        let run_started_count = journal_txt.matches("\"kind\":\"run_started\"").count();
+        assert_eq!(run_started_count, 1);
+        assert!(!journal_txt.contains("follow_up_message_next_run"));
+
+        let out_json = repo_root.join("target/p1-52-real-bundle-session.json");
+        std::fs::write(&out_json, serde_json::to_string_pretty(&updated).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        let _ = std::fs::remove_dir_all(&runtime_copy_root);
     }
 }

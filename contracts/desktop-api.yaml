@@ -71,6 +71,8 @@ components:
           type: string
         display_name:
           type: string
+        is_admin:
+          type: boolean
         capabilities:
           type: array
           items:
@@ -239,6 +241,10 @@ components:
         limit:
           type: integer
           default: 10
+        cursor:
+          type: string
+          nullable: true
+          description: Opaque keyset pagination cursor returned by a previous search response (next_cursor).
 
     KnowledgeSnippetRequest:
       type: object
@@ -492,6 +498,97 @@ components:
           type: string
         version:
           type: string
+    UsageMonthByModelItem:
+      type: object
+      required: [model_id, provider_name, input_tokens, output_tokens, total_tokens]
+      properties:
+        model_id:
+          type: string
+        provider_name:
+          type: string
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+    UsageMonthByProjectItem:
+      type: object
+      required: [project_id, project_name, total_tokens]
+      properties:
+        project_id:
+          type: string
+        project_name:
+          type: string
+        total_tokens:
+          type: integer
+    UsageUserSummary:
+      type: object
+      required:
+        - account_id
+        - employee_no
+        - display_name
+        - status
+        - today_tokens
+        - week_tokens
+        - month_tokens
+        - total_tokens
+        - month_runs
+        - month_by_model
+        - month_by_project
+      properties:
+        account_id:
+          type: string
+        employee_no:
+          type: string
+        display_name:
+          type: string
+        status:
+          type: string
+        today_tokens:
+          type: integer
+        week_tokens:
+          type: integer
+        month_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        month_runs:
+          type: integer
+        month_by_model:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageMonthByModelItem"
+        month_by_project:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageMonthByProjectItem"
+    UsageSummaryResponse:
+      type: object
+      required: [timezone, week_starts_on, project_id, totals, users]
+      properties:
+        timezone:
+          type: string
+        week_starts_on:
+          type: string
+        project_id:
+          type: string
+        totals:
+          type: object
+          required: [today_tokens, week_tokens, month_tokens, total_tokens]
+          properties:
+            today_tokens:
+              type: integer
+            week_tokens:
+              type: integer
+            month_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageUserSummary"
 
 paths:
   /desktop/v1/bootstrap:
@@ -634,7 +731,36 @@ paths:
                 properties:
                   hits:
                     type: array
-                    items: { type: object, additionalProperties: true }
+                    items:
+                      type: object
+                      additionalProperties: true
+                      properties:
+                        layer:
+                          type: string
+                          enum: [project, product]
+                          description: Snapshot layer owning this evidence (project or shared product).
+                        product_index_id:
+                          type: string
+                          nullable: true
+                          description: Referenced shared product index ID when layer is product.
+                        module_dir:
+                          type: string
+                          description: Matched product module directory relative to repo root (empty when repo root).
+                  next_cursor:
+                    type: string
+                    nullable: true
+                  has_more:
+                    type: boolean
+                  total_hits:
+                    type: integer
+                  total_is_approx:
+                    type: boolean
+                  type_counts:
+                    type: object
+                    additionalProperties:
+                      type: integer
+                  overview_grouped:
+                    type: boolean
 
   /desktop/v1/knowledge/snippets:
     post:
@@ -1303,3 +1429,37 @@ paths:
       responses:
         "200":
           description: Visibility decision recorded
+
+  /desktop/v1/usage/me:
+    get:
+      summary: Current authenticated user's own token usage summary (counts only, filtered by token account_id)
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Personal token usage summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageSummaryResponse"
+        "403":
+          description: Project not authorized for this account
+
+  /desktop/v1/usage/me/export.csv:
+    get:
+      summary: Export current authenticated user's own token usage summary as CSV
+      parameters:
+        - name: project_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: UTF-8 CSV containing only the authenticated user's token counts
+          content:
+            text/csv:
+              schema:
+                type: string
+        "403":
+          description: Project not authorized for this account

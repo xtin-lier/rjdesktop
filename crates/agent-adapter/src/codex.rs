@@ -782,13 +782,17 @@ impl AgentAdapter for CodexAdapter {
     fn probe(&self) -> AdapterFuture<'_, ProbeInfo> {
         let bin = self.default_binary.clone();
         Box::pin(async move {
-            let output =
-                tokio::task::spawn_blocking(move || Command::new(&bin).arg("--version").output())
-                    .await
-                    .map_err(|e| AdapterError::ProbeFailed(format!("join error: {e}")))?
-                    .map_err(|e| {
-                        AdapterError::ProbeFailed(format!("failed to invoke codex: {e}"))
-                    })?;
+            let output = tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+                Command::new(&bin)
+                    .arg("--version")
+                    .env("PYTHONDONTWRITEBYTECODE", "1")
+                    .output()
+            })
+            .await
+            .map_err(|e| AdapterError::ProbeFailed(format!("join error: {e}")))?
+            .map_err(|e| AdapterError::ProbeFailed(format!("failed to invoke codex: {e}")))?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);

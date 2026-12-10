@@ -659,6 +659,17 @@ pub struct CapabilityDecision {
     pub blocked_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompatibilityReasonCode {
+    IncompatibleCli,
+    StageCBlocked,
+    HermesOpsUnsupported,
+    OsSandboxRequiredUnverified,
+    WritableDevOpsUnadmitted,
+    RoleNotFound,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EffectiveRoleCapabilities {
     pub role_id: String,
@@ -667,6 +678,8 @@ pub struct EffectiveRoleCapabilities {
     pub mode: TaskMode,
     pub compatible: bool,
     pub incompatibility_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatibility_codes: Vec<IncompatibilityReasonCode>,
     pub capability_decisions: Vec<CapabilityDecision>,
     pub granted_capabilities: BTreeSet<String>,
     pub effective_shell: RoleShellPolicy,

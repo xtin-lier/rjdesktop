@@ -551,6 +551,9 @@ impl LocalKnowledgeStore {
                     .as_ref()
                     .map(|s| s.knowledge_snapshot_id.clone())
                     .unwrap_or_else(|| format!("ks-{}-links", entry.project_id)),
+                product_index_id: None,
+                module_dir: None,
+                layer: Some("project".into()),
                 evidence_type: EvidenceType::ControlledLink,
                 title: format!("受控链接：{}", entry.final_url),
                 source: format!("ToolBroker 受控抓取 · HTTP {}", entry.status),

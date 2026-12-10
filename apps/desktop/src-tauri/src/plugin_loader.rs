@@ -1278,9 +1278,9 @@ fn build_readonly_data_view(
                     columns: vec!["状态".into(), "说明".into()],
                     rows: vec![vec![
                         "不可用".into(),
-                        "知识概览仍受 01 §7 实时授权与配额约束，失联或无权限时不提供".into(),
+                        "知识概览受实时授权与配额约束，失联或无权限时不提供".into(),
                     ]],
-                    notice: Some("知识读取权限与服务端实时授权实时复核（P4）".into()),
+                    notice: Some("知识读取权限与服务端实时授权联动复核".into()),
                 };
             }
             let ov = ctx
@@ -1290,7 +1290,7 @@ fn build_readonly_data_view(
                     knowledge_count: 0,
                     controlled_link_count: 0,
                     daily_quota_remaining: None,
-                    note: "仅汇总计数（不绕过 01 §7 快照与 30 天覆盖账本）".into(),
+                    note: "仅汇总计数（受项目快照与 30 天配额账本约束）".into(),
                 });
             PluginDataViewTable {
                 view_id: view_id.to_string(),
@@ -1308,7 +1308,7 @@ fn build_readonly_data_view(
                         .unwrap_or_else(|| "按云端策略".into()),
                     ov.note,
                 ]],
-                notice: Some("遵循 01 §7 授权与配额限制".into()),
+                notice: Some("遵循项目授权与配额限制".into()),
             }
         }
         _ => PluginDataViewTable {
@@ -1427,8 +1427,7 @@ pub fn render_declarative_plugin_panel(
             paused_reason,
             last_verified_at: last_verified_at_str,
             expires_in_seconds: Some(0),
-            isolation_note:
-                "纯声明式沙箱：无子进程、无工具注册、不进入 CLI/模型上下文（05 §2 P1-P8）".into(),
+            isolation_note: "纯声明式沙箱：无子进程、无工具注册、不进入执行引擎或模型上下文".into(),
             compatibility: compat_view,
             theme: None,
             sections: vec![],
@@ -1601,8 +1600,7 @@ pub fn render_declarative_plugin_panel(
         paused_reason: None,
         last_verified_at: last_verified_at_str,
         expires_in_seconds,
-        isolation_note: "纯声明式沙箱：无子进程、无工具注册、不进入 CLI/模型上下文（05 §2 P1-P8）"
-            .into(),
+        isolation_note: "纯声明式沙箱：无子进程、无工具注册、不进入执行引擎或模型上下文".into(),
         compatibility: compat_view,
         theme,
         sections,

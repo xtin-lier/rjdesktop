@@ -1,6 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { PluginPanelHost } from "./PluginPanelHost";
+import {
+  Button,
+  Drawer,
+  Field,
+  Icon,
+  Input,
+  Modal,
+  Notice,
+  Pill,
+  Section,
+  SegmentedControl,
+  Select,
+  Stepper,
+  Tag,
+} from "./ui";
 
 interface AuthorizedProjectInfo {
   project_id: string;
@@ -206,13 +221,44 @@ interface MarketWorkspaceProps {
   setErrorMsg: (msg: string | null) => void;
 }
 
-const CATEGORY_OPTIONS: { id: string; label: string }[] = [
-  { id: "", label: "全部类别" },
-  { id: "skill", label: "Skill" },
-  { id: "mcp", label: "MCP" },
-  { id: "plugin", label: "插件" },
-  { id: "role", label: "角色" },
-  { id: "workflow_template", label: "工作流模板" },
+const CATEGORY_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "全部" },
+  { value: "role", label: "角色" },
+  { value: "workflow_template", label: "工作流模板" },
+  { value: "skill", label: "Skill" },
+  { value: "mcp", label: "MCP" },
+  { value: "plugin", label: "插件" },
+];
+
+const CATEGORY_LABELS: Record<string, string> = {
+  skill: "Skill",
+  mcp: "MCP",
+  plugin: "插件",
+  role: "角色",
+  workflow_template: "工作流模板",
+};
+
+const CATEGORY_TONES: Record<string, "accent" | "info" | "ok" | "warn" | "neutral"> = {
+  skill: "accent",
+  mcp: "info",
+  plugin: "neutral",
+  role: "ok",
+  workflow_template: "warn",
+};
+
+const ORIGIN_LABELS: Record<string, string> = {
+  enterprise_preset: "企业预置",
+  builtin: "企业预置",
+  user_submitted: "成员分享",
+  ai_generated_local: "AI 本地生成",
+};
+
+const PIPELINE_STEPS = [
+  "submitted",
+  "checking",
+  "pending_review",
+  "approved_publish_pending",
+  "published",
 ];
 
 export function MarketWorkspace({
@@ -222,7 +268,7 @@ export function MarketWorkspace({
   setBusy,
   setErrorMsg,
 }: MarketWorkspaceProps) {
-  const [subTab, setSubTab] = useState<"catalog" | "share" | "panels">("catalog");
+  const [subTab, setSubTab] = useState<"discover" | "installed" | "mine" | "panels">("discover");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [catalog, setCatalog] = useState<MarketCatalogItemView[]>([]);
@@ -230,6 +276,7 @@ export function MarketWorkspace({
   const [bindingsList, setBindingsList] = useState<ProjectExtensionBinding[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [drawerExtId, setDrawerExtId] = useState<string | null>(null);
   const [pendingAuth, setPendingAuth] = useState<{
     extensionId: string;
     version: string;
@@ -237,11 +284,11 @@ export function MarketWorkspace({
     approvedDeps: Record<string, boolean>;
   } | null>(null);
 
-  const [selectedMcpCredExt, setSelectedMcpCredExt] = useState<string | null>(null);
   const [mcpCredStatuses, setMcpCredStatuses] = useState<MarketMcpCredentialStatus[]>([]);
   const [mcpSecretDrafts, setMcpSecretDrafts] = useState<Record<string, string>>({});
 
-  // Share & submission state
+  // Share & submission modal state
+  const [shareModalOpen, setShareModalOpen] = useState(false);
   const [sharePath, setSharePath] = useState("");
   const [shareCategory, setShareCategory] = useState("skill");
   const [shareExtId, setShareExtId] = useState("");
@@ -279,13 +326,41 @@ export function MarketWorkspace({
     void refreshMarket().catch((err: unknown) => setErrorMsg(String(err)));
   }, [refreshMarket, localProject.project_id, setErrorMsg]);
 
+  const drawerItem = useMemo(
+    () => catalog.find((item) => item.extension_id === drawerExtId) ?? null,
+    [catalog, drawerExtId],
+  );
+
+  const loadMcpCredentials = useCallback(
+    async (extId: string) => {
+      try {
+        const list = await invoke<MarketMcpCredentialStatus[]>(
+          "list_market_mcp_credential_statuses",
+          { extensionId: extId },
+        );
+        setMcpCredStatuses(list);
+      } catch (err) {
+        setErrorMsg(String(err));
+      }
+    },
+    [setErrorMsg],
+  );
+
+  useEffect(() => {
+    if (drawerItem && drawerItem.category === "mcp" && drawerItem.versions[0]?.installed) {
+      void loadMcpCredentials(drawerItem.extension_id);
+    } else {
+      setMcpCredStatuses([]);
+    }
+  }, [drawerItem, loadMcpCredentials]);
+
   async function handleSyncRevocations() {
     setErrorMsg(null);
     setBusy(true);
     try {
       const res = await invoke<MarketRevocationSyncOutcome>("sync_market_revocations");
       setNotice(
-        `已同步撤销事件流（游标 ${res.cursor}，全量重对：${res.full_resync_required ? "是" : "否"}，撤销版本 ${res.revoked_version_ids.length}，缩权版本 ${res.scope_revoked_version_ids.length}，停止 Run ${res.stop_run_ids.length}）。`,
+        `已同步撤销事件（处理 ${res.events_processed} 条，撤销版本 ${res.revoked_version_ids.length} 个，缩权 ${res.scope_revoked_version_ids.length} 个）`,
       );
       await refreshMarket();
     } catch (err) {
@@ -306,7 +381,7 @@ export function MarketWorkspace({
           install_dependencies: true,
         },
       });
-      setNotice(`已校验并安装 ${inst.extension_id}@${inst.version} 至 ${inst.install_dir}`);
+      setNotice(`已校验并安装 ${inst.name} v${inst.version}`);
       await refreshMarket();
     } catch (err) {
       setErrorMsg(String(err));
@@ -367,7 +442,7 @@ export function MarketWorkspace({
       const restored = await invoke<ProjectExtensionBinding>("rollback_market_extension", {
         extensionId: extId,
       });
-      setNotice(`已将 ${extId} 回退至先前仍获准版本 ${restored.active_version}`);
+      setNotice(`已回退至版本 v${restored.active_version}`);
       await refreshMarket();
     } catch (err) {
       setErrorMsg(String(err));
@@ -383,7 +458,7 @@ export function MarketWorkspace({
       const updated = await invoke<ProjectExtensionBinding>("disable_market_extension", {
         extensionId: extId,
       });
-      setNotice(`已在本项目禁用扩展 ${updated.extension_id}@${updated.active_version}`);
+      setNotice(`已在本项目禁用扩展（v${updated.active_version}）`);
       await refreshMarket();
     } catch (err) {
       setErrorMsg(String(err));
@@ -398,25 +473,12 @@ export function MarketWorkspace({
     try {
       const msg = await invoke<string>("uninstall_market_extension", { extensionId: extId });
       setNotice(msg);
+      setPendingAuth(null);
       await refreshMarket();
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function openMcpCredentials(extId: string) {
-    setErrorMsg(null);
-    try {
-      const list = await invoke<MarketMcpCredentialStatus[]>(
-        "list_market_mcp_credential_statuses",
-        { extensionId: extId },
-      );
-      setSelectedMcpCredExt(extId);
-      setMcpCredStatuses(list);
-    } catch (err) {
-      setErrorMsg(String(err));
     }
   }
 
@@ -432,10 +494,8 @@ export function MarketWorkspace({
         slotName,
         secret,
       });
-      setNotice(
-        `已保存个人 MCP 凭据 ${slotName} 至 OS 凭据库（${st.storage_backend}），仅由 ToolBroker 注入。`,
-      );
-      await openMcpCredentials(extId);
+      setNotice(`已保存个人凭据 ${slotName} 至系统凭据库（${st.storage_backend}）`);
+      await loadMcpCredentials(extId);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -451,8 +511,8 @@ export function MarketWorkspace({
         extensionId: extId,
         slotName,
       });
-      setNotice(`已从 OS 凭据库删除 ${slotName}`);
-      await openMcpCredentials(extId);
+      setNotice(`已从系统凭据库移除 ${slotName}`);
+      await loadMcpCredentials(extId);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -489,7 +549,6 @@ export function MarketWorkspace({
         },
       });
       setPreview(prev);
-      setNotice(`本地预检完成：${prev.files.length} 个文件，SHA-256 ${prev.content_sha256.slice(0, 16)}...`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -509,8 +568,9 @@ export function MarketWorkspace({
           finalize_immediately: true,
         },
       });
-      setNotice(`已提交至市场审核队列：${res.submission_id}（状态：${res.status}）`);
+      setNotice(`已提交审核（状态：${res.status}），可在「我的分享」查看进度。`);
       setPreview(null);
+      setShareModalOpen(false);
       await refreshSubmissions();
     } catch (err) {
       setErrorMsg(String(err));
@@ -519,575 +579,687 @@ export function MarketWorkspace({
     }
   }
 
-  return (
-    <section className="content-card">
-      <div className="market-header">
-        <div>
-          <h2>扩展市场与我的分享</h2>
-          <p className="muted">
-            当前项目：<code>{localProject.project_id}</code> · 外网访问：
-            <code>{activeProject?.external_network_enabled ? "已开启" : "已关闭"}</code> ·
-            全局安装不等于项目自动启用；批准不自动授予运行能力。
-          </p>
-        </div>
-        <div className="inline-row" style={{ marginTop: 0 }}>
-          <button
-            type="button"
-            className={`tab-btn ${subTab === "catalog" ? "active" : ""}`}
-            onClick={() => setSubTab("catalog")}
-          >
-            扩展市场 ({catalog.length})
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${subTab === "share" ? "active" : ""}`}
-            onClick={() => {
-              setSubTab("share");
-              void refreshSubmissions();
-            }}
-          >
-            我的扩展 / 上传分享
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${subTab === "panels" ? "active" : ""}`}
-            onClick={() => setSubTab("panels")}
-          >
-            插件面板
-          </button>
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => void handleSyncRevocations()}
-            disabled={busy}
-          >
-            同步撤销与租约事件
-          </button>
-        </div>
-      </div>
+  const displayedCatalog = useMemo(() => {
+    if (subTab === "installed") {
+      return catalog.filter(
+        (item) => item.versions.some((v) => v.installed) || item.project_binding !== null,
+      );
+    }
+    return catalog;
+  }, [catalog, subTab]);
 
-      {notice && <div className="info-box">{notice}</div>}
+  function renderExtensionDrawer(item: MarketCatalogItemView) {
+    const ver = item.versions[0];
+    const binding = item.project_binding;
+    const isRevoked =
+      ver?.local_status === "revoked" || ver?.local_status === "scope_revoked";
+    const stepIndex = !ver?.installed
+      ? 0
+      : !binding?.enabled
+        ? 1
+        : binding.active_version !== ver.version
+          ? 2
+          : 3;
+    const installedRecord = installedList.find(
+      (i) => i.extension_id === item.extension_id && i.version === ver?.version,
+    );
 
-      {pendingAuth && (
-        <div className="warn-banner" style={{ marginTop: 10 }}>
-          <div>
-            <strong>
-              {pendingAuth.outcome.status === "requires_reauthorization"
-                ? "扩展权限增加，请重新授权"
-                : "首次启用权限确认"}
-              ：{pendingAuth.extensionId}@{pendingAuth.version}
-            </strong>
+    return (
+      <Drawer
+        open
+        onClose={() => {
+          setDrawerExtId(null);
+          setPendingAuth(null);
+        }}
+        title={item.name}
+        footer={
+          <>
+            {(ver?.installed || binding) && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() => void handleUninstall(item.extension_id)}
+              >
+                卸载
+              </Button>
+            )}
+            {binding?.enabled && (
+              <Button size="sm" disabled={busy} onClick={() => void handleDisable(item.extension_id)}>
+                禁用
+              </Button>
+            )}
+            {binding?.previous_version && (
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={() => void handleRollback(item.extension_id)}
+              >
+                回退至 v{binding.previous_version.version}
+              </Button>
+            )}
+            <span className="grow" />
+            {ver && !ver.installed ? (
+              <Button
+                variant="primary"
+                disabled={busy || !ver.compatibility_check.compatible || isRevoked}
+                onClick={() => void handleInstall(item.extension_id, ver.version)}
+              >
+                {ver.dependencies.length > 0
+                  ? `安装（含 ${ver.dependencies.length} 个依赖）`
+                  : `安装 v${ver.version}`}
+              </Button>
+            ) : ver && (!binding || !binding.enabled || binding.active_version !== ver.version) ? (
+              <Button
+                variant="primary"
+                disabled={busy || !ver.compatibility_check.compatible || isRevoked}
+                onClick={() => void handleEnable(item.extension_id, ver.version, false, false)}
+              >
+                {binding
+                  ? `更新并授权至 ${activeProject?.name ?? localProject.name}`
+                  : `启用并授权到 ${activeProject?.name ?? localProject.name}`}
+              </Button>
+            ) : (
+              <Pill tone="ok">
+                <Icon name="check" size="sm" />
+                本项目可用
+              </Pill>
+            )}
+          </>
+        }
+      >
+        <div className="col" style={{ gap: 14 }}>
+          <div className="row" style={{ flexWrap: "wrap" }}>
+            <Pill tone={CATEGORY_TONES[item.category] ?? "neutral"}>
+              {CATEGORY_LABELS[item.category] ?? item.category}
+            </Pill>
+            <span className="mono faint">v{ver?.version ?? item.latest_version}</span>
+            <span className="faint">· {ORIGIN_LABELS[item.origin] ?? item.origin}</span>
           </div>
-          <div>{pendingAuth.outcome.message}</div>
-          <div className="muted">
-            主扩展权限 — 网络：{pendingAuth.outcome.permissions.network} · 写文件：
-            {pendingAuth.outcome.permissions.file_write} · Shell：
-            {pendingAuth.outcome.permissions.shell} · 浏览器：
-            {pendingAuth.outcome.permissions.browser ? "是" : "否"} · Computer Use：
-            {pendingAuth.outcome.permissions.computer_use ? "是" : "否"}
-          </div>
-          {pendingAuth.outcome.added_permissions.length > 0 && (
+
+          <p style={{ margin: 0 }}>{item.description}</p>
+
+          {isRevoked && (
+            <Notice tone="bad">
+              该扩展版本已被安全撤销或下架，不能新安装或继续启用。
+            </Notice>
+          )}
+
+          {ver && !ver.compatibility_check.compatible && (
+            <Notice tone="warn">
+              <b>当前环境不兼容：</b>
+              {ver.compatibility_check.reasons.join("；")}
+            </Notice>
+          )}
+
+          {installedRecord && installedRecord.permissions.requested_capabilities.length > 0 && (
             <div>
-              主扩展新增/申请权限：<code>{pendingAuth.outcome.added_permissions.join(", ")}</code>
+              <div className="small faint" style={{ marginBottom: 4 }}>
+                {item.category === "role"
+                  ? "申请的能力（安装不授予，以项目授权为准）"
+                  : "需要的权限"}
+              </div>
+              <div className="row" style={{ flexWrap: "wrap", gap: 5 }}>
+                {installedRecord.permissions.requested_capabilities.map((p) => (
+                  <Tag key={p}>{p}</Tag>
+                ))}
+              </div>
             </div>
           )}
-          {(pendingAuth.outcome.pending_dependencies ?? []).length > 0 && (
-            <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px dashed #d1d5db" }}>
-              <div>
-                <strong>待同步启用/升级的依赖扩展（须逐项核对并单独勾选授权）：</strong>
+
+          {ver && ver.dependencies.length > 0 && (
+            <div>
+              <div className="small faint" style={{ marginBottom: 4 }}>
+                依赖（锁定版本）
               </div>
-              {pendingAuth.outcome.pending_dependencies.map((dep) => {
-                const depKey = `${dep.extension_id}@${dep.version}`;
-                const checked = Boolean(pendingAuth.approvedDeps[depKey]);
-                return (
-                  <label
-                    key={depKey}
-                    style={{ display: "block", marginTop: 6, cursor: "pointer" }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={(e) => {
-                        const isChecked = e.target.checked;
-                        setPendingAuth((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                approvedDeps: {
-                                  ...prev.approvedDeps,
-                                  [depKey]: isChecked,
-                                },
-                              }
-                            : prev,
-                        );
-                      }}
-                    />{" "}
-                    <strong>
-                      {dep.name} (<code>{depKey}</code>)
-                    </strong>{" "}
-                    [{dep.requires_reauthorization ? "升级权限重授权" : "首次依赖授权"}] — 网络：
-                    {dep.permissions.network} · 写文件：{dep.permissions.file_write} · Shell：
-                    {dep.permissions.shell} · 浏览器：{dep.permissions.browser ? "是" : "否"} ·
-                    Computer Use：{dep.permissions.computer_use ? "是" : "否"}
-                    {dep.added_permissions.length > 0 && (
+              <ul className="list-plain small mono" style={{ margin: 0 }}>
+                {ver.dependencies.map((d) => (
+                  <li key={`${d.extension_id}@${d.version}`}>
+                    {d.extension_id}@{d.version}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <Stepper steps={["安装", "启用", `授权到 ${activeProject?.name ?? localProject.name}`]} currentIndex={stepIndex} />
+
+          {pendingAuth && pendingAuth.extensionId === item.extension_id && (
+            <div className="card attn">
+              <div className="card-h">
+                <Icon name="shield" size="sm" />
+                <span>
+                  {pendingAuth.outcome.status === "requires_reauthorization"
+                    ? "权限增加，请重新授权"
+                    : "首次启用权限确认"}
+                </span>
+              </div>
+              <div className="card-b col" style={{ gap: 8 }}>
+                <div className="small">{pendingAuth.outcome.message}</div>
+                <div className="faint small">
+                  网络：{pendingAuth.outcome.permissions.network} · 写文件：
+                  {pendingAuth.outcome.permissions.file_write} · Shell：
+                  {pendingAuth.outcome.permissions.shell}
+                </div>
+                {pendingAuth.outcome.added_permissions.length > 0 && (
+                  <div className="row" style={{ flexWrap: "wrap", gap: 4 }}>
+                    {pendingAuth.outcome.added_permissions.map((p) => (
+                      <Tag key={p}>{p}</Tag>
+                    ))}
+                  </div>
+                )}
+                {(pendingAuth.outcome.pending_dependencies ?? []).map((dep) => {
+                  const depKey = `${dep.extension_id}@${dep.version}`;
+                  return (
+                    <label key={depKey} className="checkbox-row small">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pendingAuth.approvedDeps[depKey])}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setPendingAuth((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  approvedDeps: { ...prev.approvedDeps, [depKey]: checked },
+                                }
+                              : prev,
+                          );
+                        }}
+                      />
                       <span>
-                        {" "}
-                        · 申请/新增权限：<code>{dep.added_permissions.join(", ")}</code>
+                        授权依赖 {dep.name}（v{dep.version}）
                       </span>
-                    )}
-                  </label>
+                    </label>
+                  );
+                })}
+                <div className="faint small">{pendingAuth.outcome.boundary_note}</div>
+              </div>
+              <div className="card-f">
+                <span className="grow" />
+                <Button size="sm" onClick={() => setPendingAuth(null)}>
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={
+                    busy ||
+                    (pendingAuth.outcome.pending_dependencies ?? []).some(
+                      (dep) => !pendingAuth.approvedDeps[`${dep.extension_id}@${dep.version}`],
+                    )
+                  }
+                  onClick={() => {
+                    const grants: AuthorizedDependencyGrant[] = (
+                      pendingAuth.outcome.pending_dependencies ?? []
+                    )
+                      .filter((dep) => pendingAuth.approvedDeps[`${dep.extension_id}@${dep.version}`])
+                      .map((dep) => ({
+                        extension_id: dep.extension_id,
+                        version: dep.version,
+                        grant_permissions: !dep.requires_reauthorization,
+                        ack_permission_increase: dep.requires_reauthorization,
+                      }));
+                    void handleEnable(
+                      pendingAuth.extensionId,
+                      pendingAuth.version,
+                      true,
+                      true,
+                      grants,
+                    );
+                  }}
+                >
+                  确认授权并启用
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {item.category === "mcp" && ver?.installed && (
+            <Section
+              title="个人远程凭据"
+              description="保存在系统凭据库，不写入工作区与配置文件。"
+            >
+              {mcpCredStatuses.length === 0 ? (
+                <div className="faint small">该 MCP 扩展无需额外个人凭据。</div>
+              ) : (
+                <div className="col" style={{ gap: 8 }}>
+                  {mcpCredStatuses.map((s) => (
+                    <div key={s.slot_name} className="col" style={{ gap: 6 }}>
+                      <div className="row small">
+                        <b className="mono grow">{s.slot_name}</b>
+                        <Pill tone={s.configured ? "ok" : "neutral"}>
+                          {s.configured ? "已配置" : "未配置"}
+                        </Pill>
+                      </div>
+                      <div className="row">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          placeholder={s.purpose || "输入个人凭据（保存即清）"}
+                          value={mcpSecretDrafts[s.slot_name] ?? ""}
+                          onChange={(e) =>
+                            setMcpSecretDrafts((p) => ({ ...p, [s.slot_name]: e.target.value }))
+                          }
+                        />
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={busy || !(mcpSecretDrafts[s.slot_name] ?? "").trim()}
+                          onClick={() => void handleSaveMcpCred(item.extension_id, s.slot_name)}
+                        >
+                          保存
+                        </Button>
+                        {s.configured && (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={busy}
+                            onClick={() => void handleDeleteMcpCred(item.extension_id, s.slot_name)}
+                          >
+                            删除
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Section>
+          )}
+
+          <div className="faint small">
+            已校验内容哈希与依赖锁；依赖被安全撤销时，引用它的角色与模板同步停用。
+          </div>
+        </div>
+      </Drawer>
+    );
+  }
+
+  return (
+    <div className="col" style={{ gap: 0 }}>
+      <div className="page-h">
+        <div className="grow">
+          <h1>扩展市场</h1>
+          <p>
+            企业内部的角色、工作流模板、Skill、MCP 与插件。安装不授予权限，实际能力始终以项目授权为准。
+          </p>
+        </div>
+        <Button size="sm" disabled={busy} onClick={() => void handleSyncRevocations()}>
+          <Icon name="refresh" size="sm" />
+          同步撤销事件
+        </Button>
+      </div>
+
+      {notice && (
+        <div style={{ marginBottom: 12 }}>
+          <Notice tone="ok">
+            <div className="row">
+              <span className="grow">{notice}</span>
+              <Button size="sm" variant="ghost" onClick={() => setNotice(null)}>
+                关闭
+              </Button>
+            </div>
+          </Notice>
+        </div>
+      )}
+
+      <div style={{ marginBottom: 14 }}>
+        <SegmentedControl
+          value={subTab}
+          onChange={(v) => {
+            setSubTab(v);
+            if (v === "mine") void refreshSubmissions();
+          }}
+          options={[
+            { value: "discover", label: "发现" },
+            {
+              value: "installed",
+              label: `已安装 (${installedList.length || bindingsList.length})`,
+            },
+            { value: "mine", label: "我的分享" },
+            { value: "panels", label: "插件面板" },
+          ]}
+        />
+      </div>
+
+      {(subTab === "discover" || subTab === "installed") && (
+        <>
+          <div className="row" style={{ flexWrap: "wrap", marginBottom: 14, gap: 10 }}>
+            <SegmentedControl
+              value={categoryFilter}
+              onChange={setCategoryFilter}
+              options={CATEGORY_OPTIONS}
+            />
+            <div className="grow" />
+            <Input
+              style={{ width: 220, height: 28 }}
+              placeholder="搜索扩展名称或说明"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <Button size="sm" disabled={busy} onClick={() => void refreshMarket()}>
+              刷新
+            </Button>
+          </div>
+
+          {displayedCatalog.length === 0 ? (
+            <Notice>
+              {subTab === "installed"
+                ? "当前项目还没有已安装的扩展，可在「发现」中浏览并安装。"
+                : "没有匹配的扩展。"}
+            </Notice>
+          ) : (
+            <div className="grid3">
+              {displayedCatalog.map((item) => {
+                const ver = item.versions[0];
+                const binding = item.project_binding;
+                const isRevoked =
+                  ver?.local_status === "revoked" || ver?.local_status === "scope_revoked";
+                return (
+                  <button
+                    key={item.extension_id}
+                    type="button"
+                    className="tile"
+                    onClick={() => setDrawerExtId(item.extension_id)}
+                  >
+                    <div className="row" style={{ width: "100%" }}>
+                      <Pill tone={CATEGORY_TONES[item.category] ?? "neutral"}>
+                        {CATEGORY_LABELS[item.category] ?? item.category}
+                      </Pill>
+                      <span className="grow" />
+                      {isRevoked ? (
+                        <Pill tone="bad">已撤销</Pill>
+                      ) : binding?.enabled ? (
+                        <Pill tone="ok">可用</Pill>
+                      ) : ver?.installed ? (
+                        <Pill>已安装</Pill>
+                      ) : null}
+                    </div>
+                    <h3>{item.name}</h3>
+                    <div className="muted small" style={{ flex: 1 }}>
+                      {item.description}
+                    </div>
+                    <div className="row faint small" style={{ width: "100%" }}>
+                      <span>{ORIGIN_LABELS[item.origin] ?? item.origin}</span>
+                      <span>·</span>
+                      <span className="mono">v{item.latest_version}</span>
+                      <span className="grow" />
+                      {ver && !ver.compatibility_check.compatible && (
+                        <Pill tone="warn">不兼容</Pill>
+                      )}
+                    </div>
+                  </button>
                 );
               })}
             </div>
           )}
-          <div className="warn-text">{pendingAuth.outcome.boundary_note}</div>
-          <div className="inline-row">
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => {
-                const grants: AuthorizedDependencyGrant[] = (
-                  pendingAuth.outcome.pending_dependencies ?? []
-                )
-                  .filter((dep) => pendingAuth.approvedDeps[`${dep.extension_id}@${dep.version}`])
-                  .map((dep) => ({
-                    extension_id: dep.extension_id,
-                    version: dep.version,
-                    grant_permissions: !dep.requires_reauthorization,
-                    ack_permission_increase: dep.requires_reauthorization,
-                  }));
-                void handleEnable(
-                  pendingAuth.extensionId,
-                  pendingAuth.version,
-                  true,
-                  true,
-                  grants,
-                );
-              }}
-              disabled={
-                busy ||
-                (pendingAuth.outcome.pending_dependencies ?? []).some(
-                  (dep) => !pendingAuth.approvedDeps[`${dep.extension_id}@${dep.version}`],
-                )
-              }
-            >
-              确认授权并启用
-            </button>
-            <button
-              type="button"
-              className="btn-inline"
-              onClick={() => setPendingAuth(null)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
+        </>
       )}
 
-      {selectedMcpCredExt && (
-        <div className="info-box" style={{ marginTop: 10 }}>
-          <div className="market-header">
-            <strong>
-              个人远程 MCP 凭据（OS 凭据库）：<code>{selectedMcpCredExt}</code>
-            </strong>
-            <button
-              type="button"
-              className="btn-inline"
-              onClick={() => setSelectedMcpCredExt(null)}
-            >
-              关闭
-            </button>
+      {subTab === "mine" && (
+        <div className="col" style={{ gap: 12 }}>
+          <div className="row">
+            <span className="muted grow">
+              你上传的角色和扩展需要独立审核员批准后才会进入市场。上传不会自动公开或执行。
+            </span>
+            <Button variant="primary" onClick={() => setShareModalOpen(true)}>
+              <Icon name="share" size="sm" />
+              分享
+            </Button>
           </div>
-          <p className="muted">
-            凭据仅写入 OS Keychain / Credential Manager 并由 ToolBroker 注入后端，不写入 CLI 配置、不暴露模型。
-          </p>
-          {mcpCredStatuses.length === 0 ? (
-            <div className="muted">该 MCP 扩展未声明凭据槽位。</div>
+
+          {mySubmissions.length === 0 ? (
+            <div className="faint">你还没有分享过扩展或角色。</div>
           ) : (
-            mcpCredStatuses.map((s) => (
-              <div key={s.slot_name} className="inline-row">
-                <span>
-                  <code>{s.slot_name}</code> ({s.purpose || "凭据"}) ·{" "}
-                  {s.configured ? `已配置 (${s.storage_backend})` : "未配置"}
-                </span>
-                <input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="输入个人凭据（保存即清）"
-                  value={mcpSecretDrafts[s.slot_name] ?? ""}
-                  onChange={(e) =>
-                    setMcpSecretDrafts((p) => ({ ...p, [s.slot_name]: e.target.value }))
+            mySubmissions.map((s) => {
+              const sid = String(s.submission_id ?? "");
+              const state = String(s.status ?? "submitted");
+              const curIdx = PIPELINE_STEPS.indexOf(state);
+              return (
+                <Section
+                  key={sid}
+                  title={
+                    <div className="row">
+                      <span>{String(s.name ?? s.extension_id ?? sid)}</span>
+                      <span className="mono faint small">v{String(s.version ?? "1.0.0")}</span>
+                    </div>
                   }
-                />
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => void handleSaveMcpCred(selectedMcpCredExt, s.slot_name)}
-                  disabled={busy || !(mcpSecretDrafts[s.slot_name] ?? "").trim()}
+                  actions={
+                    <div className="row">
+                      <Button
+                        size="sm"
+                        onClick={async () => {
+                          const rep = await invoke<Record<string, unknown>>(
+                            "get_my_submission_check_report",
+                            { submissionId: sid },
+                          );
+                          setSelectedReport(rep);
+                        }}
+                      >
+                        静态报告
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={async () => {
+                          await invoke("withdraw_my_market_submission", {
+                            submissionId: sid,
+                            concurrencyVersion: null,
+                          });
+                          await refreshSubmissions();
+                        }}
+                      >
+                        撤回
+                      </Button>
+                    </div>
+                  }
                 >
-                  保存凭据
-                </button>
-                {s.configured && (
-                  <button
-                    type="button"
-                    className="logout-btn"
-                    onClick={() => void handleDeleteMcpCred(selectedMcpCredExt, s.slot_name)}
-                    disabled={busy}
-                  >
-                    删除
-                  </button>
-                )}
-              </div>
-            ))
+                  <div className="pipeline">
+                    {state === "check_failed" ? (
+                      <>
+                        <span className="done">submitted</span>
+                        <i>›</i>
+                        <span className="bad">check_failed</span>
+                      </>
+                    ) : state === "request_changes" ? (
+                      <>
+                        <span className="done">pending_review</span>
+                        <i>›</i>
+                        <span className="warn">request_changes</span>
+                      </>
+                    ) : (
+                      PIPELINE_STEPS.map((step, i) => (
+                        <span key={step} style={{ display: "contents" }}>
+                          {i > 0 && <i>›</i>}
+                          <span
+                            className={
+                              curIdx > i ? "done" : curIdx === i ? "cur" : undefined
+                            }
+                          >
+                            {step}
+                          </span>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </Section>
+              );
+            })
           )}
         </div>
-      )}
-
-      {subTab === "catalog" && (
-        <>
-          <div className="inline-row">
-            <select
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-            >
-              {CATEGORY_OPTIONS.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              placeholder="搜索扩展名称、标签或 ID"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => void refreshMarket()}
-              disabled={busy}
-            >
-              刷新目录
-            </button>
-          </div>
-
-          <div className="market-grid">
-            {catalog.map((item) => {
-              const ver = item.versions[0];
-              const binding = item.project_binding;
-              const isRevoked = ver?.local_status === "revoked" || ver?.local_status === "scope_revoked";
-              return (
-                <div key={item.extension_id} className="market-card">
-                  <div className="market-card-head">
-                    <strong>{item.name}</strong>
-                    <span className="pill-tag">{item.category}</span>
-                  </div>
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    <code>{item.extension_id}</code> · 最新 {item.latest_version} · 来源：{item.origin}
-                  </div>
-                  <p style={{ fontSize: 13 }}>{item.description}</p>
-                  {ver && (
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      平台：{ver.compatibility_check.platform_ok ? "✓" : "✗"} · CLI：
-                      {ver.compatibility_check.cli_ok ? "✓" : "✗"} · 模型：
-                      {ver.compatibility_check.model_ok ? "✓" : "✗"}
-                      {!ver.compatibility_check.compatible && (
-                        <div className="warn-text">
-                          {ver.compatibility_check.reasons.join("；")}
-                        </div>
-                      )}
-                      {ver.dependencies.length > 0 && (
-                        <div>
-                          依赖：
-                          {ver.dependencies.map((d) => `${d.extension_id}@${d.version}`).join(", ")}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="inline-row">
-                    {ver && !ver.installed && (
-                      <button
-                        type="button"
-                        className="primary-btn"
-                        disabled={busy || !ver.compatibility_check.compatible || isRevoked}
-                        onClick={() => void handleInstall(item.extension_id, ver.version)}
-                      >
-                        安装 {ver.version}
-                      </button>
-                    )}
-                    {ver && ver.installed && (!binding || !binding.enabled || binding.active_version !== ver.version) && (
-                      <button
-                        type="button"
-                        className="primary-btn"
-                        disabled={busy || !ver.compatibility_check.compatible || isRevoked}
-                        onClick={() => void handleEnable(item.extension_id, ver.version, false, false)}
-                      >
-                        {binding ? `更新至 ${ver.version}` : "启用并授权"}
-                      </button>
-                    )}
-                    {binding?.enabled && (
-                      <span className="pill-ok">已启用 {binding.active_version}</span>
-                    )}
-                    {binding?.previous_version && (
-                      <button
-                        type="button"
-                        className="btn-inline"
-                        disabled={busy}
-                        onClick={() => void handleRollback(item.extension_id)}
-                      >
-                        回退至 {binding.previous_version.version}
-                      </button>
-                    )}
-                    {item.category === "mcp" && ver?.installed && (
-                      <button
-                        type="button"
-                        className="btn-inline"
-                        onClick={() => void openMcpCredentials(item.extension_id)}
-                      >
-                        凭据配置
-                      </button>
-                    )}
-                    {binding?.enabled && (
-                      <button
-                        type="button"
-                        className="btn-inline"
-                        disabled={busy}
-                        onClick={() => void handleDisable(item.extension_id)}
-                      >
-                        禁用
-                      </button>
-                    )}
-                    {binding && (
-                      <button
-                        type="button"
-                        className="logout-btn"
-                        disabled={busy}
-                        onClick={() => void handleUninstall(item.extension_id)}
-                      >
-                        卸载
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="info-box" style={{ marginTop: 12 }}>
-            <strong>本地已安装与项目绑定摘要</strong>
-            <div>
-              本地内容寻址包：{installedList.length} 个 · 当前项目启用绑定：
-              {bindingsList.filter((b) => b.enabled).length} 个
-            </div>
-            {bindingsList.length > 0 && (
-              <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {bindingsList.map((b) => (
-                  <span key={b.extension_id} className="pill-tag">
-                    <code>
-                      {b.extension_id}@{b.active_version}
-                    </code>{" "}
-                    ({b.enabled ? "已启用" : "已禁用"})
-                    {b.enabled && (
-                      <button
-                        type="button"
-                        className="btn-inline"
-                        style={{ marginLeft: 6 }}
-                        disabled={busy}
-                        onClick={() => void handleDisable(b.extension_id)}
-                      >
-                        禁用
-                      </button>
-                    )}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </>
       )}
 
       {subTab === "panels" && (
         <PluginPanelHost busy={busy} setBusy={setBusy} setErrorMsg={setErrorMsg} />
       )}
 
-      {subTab === "share" && (
-        <div className="panel-body">
-          <h3>选择本地扩展并脱敏预览上传</h3>
-          <p className="muted">
-            仅上传用户明确选取的扩展；自动清洗凭据、本机绝对路径及 AI 生成扩展中的会话记忆（不修改原目录，未审批前不获得受管执行资格）。
-          </p>
-          <div className="inline-row">
-            <input
-              type="text"
-              placeholder="本地扩展文件或目录路径"
-              value={sharePath}
-              onChange={(e) => setSharePath(e.target.value)}
-            />
-            <select
-              value={shareCategory}
-              onChange={(e) => setShareCategory(e.target.value)}
+      {drawerItem && renderExtensionDrawer(drawerItem)}
+
+      {/* Share Modal */}
+      <Modal
+        open={shareModalOpen}
+        onClose={() => {
+          setShareModalOpen(false);
+          setPreview(null);
+        }}
+        title="分享到市场"
+        footer={
+          <>
+            <span className="grow" />
+            <Button
+              onClick={() => {
+                setShareModalOpen(false);
+                setPreview(null);
+              }}
             >
-              <option value="skill">Skill</option>
-              <option value="mcp">MCP</option>
-              <option value="plugin">插件</option>
-              <option value="role">角色</option>
-              <option value="workflow_template">工作流模板</option>
-            </select>
-            <select
-              value={shareOrigin}
-              onChange={(e) => setShareOrigin(e.target.value)}
-            >
-              <option value="user_submitted">用户提交</option>
-              <option value="ai_generated_local">AI 本地生成 (D11)</option>
-            </select>
-          </div>
-          <div className="inline-row">
-            <input
-              type="text"
-              placeholder="扩展 ID（可选，续发新版时填写）"
-              value={shareExtId}
-              onChange={(e) => setShareExtId(e.target.value)}
-            />
-            <input
-              type="text"
-              placeholder="显示名称"
-              value={shareName}
-              onChange={(e) => setShareName(e.target.value)}
-            />
-            <input
-              type="text"
-              placeholder="版本号（如 1.0.0）"
-              value={shareVersion}
-              onChange={(e) => setShareVersion(e.target.value)}
-            />
-          </div>
-          <div className="inline-row">
-            <input
-              type="text"
-              placeholder="扩展说明"
-              value={shareDesc}
-              onChange={(e) => setShareDesc(e.target.value)}
-            />
-            <select
-              value={shareScopeType}
-              onChange={(e) =>
-                setShareScopeType(e.target.value as "org" | "restricted")
-              }
-            >
-              <option value="org">全企业可见 (org)</option>
-              <option value="restricted">指定项目可见 (restricted)</option>
-            </select>
-            {shareScopeType === "restricted" && (
-              <input
-                type="text"
-                placeholder="逗号分隔 project_id"
-                value={shareScopeProjects}
-                onChange={(e) => setShareScopeProjects(e.target.value)}
-              />
+              取消
+            </Button>
+            {!preview ? (
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={busy || !sharePath.trim()}
+                onClick={() => void handlePreviewUpload()}
+              >
+                下一步：脱敏预览
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                loading={busy}
+                disabled={busy || preview.blocking_issues.length > 0}
+                onClick={() => void handleSubmitUpload()}
+              >
+                提交审核
+              </Button>
             )}
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => void handlePreviewUpload()}
-              disabled={busy || !sharePath.trim()}
-            >
-              脱敏并预览清单
-            </button>
+          </>
+        }
+      >
+        {!preview ? (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="faint small">
+              选择要分享的本地扩展或角色目录，不会扫描或上传你的其他配置。
+            </div>
+            <Field label="本地扩展文件或目录路径">
+              <Input
+                placeholder="例如 ~/RJWork/my-skill"
+                value={sharePath}
+                onChange={(e) => setSharePath(e.target.value)}
+              />
+            </Field>
+            <div className="grid2">
+              <Field label="类别">
+                <Select value={shareCategory} onChange={(e) => setShareCategory(e.target.value)}>
+                  <option value="skill">Skill</option>
+                  <option value="mcp">MCP</option>
+                  <option value="plugin">插件</option>
+                  <option value="role">角色</option>
+                  <option value="workflow_template">工作流模板</option>
+                </Select>
+              </Field>
+              <Field label="来源">
+                <Select value={shareOrigin} onChange={(e) => setShareOrigin(e.target.value)}>
+                  <option value="user_submitted">成员编写</option>
+                  <option value="ai_generated_local">AI 本地生成</option>
+                </Select>
+              </Field>
+            </div>
+            <div className="grid2">
+              <Field label="显示名称">
+                <Input
+                  placeholder="显示名称"
+                  value={shareName}
+                  onChange={(e) => setShareName(e.target.value)}
+                />
+              </Field>
+              <Field label="版本号">
+                <Input
+                  placeholder="1.0.0"
+                  value={shareVersion}
+                  onChange={(e) => setShareVersion(e.target.value)}
+                />
+              </Field>
+            </div>
+            <Field label="说明">
+              <Input
+                placeholder="简要说明用途与适用范围"
+                value={shareDesc}
+                onChange={(e) => setShareDesc(e.target.value)}
+              />
+            </Field>
+            <div className="grid2">
+              <Field label="可见范围">
+                <Select
+                  value={shareScopeType}
+                  onChange={(e) => setShareScopeType(e.target.value as "org" | "restricted")}
+                >
+                  <option value="org">全企业可见</option>
+                  <option value="restricted">仅指定项目</option>
+                </Select>
+              </Field>
+              <Field label="已有扩展标识（续发新版本时填写，可选）">
+                <Input
+                  placeholder="留空表示新建"
+                  value={shareExtId}
+                  onChange={(e) => setShareExtId(e.target.value)}
+                />
+              </Field>
+            </div>
+            {shareScopeType === "restricted" && (
+              <Field label="指定项目（逗号分隔）">
+                <Input
+                  value={shareScopeProjects}
+                  onChange={(e) => setShareScopeProjects(e.target.value)}
+                />
+              </Field>
+            )}
           </div>
-
-          {preview && (
-            <div className="info-box">
-              <div>
-                <strong>清单预览：</strong>
-                <code>{preview.extension_id}@{preview.version}</code> · {preview.files.length} 个文件 ·{" "}
-                {preview.total_bytes} bytes · SHA-256 <code>{preview.content_sha256}</code>
+        ) : (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="small faint">将要上传的内容</div>
+            <pre className="tooldetail" style={{ margin: 0 }}>
+              {preview.files.join("\n")}
+            </pre>
+            <div className="col small" style={{ gap: 4 }}>
+              <div className="row">
+                <Icon name="check" size="sm" />
+                <span>凭据字段只保留名称，不含值</span>
               </div>
-              <div>
-                文件：<code>{preview.files.join(", ")}</code>
-              </div>
-              {preview.sanitized_warnings.length > 0 && (
-                <div className="warn-text">
-                  已清洗项：{preview.sanitized_warnings.join("；")}
-                </div>
-              )}
-              {preview.blocking_issues.length > 0 && (
-                <div className="error-banner">
-                  阻断项：{preview.blocking_issues.join("；")}
-                </div>
-              )}
-              <div className="inline-row">
-                <button
-                  type="button"
-                  className="primary-btn"
-                  onClick={() => void handleSubmitUpload()}
-                  disabled={busy || preview.blocking_issues.length > 0}
-                >
-                  上传并提交审核
-                </button>
-                <button
-                  type="button"
-                  className="btn-inline"
-                  onClick={() => setPreview(null)}
-                >
-                  取消预览
-                </button>
+              <div className="row">
+                <Icon name="check" size="sm" />
+                <span>不含机器绝对路径与任务材料</span>
               </div>
             </div>
-          )}
+            {preview.sanitized_warnings.length > 0 && (
+              <Notice tone="warn">{preview.sanitized_warnings.join("；")}</Notice>
+            )}
+            {preview.blocking_issues.length > 0 && (
+              <Notice tone="bad">{preview.blocking_issues.join("；")}</Notice>
+            )}
+          </div>
+        )}
+      </Modal>
 
-          <h3>我的提交记录</h3>
-          {mySubmissions.map((s) => {
-            const sid = String(s.submission_id ?? "");
-            return (
-              <div key={sid} className="info-box">
-                <div className="inline-row" style={{ marginTop: 0 }}>
-                  <span>
-                    <code>{sid}</code> · {String(s.extension_id ?? "")}@{String(s.version ?? "")} ·
-                    状态：<strong>{String(s.status ?? "")}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    className="btn-inline"
-                    onClick={async () => {
-                      const rep = await invoke<Record<string, unknown>>(
-                        "get_my_submission_check_report",
-                        { submissionId: sid },
-                      );
-                      setSelectedReport(rep);
-                    }}
-                  >
-                    查看静态报告
-                  </button>
-                  <button
-                    type="button"
-                    className="logout-btn"
-                    onClick={async () => {
-                      await invoke("withdraw_my_market_submission", {
-                        submissionId: sid,
-                        concurrencyVersion: null,
-                      });
-                      await refreshSubmissions();
-                    }}
-                  >
-                    撤回待审
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-
-          {selectedReport && (
-            <div className="info-box">
-              <strong>静态检查报告</strong>
-              <pre style={{ fontSize: 11, overflow: "auto" }}>
-                {JSON.stringify(selectedReport, null, 2)}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-    </section>
+      {/* Static Check Report Modal */}
+      <Modal
+        open={Boolean(selectedReport)}
+        onClose={() => setSelectedReport(null)}
+        title="静态检查报告"
+        footer={
+          <>
+            <span className="grow" />
+            <Button onClick={() => setSelectedReport(null)}>关闭</Button>
+          </>
+        }
+      >
+        {selectedReport && (
+          <pre className="tooldetail" style={{ margin: 0 }}>
+            {JSON.stringify(selectedReport, null, 2)}
+          </pre>
+        )}
+      </Modal>
+    </div>
   );
 }

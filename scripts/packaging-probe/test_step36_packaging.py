@@ -14,6 +14,7 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import build_runtime_bundle  # noqa: E402
 import generate_sbom  # noqa: E402
 import package_installer  # noqa: E402
 import signing_scaffold  # noqa: E402
@@ -92,6 +93,65 @@ class Step36PackagingTests(unittest.TestCase):
             self.assertIn("MicrosoftEdgeWebView2RuntimeInstallerX64.exe", text)
             self.assertIn("/silent /install", text)
             self.assertIn("$LOCALAPPDATA\\RJDeskTop", text)
+
+    def test_deployment_config_requires_https_and_embeds_ca_cert(self) -> None:
+        with self.assertRaises(RuntimeError):
+            package_installer.validate_deployment_config_inputs(cloud_base_url="")
+        with self.assertRaises(RuntimeError):
+            package_installer.validate_deployment_config_inputs(cloud_base_url="http://127.0.0.1:8787")
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle_res = Path(td) / "Resources"
+            url, pem = package_installer.validate_deployment_config_inputs(
+                cloud_base_url="https://cloud.example.invalid:18443/",
+                ca_cert_pem="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+            )
+            self.assertEqual(url, "https://cloud.example.invalid:18443")
+            summary = package_installer.write_and_verify_deployment_config(
+                bundle_res,
+                cloud_base_url=url,
+                ca_cert_pem=pem,
+            )
+            self.assertTrue(summary["https_verified"])
+            self.assertTrue(summary["ca_cert_embedded"])
+            self.assertTrue((bundle_res / "deployment-config.json").is_file())
+            self.assertTrue((bundle_res / "deployment-ca.crt").is_file())
+
+            # Tamper URL to http:// and confirm assertion rejects it
+            cfg = json.loads((bundle_res / "deployment-config.json").read_text(encoding="utf-8"))
+            cfg["cloud_base_url"] = "http://cloud.example.invalid"
+            (bundle_res / "deployment-config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                package_installer.assert_deployment_config_valid(bundle_res)
+
+    def test_windows_opencode_offline_env_preserves_csprng_vars(self) -> None:
+        env_win = build_runtime_bundle.build_opencode_offline_env(
+            Path("C:/runtime/node/node.exe"),
+            Path("C:/runtime/opencode_plugin_deps/node_modules"),
+            platform_name="win32",
+            base_env={
+                "SYSTEMROOT": r"C:\Windows",
+                "WINDIR": r"C:\Windows",
+                "TEMP": r"C:\Temp",
+                "TMP": r"C:\Temp",
+                "SECRET_TOKEN": "should-be-stripped",
+                "HOME": r"C:\Users\dev",
+            },
+        )
+        self.assertEqual(env_win["SystemRoot"], r"C:\Windows")
+        self.assertEqual(env_win["WINDIR"], r"C:\Windows")
+        self.assertEqual(env_win["TEMP"], r"C:\Temp")
+        self.assertEqual(env_win["TMP"], r"C:\Temp")
+        self.assertNotIn("SECRET_TOKEN", env_win)
+        self.assertNotIn("HOME", env_win)
+
+        env_unix = build_runtime_bundle.build_opencode_offline_env(
+            Path("/runtime/node/bin/node"),
+            Path("/runtime/opencode_plugin_deps/node_modules"),
+            platform_name="darwin",
+            base_env={"SystemRoot": "ignored", "HOME": "/Users/dev"},
+        )
+        self.assertEqual(set(env_unix.keys()), {"PATH", "NODE_PATH"})
 
 
 if __name__ == "__main__":

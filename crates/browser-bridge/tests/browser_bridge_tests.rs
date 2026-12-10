@@ -1,9 +1,66 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+static CHROMIUM_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn repo_bundled_runtime_root() -> Option<PathBuf> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/runtime-bundle");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let candidates = ["macos-arm64/runtime", "macos-x86_64/runtime"];
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let candidates = ["macos-x86_64/runtime", "macos-arm64/runtime"];
+    #[cfg(target_os = "windows")]
+    let candidates = ["windows-x64/runtime"];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates = ["linux-x64/runtime"];
+
+    candidates.iter().map(|rel| base.join(rel)).find(|dir| {
+        dir.join(rj_browser_bridge::BUNDLED_CHROMIUM_REL_PATH)
+            .is_file()
+    })
+}
+
+fn resolve_test_chromium(test_name: &str) -> Option<(PathBuf, &'static str)> {
+    let _env_guard = CHROMIUM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let repo_bundled = repo_bundled_runtime_root();
+    let Some((chrome_bin, chrome_src)) =
+        rj_browser_bridge::resolve_managed_chromium_binary(repo_bundled.as_deref(), None)
+    else {
+        eprintln!("SKIP {test_name}: bundled/override Chrome for Testing binary not found");
+        return None;
+    };
+    if chrome_src == "system_fallback" {
+        eprintln!(
+            "SKIP {test_name}: refusing system browser fallback ({}); only bundled Chrome for Testing or explicit RJ_CHROMIUM_BIN is allowed",
+            chrome_bin.display()
+        );
+        return None;
+    }
+    eprintln!(
+        "{test_name} using Chromium ({chrome_src}): {}",
+        chrome_bin.display()
+    );
+    Some((chrome_bin, chrome_src))
+}
+
+fn dummy_sleep_command() -> std::process::Command {
+    #[cfg(unix)]
+    {
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30");
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        cmd
+    }
+}
 
 use futures_util::{SinkExt, StreamExt};
 use http::{Request, Response, StatusCode};
@@ -13,8 +70,9 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rj_browser_bridge::{
     start_filtered_cdp_proxy, BrowserApprovalMode, BrowserAuditAction, BrowserBridgeError,
-    BrowserBridgePolicy, BrowserBridgeService, BrowserSubmitRequest, CdpClientSession,
-    HumanSubmitApproval,
+    BrowserBridgePolicy, BrowserBridgeService, BrowserControlMode, BrowserReadingFocus,
+    BrowserSubmitRequest, CdpClientSession, HumanSubmitApproval, SubmitApprovalStatus,
+    SubmitInitiator,
 };
 use rj_egress_proxy::{
     DnsFuture, DnsResolver, EgressError, EgressPolicy, EgressProxyService, RunModeKind,
@@ -736,16 +794,9 @@ async fn cdp_session_and_filtered_proxy_intercept_ws_file_chooser_post_and_set_f
 
 #[tokio::test]
 async fn real_chrome_cdp_enforces_isolated_profile_blocks_bypasses_and_cleans_up() {
-    let Some((chrome_bin, chrome_src)) =
-        rj_browser_bridge::resolve_managed_chromium_binary(None, None)
-    else {
-        eprintln!("SKIP real_chrome_cdp test: managed/system Chrome binary not found");
+    let Some((chrome_bin, _chrome_src)) = resolve_test_chromium("real_chrome_cdp") else {
         return;
     };
-    eprintln!(
-        "real_chrome_cdp using Chromium ({chrome_src}): {}",
-        chrome_bin.display()
-    );
 
     let tmp = tempfile::tempdir().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -753,8 +804,7 @@ async fn real_chrome_cdp_enforces_isolated_profile_blocks_bypasses_and_cleans_up
     let local_port = start_local_http_server(Arc::clone(&hits), Arc::clone(&posts)).await;
 
     let supervisor = Arc::new(LocalRunSupervisor::new());
-    let mut dummy_cmd = std::process::Command::new("/bin/sleep");
-    dummy_cmd.arg("30");
+    let dummy_cmd = dummy_sleep_command();
     let run_id = "run-real-chrome";
     supervisor
         .spawn_supervised(run_id, "task-real-chrome", dummy_cmd, None)
@@ -1012,4 +1062,421 @@ fn step35_bundled_chromium_is_prioritized_over_override_and_system() {
     let (svc_bin, svc_src) = bridge.resolve_chromium_binary(None).unwrap();
     assert_eq!(svc_bin, override_bin);
     assert_eq!(svc_src, "bundled");
+}
+
+#[test]
+fn p2_107_release_policy_rejects_override_and_system_fallback_when_bundled_missing() {
+    let _env_guard = CHROMIUM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_runtime_root = tmp.path().join("runtime-no-chromium");
+    std::fs::create_dir_all(&empty_runtime_root).unwrap();
+
+    let override_bin = tmp.path().join("fake-override-chrome");
+    std::fs::write(&override_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let _guard = EnvRestore {
+        key: "RJ_CHROMIUM_BIN",
+        prev: std::env::var_os("RJ_CHROMIUM_BIN"),
+    };
+    std::env::set_var("RJ_CHROMIUM_BIN", &override_bin);
+
+    // In strict release policy, even when RJ_CHROMIUM_BIN, explicit override, or system Chrome
+    // exists, missing bundled Chromium MUST fail resolution.
+    let resolved_strict = rj_browser_bridge::resolve_managed_chromium_binary_with_policy(
+        Some(&empty_runtime_root),
+        Some(&override_bin),
+        true,
+    );
+    assert!(
+        resolved_strict.is_none(),
+        "strict release policy must reject RJ_CHROMIUM_BIN / override / system fallback: {resolved_strict:?}"
+    );
+
+    let egress = Arc::new(EgressProxyService::new());
+    let bridge = BrowserBridgeService::new(egress);
+    bridge.set_strict_release_policy(true);
+    bridge.set_bundled_chromium_error(Some("随包 Chromium 缺失或自检未通过".into()));
+
+    let err = bridge
+        .resolve_chromium_binary(Some(&override_bin))
+        .expect_err(
+            "strict release BrowserBridgeService must fail when bundled Chromium is missing",
+        );
+    assert!(
+        err.to_string().contains("随包 Chromium"),
+        "unexpected error message: {err}"
+    );
+
+    // Only setting a verified bundled Chromium path succeeds in strict release mode.
+    let bundled_bin = empty_runtime_root.join(rj_browser_bridge::BUNDLED_CHROMIUM_REL_PATH);
+    std::fs::create_dir_all(bundled_bin.parent().unwrap()).unwrap();
+    std::fs::write(&bundled_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    bridge.set_bundled_chromium_path(Some(bundled_bin.clone()));
+    let (ok_bin, ok_src) = bridge.resolve_chromium_binary(Some(&override_bin)).unwrap();
+    assert_eq!(ok_bin, bundled_bin);
+    assert_eq!(ok_src, "bundled");
+}
+
+#[tokio::test]
+async fn step37g_takeover_pauses_role_enforces_user_submit_approval_even_in_full_permission_and_stops_cleanly(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let local_port = start_local_http_server(Arc::clone(&hits), Arc::clone(&posts)).await;
+
+    let egress = Arc::new(EgressProxyService::new());
+    let bridge = BrowserBridgeService::new(egress);
+    let mut policy = testing_policy_allowing_local_port(local_port);
+    policy.user_personal_identifiers =
+        vec!["linyue@rj.example".to_string(), "13800138000".to_string()];
+
+    let run_id = "run-37g-panel";
+    let profile_dir = bridge
+        .prepare_run(
+            run_id,
+            tmp.path(),
+            policy,
+            BrowserApprovalMode::FullPermission,
+            None,
+        )
+        .await
+        .unwrap();
+    bridge
+        .bind_run_context(run_id, "task-37g", "r-researcher", "研究员", "hermes")
+        .unwrap();
+    bridge
+        .set_reading_focus(
+            run_id,
+            Some(BrowserReadingFocus {
+                label: "研究员正在读取".into(),
+                excerpt: "三单匹配与容差规则".into(),
+                x_pct: 10,
+                y_pct: 32,
+                width_pct: 80,
+                height_pct: 22,
+            }),
+        )
+        .unwrap();
+
+    // 1. Role navigates read-only (GET 200) -> page recorded in panel history
+    let page1 = format!("http://127.0.0.1:{local_port}/page1");
+    let nav1 = bridge
+        .navigate_readonly(run_id, &page1, "research_read")
+        .await
+        .unwrap();
+    assert_eq!(nav1.status, 200);
+    let view1 = bridge.session_view_for_run(run_id).unwrap();
+    assert_eq!(view1.control_mode, BrowserControlMode::RoleBrowsing);
+    assert_eq!(view1.pages.len(), 1);
+    assert_eq!(view1.pages[0].method, "GET");
+    assert_eq!(view1.pages[0].status, 200);
+
+    // 2. Role is strictly prohibited from filling user personal information
+    let pii_err = bridge
+        .request_or_queue_submit(
+            run_id,
+            BrowserSubmitRequest {
+                url: format!("http://127.0.0.1:{local_port}/form"),
+                method: "POST".into(),
+                content_type: Some("application/x-www-form-urlencoded".into()),
+                body: b"email=linyue@rj.example&company=test".to_vec(),
+                purpose: "role_form".into(),
+            },
+            Some("提交白皮书表单".into()),
+            SubmitInitiator::Role,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        pii_err,
+        BrowserBridgeError::PersonalInfoBlocked(_)
+    ));
+
+    // 3. User takes over -> role browsing MUST pause immediately
+    let view_takeover = bridge.takeover_run(run_id).unwrap();
+    assert_eq!(view_takeover.control_mode, BrowserControlMode::UserTakeover);
+    let paused_err = bridge
+        .navigate_readonly(run_id, &page1, "role_while_takeover")
+        .await
+        .unwrap_err();
+    assert_eq!(paused_err, BrowserBridgeError::PausedByUserTakeover);
+
+    // 4. During user takeover, SSRF/file:// restrictions MUST remain active
+    assert_eq!(
+        bridge
+            .user_navigate(run_id, "file:///etc/passwd", "user_file_probe")
+            .await
+            .unwrap_err(),
+        BrowserBridgeError::FileSchemeBlocked
+    );
+    let ssrf_err = bridge
+        .user_navigate(
+            run_id,
+            "http://169.254.169.254/latest/meta-data/",
+            "user_ssrf_probe",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ssrf_err,
+        BrowserBridgeError::Egress(EgressError::BlockedAddress { .. })
+    ));
+
+    // User navigates to a second authorized page, then tests Back / Forward / Reload
+    let page2 = format!("http://127.0.0.1:{local_port}/page2");
+    bridge
+        .user_navigate(run_id, &page2, "user_nav_2")
+        .await
+        .unwrap();
+    let v_back = bridge.user_history_nav(run_id, "back", None).await.unwrap();
+    assert_eq!(v_back.current_page_index, 0);
+    let v_fwd = bridge
+        .user_history_nav(run_id, "forward", None)
+        .await
+        .unwrap();
+    assert_eq!(v_fwd.current_page_index, 1);
+    let _ = bridge
+        .user_history_nav(run_id, "reload", None)
+        .await
+        .unwrap();
+
+    // 5. Even during UserTakeover AND FullPermission, non-GET submission STILL requires explicit human approval!
+    let submit_url = format!("http://127.0.0.1:{local_port}/submit");
+    let unapproved_err = bridge
+        .submit_non_get(
+            run_id,
+            BrowserSubmitRequest {
+                url: submit_url.clone(),
+                method: "POST".into(),
+                content_type: Some("application/json".into()),
+                body: br#"{"note":"ok"}"#.to_vec(),
+                purpose: "takeover_post".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unapproved_err,
+        BrowserBridgeError::HumanApprovalRequired { .. }
+    ));
+
+    let pending = bridge
+        .request_or_queue_submit(
+            run_id,
+            BrowserSubmitRequest {
+                url: submit_url.clone(),
+                method: "POST".into(),
+                content_type: Some("application/json".into()),
+                body: br#"{"note":"ok"}"#.to_vec(),
+                purpose: "takeover_post".into(),
+            },
+            Some("提交测试表单".into()),
+            SubmitInitiator::UserTakeover,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.status, SubmitApprovalStatus::Pending);
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+
+    // Allow once -> succeeds once, then second reuse MUST fail
+    let (decided, res_opt) = bridge
+        .decide_submit_approval(run_id, &pending.approval_id, true, "林悦")
+        .await
+        .unwrap();
+    assert_eq!(decided.status, SubmitApprovalStatus::AllowedOnce);
+    assert_eq!(res_opt.unwrap().status, 200);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    let replay_err = bridge
+        .submit_non_get(
+            run_id,
+            BrowserSubmitRequest {
+                url: submit_url,
+                method: "POST".into(),
+                content_type: Some("application/json".into()),
+                body: br#"{"note":"ok"}"#.to_vec(),
+                purpose: "takeover_post_replay".into(),
+            },
+            Some(&pending.approval_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(replay_err, BrowserBridgeError::InvalidApproval(_)));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    // 6. Hand back to role -> role can browse again, user history nav rejected
+    let v_handback = bridge.handback_run(run_id).unwrap();
+    assert_eq!(v_handback.control_mode, BrowserControlMode::RoleBrowsing);
+    assert_eq!(
+        bridge
+            .user_history_nav(run_id, "back", None)
+            .await
+            .unwrap_err(),
+        BrowserBridgeError::UserTakeoverRequired
+    );
+    bridge
+        .navigate_readonly(run_id, &page1, "role_resumed")
+        .await
+        .unwrap();
+
+    // 7. Stop by user -> profile deleted immediately, role blocked, history/blocked retained for replay
+    let v_stopped = bridge.stop_run_by_user(run_id, None).unwrap();
+    assert_eq!(v_stopped.control_mode, BrowserControlMode::UserStopped);
+    assert!(
+        !profile_dir.exists(),
+        "temporary profile must be deleted on stop"
+    );
+    assert_eq!(
+        bridge
+            .navigate_readonly(run_id, &page1, "after_stop")
+            .await
+            .unwrap_err(),
+        BrowserBridgeError::StoppedByUser
+    );
+    assert!(v_stopped.pages.len() >= 3);
+    assert!(!v_stopped.blocked_events.is_empty());
+
+    let replay_view = bridge
+        .user_history_nav(run_id, "go", Some(0))
+        .await
+        .unwrap();
+    assert_eq!(replay_view.current_page_index, 0);
+}
+
+#[test]
+fn p1_50_windows_io_pipes_arg_format_never_uses_tcp_port() {
+    let arg = rj_browser_bridge::format_windows_io_pipes_arg(128, 256);
+    assert_eq!(arg, "--remote-debugging-io-pipes=128,256");
+    assert!(!arg.contains("--remote-debugging-port"));
+}
+
+#[cfg(windows)]
+#[test]
+fn p1_50_windows_inheritable_pipes_are_valid_pipe_handles() {
+    let pipes = rj_browser_bridge::service::create_windows_cdp_pipes().unwrap();
+    assert!(pipes.child_read_handle > 0);
+    assert!(pipes.child_write_handle > 0);
+    assert_ne!(pipes.child_read_handle, pipes.child_write_handle);
+    let arg = rj_browser_bridge::format_windows_io_pipes_arg(
+        pipes.child_read_handle,
+        pipes.child_write_handle,
+    );
+    assert!(arg.starts_with("--remote-debugging-io-pipes="));
+}
+
+#[tokio::test]
+async fn step37g_real_chrome_cdp_captures_screenshot_and_enforces_takeover_restrictions() {
+    let Some((chrome_bin, _chrome_src)) = resolve_test_chromium("step37g_real_chrome_cdp") else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let local_port = start_local_http_server(Arc::clone(&hits), Arc::clone(&posts)).await;
+
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let dummy_cmd = dummy_sleep_command();
+    let run_id = "run-37g-real-chrome";
+    supervisor
+        .spawn_supervised(run_id, "task-37g-real", dummy_cmd, None)
+        .unwrap();
+
+    struct Cleanup {
+        bridge: BrowserBridgeService,
+        supervisor: Arc<LocalRunSupervisor>,
+        run_id: &'static str,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.bridge.cleanup_run(self.run_id);
+            let _ = self.supervisor.stop_run(self.run_id);
+        }
+    }
+
+    let egress = Arc::new(EgressProxyService::new());
+    let bridge = BrowserBridgeService::new(egress);
+    let _cleanup = Cleanup {
+        bridge: bridge.clone(),
+        supervisor: supervisor.clone(),
+        run_id,
+    };
+    let policy = testing_policy_allowing_local_port(local_port);
+    let profile_dir = bridge
+        .prepare_run(
+            run_id,
+            tmp.path(),
+            policy,
+            BrowserApprovalMode::FullPermission,
+            Some(&supervisor),
+        )
+        .await
+        .unwrap();
+    bridge
+        .bind_run_context(run_id, "task-37g-real", "r-researcher", "研究员", "hermes")
+        .unwrap();
+
+    bridge
+        .launch_managed_chromium(run_id, &chrome_bin, &supervisor, true)
+        .await
+        .unwrap();
+
+    let url = format!("http://127.0.0.1:{local_port}/hello");
+    bridge
+        .navigate_readonly(run_id, &url, "real_chrome_37g")
+        .await
+        .unwrap();
+    let view = bridge.session_view_for_run(run_id).unwrap();
+    assert!(view.cdp_attached);
+    assert_eq!(view.pages.len(), 1);
+    assert!(
+        view.pages[0]
+            .snapshot_png_base64
+            .as_deref()
+            .is_some_and(|b64| b64.len() > 100),
+        "real Chrome must capture non-empty PNG screenshot for live panel and ended replay"
+    );
+
+    // Takeover -> reload works, role navigation paused, unapproved POST & file:// remain blocked
+    bridge.takeover_run(run_id).unwrap();
+    assert_eq!(
+        bridge
+            .navigate_readonly(run_id, &url, "paused")
+            .await
+            .unwrap_err(),
+        BrowserBridgeError::PausedByUserTakeover
+    );
+    let reloaded = bridge
+        .user_history_nav(run_id, "reload", None)
+        .await
+        .unwrap();
+    assert!(reloaded.pages[0].snapshot_png_base64.is_some());
+    assert_eq!(
+        bridge
+            .user_navigate(run_id, "file:///etc/hosts", "takeover_file_probe")
+            .await
+            .unwrap_err(),
+        BrowserBridgeError::FileSchemeBlocked
+    );
+
+    // Stop -> closes Chrome & deletes profile, retains snapshot for replay
+    let stopped = bridge.stop_run_by_user(run_id, Some(&supervisor)).unwrap();
+    assert_eq!(stopped.control_mode, BrowserControlMode::UserStopped);
+    assert!(!profile_dir.exists());
+    assert!(stopped.pages[0].snapshot_png_base64.is_some());
 }

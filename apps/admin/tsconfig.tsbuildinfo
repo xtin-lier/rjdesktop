@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/auth.ts","./src/main.tsx","./src/components/marketadmintab.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/auth.ts","./src/main.tsx","./src/types.ts","./src/components/archivetab.tsx","./src/components/gitlabtab.tsx","./src/components/marketadmintab.tsx","./src/components/projectstab.tsx","./src/components/providerstab.tsx","./src/components/usagetab.tsx","./src/components/userstab.tsx","./src/components/ui.tsx","./src/utils/formatters.ts"],"version":"5.9.3"}

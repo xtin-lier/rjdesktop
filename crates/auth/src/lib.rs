@@ -60,6 +60,14 @@ pub struct OidcConfig {
 
 impl Default for OidcConfig {
     fn default() -> Self {
+        if !cfg!(debug_assertions) {
+            return Self {
+                cloud_base_url: String::new(),
+                client_id: "rjdesktop".to_string(),
+                scopes: "openid profile email".to_string(),
+                ca_cert_path: None,
+            };
+        }
         let cloud_base_url = std::env::var("RJ_CLOUD_BASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -79,11 +87,30 @@ impl Default for OidcConfig {
 }
 
 /// Build a `reqwest::Client` that optionally trusts an additional PEM CA certificate
-/// (from `ca_cert_path` or `RJ_CLOUD_CA_CERT` env var) while preserving full TLS & SAN checks.
+/// (from `ca_cert_path`, or `RJ_CLOUD_CA_CERT` env var in debug/test builds) while preserving full TLS & SAN checks.
 pub fn build_cloud_http_client(
     ca_cert_path: Option<&str>,
     timeout: Duration,
     use_no_proxy: bool,
+) -> Result<reqwest::Client, AuthError> {
+    build_cloud_http_client_inner(ca_cert_path, timeout, use_no_proxy, true)
+}
+
+/// Builds an HTTP client using strictly the explicit deployment `ca_cert_path` (never reading debug env vars),
+/// matching release desktop runtime behavior and preserving full TLS & SAN checks (P1-47).
+pub fn build_cloud_http_client_strict(
+    ca_cert_path: Option<&str>,
+    timeout: Duration,
+    use_no_proxy: bool,
+) -> Result<reqwest::Client, AuthError> {
+    build_cloud_http_client_inner(ca_cert_path, timeout, use_no_proxy, false)
+}
+
+fn build_cloud_http_client_inner(
+    ca_cert_path: Option<&str>,
+    timeout: Duration,
+    use_no_proxy: bool,
+    allow_debug_env: bool,
 ) -> Result<reqwest::Client, AuthError> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
     if use_no_proxy {
@@ -94,10 +121,14 @@ pub fn build_cloud_http_client(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            std::env::var("RJ_CLOUD_CA_CERT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            if allow_debug_env && cfg!(debug_assertions) {
+                std::env::var("RJ_CLOUD_CA_CERT")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
         });
     if let Some(path) = resolved_path {
         let pem = std::fs::read(&path).map_err(|e| {
@@ -112,6 +143,53 @@ pub fn build_cloud_http_client(
     builder
         .build()
         .map_err(|e| AuthError::InvalidConfig(e.to_string()))
+}
+
+/// Formats a `reqwest::Error` from a cloud request into a concise Chinese failure message without leaking tokens.
+pub fn format_cloud_request_error(endpoint: &str, err: &reqwest::Error) -> String {
+    let mut chain = String::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if !chain.is_empty() {
+            chain.push_str(": ");
+        }
+        chain.push_str(&e.to_string());
+        cur = e.source();
+    }
+    let lower = chain.to_ascii_lowercase();
+    let reason = if lower.contains("certificate")
+        || lower.contains("unknown issuer")
+        || lower.contains("self-signed")
+        || lower.contains("tls")
+        || lower.contains("handshake")
+        || lower.contains("webpki")
+    {
+        "证书校验失败（未受信 CA 或证书域名/IP 不匹配）"
+    } else if err.is_timeout() || lower.contains("timed out") {
+        "连接超时"
+    } else if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+    {
+        "域名解析失败"
+    } else if lower.contains("connection refused") {
+        "连接被拒绝（服务未监听或端口不可达）"
+    } else if err.is_connect() {
+        "无法建立网络连接"
+    } else {
+        "网络请求失败"
+    };
+    let raw_err = err.to_string();
+    let clean_err = if let Some(u) = err.url() {
+        raw_err.replace(
+            u.as_str(),
+            &format!("{}://{}", u.scheme(), u.host_str().unwrap_or("cloud")),
+        )
+    } else {
+        raw_err
+    };
+    format!("云端 {endpoint} 不可达（失败关闭）：{reason}（{clean_err}）")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -378,6 +456,11 @@ impl AuthManager {
     /// Check connectivity to cloud `/health` and OIDC discovery.
     pub async fn check_network_diagnostics(&self) -> Result<OidcDiscovery, AuthError> {
         let cfg = self.config();
+        if cfg.cloud_base_url.trim().is_empty() {
+            return Err(AuthError::InvalidConfig(
+                "安装包缺少部署配置：未配置企业云端地址".into(),
+            ));
+        }
         let health_url = format!("{}/health", cfg.cloud_base_url.trim_end_matches('/'));
         let resp = self
             .http_client()?
@@ -396,6 +479,11 @@ impl AuthManager {
 
     pub async fn discover(&self) -> Result<OidcDiscovery, AuthError> {
         let cfg = self.config();
+        if cfg.cloud_base_url.trim().is_empty() {
+            return Err(AuthError::InvalidConfig(
+                "安装包缺少部署配置：未配置企业云端地址".into(),
+            ));
+        }
         let url = format!(
             "{}/.well-known/openid-configuration",
             cfg.cloud_base_url.trim_end_matches('/')
@@ -699,6 +787,30 @@ impl AuthManager {
             .write()
             .map_err(|_| AuthError::Protocol("session lock poisoned".into()))?;
         *guard = Some(ActiveSession { identity, tokens });
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_raw_config_for_test(&self, config: OidcConfig) -> Result<(), AuthError> {
+        let client = build_cloud_http_client(
+            config.ca_cert_path.as_deref(),
+            Duration::from_secs(15),
+            false,
+        )?;
+        {
+            let mut guard = self
+                .config
+                .write()
+                .map_err(|_| AuthError::Protocol("config lock poisoned".into()))?;
+            *guard = config;
+        }
+        {
+            let mut http_guard = self
+                .http
+                .write()
+                .map_err(|_| AuthError::Protocol("http client lock poisoned".into()))?;
+            *http_guard = client;
+        }
         Ok(())
     }
 }

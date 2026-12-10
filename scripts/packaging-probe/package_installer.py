@@ -27,6 +27,7 @@ import sys
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -51,6 +52,94 @@ WEBVIEW2_OFFLINE_URL = "https://go.microsoft.com/fwlink/?linkid=2124701"
 def read_app_version() -> str:
     conf = json.loads((REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
     return str(conf.get("version", "0.1.0"))
+
+
+def validate_deployment_config_inputs(
+    *,
+    cloud_base_url: str,
+    ca_cert_path: Path | None = None,
+    ca_cert_pem: str | None = None,
+) -> tuple[str, str | None]:
+    """Validate release deployment URL (must be HTTPS) and optional PEM CA certificate."""
+    raw_url = (cloud_base_url or "").strip().rstrip("/")
+    if not raw_url:
+        raise RuntimeError(
+            "Missing --cloud-base-url (or RJ_DEPLOY_CLOUD_BASE_URL); release installer requires HTTPS deployment config."
+        )
+    parsed = urlparse(raw_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError(
+            f"Deployment cloud_base_url must use https:// with a valid host, got '{cloud_base_url}'."
+        )
+
+    pem_text: str | None = None
+    if ca_cert_path is not None:
+        resolved_ca = Path(ca_cert_path).resolve()
+        if not resolved_ca.is_file():
+            raise RuntimeError(f"Deployment CA certificate not found at {resolved_ca}")
+        pem_text = resolved_ca.read_text(encoding="utf-8").strip()
+    elif ca_cert_pem is not None and ca_cert_pem.strip():
+        pem_text = ca_cert_pem.strip()
+
+    if pem_text is not None and "-----BEGIN CERTIFICATE-----" not in pem_text:
+        raise RuntimeError("Deployment CA certificate does not look like valid PEM data.")
+
+    return raw_url, (pem_text + "\n" if pem_text else None)
+
+
+def assert_deployment_config_valid(resource_dir: Path) -> dict[str, Any]:
+    """Assert that `deployment-config.json` exists inside the packaged bundle and uses HTTPS."""
+    cfg_path = resource_dir / "deployment-config.json"
+    if not cfg_path.is_file():
+        raise RuntimeError(f"Missing deployment-config.json in packaged bundle: {cfg_path}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if cfg.get("schema_version") != 1:
+        raise RuntimeError(f"Invalid deployment-config.json schema_version: {cfg.get('schema_version')!r}")
+    url = str(cfg.get("cloud_base_url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RuntimeError(f"Packaged deployment-config.json must have https:// cloud_base_url, got {url!r}")
+    ca_rel = cfg.get("ca_cert_relpath")
+    ca_embedded = False
+    if ca_rel:
+        rel_p = Path(str(ca_rel))
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            raise RuntimeError(f"Invalid ca_cert_relpath in deployment-config.json: {ca_rel!r}")
+        ca_file = resource_dir / rel_p
+        if not ca_file.is_file() or "-----BEGIN CERTIFICATE-----" not in ca_file.read_text(encoding="utf-8"):
+            raise RuntimeError(f"Bundled CA certificate missing or invalid at {ca_file}")
+        ca_embedded = True
+    return {
+        "config_path": str(cfg_path),
+        "cloud_base_url": url,
+        "https_verified": True,
+        "ca_cert_embedded": ca_embedded,
+        "ca_cert_relpath": ca_rel,
+    }
+
+
+def write_and_verify_deployment_config(
+    resource_dir: Path,
+    *,
+    cloud_base_url: str,
+    ca_cert_pem: str | None,
+) -> dict[str, Any]:
+    resource_dir.mkdir(parents=True, exist_ok=True)
+    ca_relpath: str | None = None
+    if ca_cert_pem:
+        ca_relpath = "deployment-ca.crt"
+        (resource_dir / ca_relpath).write_text(ca_cert_pem, encoding="utf-8")
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "cloud_base_url": cloud_base_url,
+    }
+    if ca_relpath:
+        payload["ca_cert_relpath"] = ca_relpath
+    (resource_dir / "deployment-config.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return assert_deployment_config_valid(resource_dir)
 
 
 def assert_production_binary_embeds_frontend(binary_path: Path, dist_dir: Path) -> dict[str, Any]:
@@ -204,6 +293,8 @@ def package_macos_installer(
     runtime_src: Path,
     out_dir: Path,
     sign_mode: str,
+    cloud_base_url: str,
+    ca_cert_pem: str | None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     app_bundle = out_dir / "RJDeskTop.app"
@@ -219,6 +310,11 @@ def package_macos_installer(
     write_macos_info_plist(contents, version, target)
     shutil.copy2(REPO_ROOT / "apps" / "desktop" / "src-tauri" / "icons" / "icon.icns", resources_dir / "icon.icns")
     shutil.copy2(REPO_ROOT / "contracts" / "platform-capabilities.json", resources_dir / "platform-capabilities.json")
+    write_and_verify_deployment_config(
+        resources_dir,
+        cloud_base_url=cloud_base_url,
+        ca_cert_pem=ca_cert_pem,
+    )
 
     for name, src_bin in binaries.items():
         dst = macos_dir / name
@@ -291,6 +387,7 @@ def package_macos_installer(
 
     app_arch = probe.inspect_binary_arch(macos_dir / "rjdesktop-app")
     app_prod = probe.probe_tauri_shell(REPO_ROOT, str(macos_dir / "rjdesktop-app"))
+    deployment_check = assert_deployment_config_valid(resources_dir)
     return {
         "target": target,
         "version": version,
@@ -301,6 +398,7 @@ def package_macos_installer(
         "app_bundle_path": str(app_bundle),
         "app_binary_arch": app_arch,
         "production_binary_check": app_prod,
+        "deployment_config": deployment_check,
         "sbom": sbom_summary,
         "signing": sign_report,
         "pre_dmg_signing_ok": sign_pre_dmg.get("codesign_verify_deep_strict", False),
@@ -384,6 +482,8 @@ def package_windows_installer(
     cache_dir: Path,
     sign_mode: str,
     skip_webview2: bool,
+    cloud_base_url: str,
+    ca_cert_pem: str | None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = out_dir / "RJDeskTop-windows-x64"
@@ -393,6 +493,11 @@ def package_windows_installer(
 
     shutil.copy2(REPO_ROOT / "apps" / "desktop" / "src-tauri" / "icons" / "icon.ico", stage_dir / "icon.ico")
     shutil.copy2(REPO_ROOT / "contracts" / "platform-capabilities.json", stage_dir / "platform-capabilities.json")
+    write_and_verify_deployment_config(
+        stage_dir,
+        cloud_base_url=cloud_base_url,
+        ca_cert_pem=ca_cert_pem,
+    )
     for name, src_bin in binaries.items():
         shutil.copy2(src_bin, stage_dir / f"{name}.exe")
 
@@ -458,6 +563,7 @@ def package_windows_installer(
     (out_dir / f"{installer_path.name}.sha256").write_text(f"{inst_sha}  {installer_path.name}\n", encoding="utf-8")
 
     win_prod = probe.probe_tauri_shell(REPO_ROOT, str(stage_dir / "rjdesktop-app.exe"))
+    deployment_check = assert_deployment_config_valid(stage_dir)
     return {
         "target": "windows-x64",
         "version": version,
@@ -469,6 +575,7 @@ def package_windows_installer(
         "webview2_offline_bundled": wv2_dest is not None,
         "app_binary_arch": probe.inspect_binary_arch(stage_dir / "rjdesktop-app.exe"),
         "production_binary_check": win_prod,
+        "deployment_config": deployment_check,
         "sbom": sbom_summary,
         "signing": sign_report,
     }
@@ -480,15 +587,36 @@ def main() -> int:
     parser.add_argument("--out-dir", help="Installer output dir (default: target/installers/<target>)")
     parser.add_argument("--cache-dir", help="Download cache dir (default: target/runtime-bundle/cache)")
     parser.add_argument("--staged-runtime", help="Pre-staged runtime directory (runs build_runtime_bundle if omitted)")
+    parser.add_argument(
+        "--cloud-base-url",
+        default=os.environ.get("RJ_DEPLOY_CLOUD_BASE_URL", ""),
+        help="HTTPS enterprise cloud base URL embedded into deployment-config.json",
+    )
+    parser.add_argument(
+        "--ca-cert",
+        default=os.environ.get("RJ_DEPLOY_CA_CERT_PATH", ""),
+        help="Optional PEM CA certificate file embedded into bundle (e.g. deploy/certs/ca.crt)",
+    )
+    parser.add_argument(
+        "--ca-cert-pem",
+        default=os.environ.get("RJ_DEPLOY_CA_CERT_PEM", ""),
+        help="Optional inline PEM CA certificate content",
+    )
     parser.add_argument("--skip-frontend", action="store_true")
     parser.add_argument("--skip-cargo", action="store_true")
     parser.add_argument("--skip-webview2", action="store_true")
     parser.add_argument("--sign-mode", choices=("auto", "scaffold", "release"), default="auto")
     args = parser.parse_args()
 
+    cloud_base_url, ca_cert_pem = validate_deployment_config_inputs(
+        cloud_base_url=args.cloud_base_url,
+        ca_cert_path=Path(args.ca_cert) if args.ca_cert.strip() else None,
+        ca_cert_pem=args.ca_cert_pem if args.ca_cert_pem.strip() else None,
+    )
+
     version = read_app_version()
-    out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "target" / "installers" / args.target)
-    cache_dir = Path(args.cache_dir) if args.cache_dir else (REPO_ROOT / "target" / "runtime-bundle" / "cache")
+    out_dir = (Path(args.out_dir) if args.out_dir else (REPO_ROOT / "target" / "installers" / args.target)).resolve()
+    cache_dir = (Path(args.cache_dir) if args.cache_dir else (REPO_ROOT / "target" / "runtime-bundle" / "cache")).resolve()
 
     binaries = build_frontend_and_rust_binaries(
         rust_target=TARGET_TO_RUST[args.target],
@@ -497,9 +625,9 @@ def main() -> int:
     )
 
     if args.staged_runtime:
-        runtime_src = Path(args.staged_runtime)
+        runtime_src = Path(args.staged_runtime).resolve()
     else:
-        runtime_src = REPO_ROOT / "target" / "runtime-bundle" / args.target / "runtime"
+        runtime_src = (REPO_ROOT / "target" / "runtime-bundle" / args.target / "runtime").resolve()
         build_runtime_bundle.build_runtime_bundle(
             manifest_path=REPO_ROOT / "contracts" / "runtime-manifest.json",
             schema_path=REPO_ROOT / "contracts" / "runtime-manifest.schema.json",
@@ -517,6 +645,8 @@ def main() -> int:
             runtime_src=runtime_src,
             out_dir=out_dir,
             sign_mode=args.sign_mode,
+            cloud_base_url=cloud_base_url,
+            ca_cert_pem=ca_cert_pem,
         )
     else:
         summary = package_windows_installer(
@@ -527,6 +657,8 @@ def main() -> int:
             cache_dir=cache_dir,
             sign_mode=args.sign_mode,
             skip_webview2=args.skip_webview2,
+            cloud_base_url=cloud_base_url,
+            ca_cert_pem=ca_cert_pem,
         )
 
     manifest_out = out_dir / f"installer-manifest-{args.target}.json"

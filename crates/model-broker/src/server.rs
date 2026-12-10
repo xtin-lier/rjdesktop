@@ -76,6 +76,7 @@ struct RunState {
     revoked: bool,
     cancel_token: CancellationToken,
     total_usage: TokenUsage,
+    in_flight_requests: usize,
 }
 
 #[derive(Default)]
@@ -95,6 +96,9 @@ pub trait ModelBroker: Send + Sync {
     fn cancel_run(&self, run_id: &str) -> Result<(), ModelBrokerError>;
     fn revoke_run(&self, run_id: &str) -> Result<(), ModelBrokerError>;
     fn is_run_revoked(&self, run_id: &str) -> bool;
+    fn has_active_inference(&self, _run_id: &str) -> bool {
+        false
+    }
 }
 
 /// Thread-safe ModelBroker state and audit store.
@@ -687,6 +691,29 @@ impl ModelBrokerService {
         builder = apply_upstream_auth(builder, &reg.upstream_auth);
         builder = builder.body(outbound_body);
 
+        struct InFlightRequestGuard {
+            svc: ModelBrokerService,
+            run_id: String,
+        }
+        impl Drop for InFlightRequestGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.svc.inner.write() {
+                    if let Some(state) = guard.runs.get_mut(&self.run_id) {
+                        state.in_flight_requests = state.in_flight_requests.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(state) = guard.runs.get_mut(&run_id) {
+                state.in_flight_requests = state.in_flight_requests.saturating_add(1);
+            }
+        }
+        let in_flight_guard = InFlightRequestGuard {
+            svc: self.clone(),
+            run_id: run_id.clone(),
+        };
+
         let mut disconnect_guard = NonStreamingDisconnectGuard {
             svc: self.clone(),
             request_id: request_id.clone(),
@@ -795,6 +822,7 @@ impl ModelBrokerService {
             let mut upstream_stream = upstream_resp.bytes_stream();
 
             tokio::spawn(async move {
+                let _in_flight_guard = in_flight_guard;
                 let mut inspector = SseStreamInspector::default();
                 let termination;
 
@@ -918,6 +946,7 @@ impl ModelBrokerService {
 
         disconnect_guard.disarm();
         let (upstream_model, usage) = extract_from_json_response(protocol, &body_bytes);
+        drop(in_flight_guard);
         let undisclosed = is_upstream_model_undisclosed(upstream_model.as_deref());
         self.push_record(InferenceRecord {
             request_id,
@@ -954,6 +983,7 @@ impl ModelBroker for ModelBrokerService {
                 revoked: false,
                 cancel_token: CancellationToken::new(),
                 total_usage: TokenUsage::default(),
+                in_flight_requests: 0,
             },
         );
         Ok(())
@@ -1003,6 +1033,14 @@ impl ModelBroker for ModelBrokerService {
             .read()
             .ok()
             .and_then(|g| g.runs.get(run_id).map(|s| s.revoked))
+            .unwrap_or(false)
+    }
+
+    fn has_active_inference(&self, run_id: &str) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.runs.get(run_id).map(|s| s.in_flight_requests > 0))
             .unwrap_or(false)
     }
 }

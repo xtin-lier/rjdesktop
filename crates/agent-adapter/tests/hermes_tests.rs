@@ -2736,3 +2736,570 @@ async fn hermes_hosted_approval_callbacks_and_live_mode_switching() {
     broker_handle.shutdown();
     supervisor.cleanup_run_home(&env_runtime, run_id).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_52_hermes_idle_timeout_allows_active_event_stream_and_times_out_when_silent() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use uuid::Uuid;
+
+    let root = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let project_dir = root.path().join("proj-p152");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    let gw_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = gw_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let (mut write, mut read) = ws.split();
+                while let Some(Ok(Message::Text(txt))) = read.next().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").cloned().unwrap_or(json!(1));
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "session.create" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stored_session_id": "hermes-p152", "execution_generation": 1 }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                        "prompt.submit" => {
+                            let prompt_text = msg
+                                .pointer("/params/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let aid = format!("adm-{}", Uuid::new_v4().simple());
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "admission_id": aid }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                            if prompt_text == "ACTIVE_STREAM" {
+                                // Emit periodic events every 300ms for 1.5s (> 700ms idle timeout).
+                                for chunk in ["part1-", "part2-", "part3-", "part4-", "ok"] {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    let delta = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "gateway.event",
+                                        "params": {
+                                            "session_id": "hermes-p152",
+                                            "execution_generation": 1,
+                                            "type": "message.delta",
+                                            "payload": { "delta": chunk }
+                                        }
+                                    });
+                                    let _ = write.send(Message::Text(delta.to_string())).await;
+                                }
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gateway.event",
+                                    "params": {
+                                        "session_id": "hermes-p152",
+                                        "execution_generation": 1,
+                                        "admission_id": aid,
+                                        "type": "message.complete",
+                                        "payload": {}
+                                    }
+                                });
+                                let _ = write.send(Message::Text(done.to_string())).await;
+                            }
+                            // For "SILENT_HANG", emit nothing after ack -> must hit idle timeout.
+                        }
+                        _ => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let fake_bin = write_fake_gateway_launcher(root.path(), gw_port);
+    let paths = AccountRuntimePaths::new(root.path(), "acc-hermes-p152").unwrap();
+    let env_runtime = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let monitor = Arc::new(ControlledPointMonitor::new());
+    let broker = Arc::new(ModelBrokerService::new());
+    let broker_handle = broker.start_loopback_server().await.unwrap();
+
+    let adapter = HermesAdapter::new(
+        env_runtime.clone(),
+        supervisor.clone(),
+        monitor,
+        Some(broker),
+    )
+    .with_binary(&fake_bin)
+    .with_turn_timeouts(Duration::from_millis(700), Some(Duration::from_secs(10)));
+
+    let run_id = "run-hermes-p152";
+    let prepared = adapter
+        .prepare(AdapterPrepareRequest {
+            task_id: "task-hermes-p152".into(),
+            run_id: run_id.into(),
+            agent_id: "agent-hermes".into(),
+            cwd: project_dir.clone(),
+            project_root: Some(project_dir.clone()),
+            workspace_root: Some(root.path().to_path_buf()),
+            worktree_path: Some(project_dir),
+            resource_key: None,
+            model_catalog_id: "ark-code-latest".into(),
+            broker_base_url: format!("{}/v1", broker_handle.base_url()),
+            broker_run_secret: "sec-h-p152".into(),
+            approval_policy: ApprovalPolicy::OnRequest,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            allow_shell: false,
+            allow_plugins: false,
+            managed_instructions: "MANAGED".into(),
+            mcp_servers: vec![],
+            cli_binary: Some(fake_bin),
+        })
+        .await
+        .unwrap();
+
+    adapter.start(prepared).await.unwrap();
+
+    let active_reply = adapter.send_prompt(run_id, "ACTIVE_STREAM").await.unwrap();
+    assert_eq!(active_reply, "part1-part2-part3-part4-ok");
+
+    let silent_err = adapter
+        .send_prompt(run_id, "SILENT_HANG")
+        .await
+        .unwrap_err();
+    assert!(matches!(silent_err, AdapterError::Timeout(_)));
+
+    adapter.cancel(run_id).await.unwrap();
+    gw_handle.abort();
+    broker_handle.shutdown();
+    supervisor.cleanup_run_home(&env_runtime, run_id).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_144_hermes_idle_timeout_paused_during_active_tool_call() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use uuid::Uuid;
+
+    let root = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let project_dir = root.path().join("proj-p2144-tool");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    let gw_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = gw_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let (mut write, mut read) = ws.split();
+                while let Some(Ok(Message::Text(txt))) = read.next().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").cloned().unwrap_or(json!(1));
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "session.create" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stored_session_id": "hermes-p2144-tool", "execution_generation": 1 }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                        "prompt.submit" => {
+                            let prompt_text = msg
+                                .pointer("/params/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let aid = format!("adm-{}", Uuid::new_v4().simple());
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "admission_id": aid }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+
+                            let start_ev = json!({
+                                "jsonrpc": "2.0",
+                                "method": "gateway.event",
+                                "params": {
+                                    "session_id": "hermes-p2144-tool",
+                                    "execution_generation": 1,
+                                    "type": "tool.started",
+                                    "payload": { "call_id": "tc-p2144-1", "name": "slow_tool" }
+                                }
+                            });
+                            let _ = write.send(Message::Text(start_ev.to_string())).await;
+
+                            if prompt_text == "LONG_TOOL" {
+                                // Silent for 1.3s (> 500ms idle timeout) while tool is running.
+                                tokio::time::sleep(Duration::from_millis(1300)).await;
+                                let end_ev = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gateway.event",
+                                    "params": {
+                                        "session_id": "hermes-p2144-tool",
+                                        "execution_generation": 1,
+                                        "type": "tool.completed",
+                                        "payload": { "call_id": "tc-p2144-1", "name": "slow_tool" }
+                                    }
+                                });
+                                let _ = write.send(Message::Text(end_ev.to_string())).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gateway.event",
+                                    "params": {
+                                        "session_id": "hermes-p2144-tool",
+                                        "execution_generation": 1,
+                                        "admission_id": aid,
+                                        "type": "message.complete",
+                                        "payload": { "text": "TOOL_CALL_DONE" }
+                                    }
+                                });
+                                let _ = write.send(Message::Text(done.to_string())).await;
+                            }
+                            // For "HUNG_TOOL", tool never completes -> must still obey turn_max_timeout.
+                        }
+                        _ => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let fake_bin = write_fake_gateway_launcher(root.path(), gw_port);
+    let paths = AccountRuntimePaths::new(root.path(), "acc-hermes-p2144-tool").unwrap();
+    let env_runtime = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let monitor = Arc::new(ControlledPointMonitor::new());
+    let broker = Arc::new(ModelBrokerService::new());
+    let broker_handle = broker.start_loopback_server().await.unwrap();
+
+    let adapter = HermesAdapter::new(
+        env_runtime.clone(),
+        supervisor.clone(),
+        monitor.clone(),
+        Some(broker.clone()),
+    )
+    .with_binary(&fake_bin)
+    .with_turn_timeouts(Duration::from_millis(500), Some(Duration::from_secs(10)));
+
+    let run_id = "run-hermes-p2144-tool";
+    let prepared = adapter
+        .prepare(AdapterPrepareRequest {
+            task_id: "task-hermes-p2144-tool".into(),
+            run_id: run_id.into(),
+            agent_id: "agent-hermes".into(),
+            cwd: project_dir.clone(),
+            project_root: Some(project_dir.clone()),
+            workspace_root: Some(root.path().to_path_buf()),
+            worktree_path: Some(project_dir.clone()),
+            resource_key: None,
+            model_catalog_id: "ark-code-latest".into(),
+            broker_base_url: format!("{}/v1", broker_handle.base_url()),
+            broker_run_secret: "sec-h-p2144-t".into(),
+            approval_policy: ApprovalPolicy::OnRequest,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            allow_shell: false,
+            allow_plugins: false,
+            managed_instructions: "MANAGED".into(),
+            mcp_servers: vec![],
+            cli_binary: Some(fake_bin.clone()),
+        })
+        .await
+        .unwrap();
+    adapter.start(prepared).await.unwrap();
+
+    let reply = adapter.send_prompt(run_id, "LONG_TOOL").await.unwrap();
+    assert_eq!(reply, "TOOL_CALL_DONE");
+    adapter.cancel(run_id).await.unwrap();
+    supervisor.cleanup_run_home(&env_runtime, run_id).unwrap();
+
+    // Verify turn_max_timeout still caps a stuck tool call.
+    let bounded_adapter = HermesAdapter::new(
+        env_runtime.clone(),
+        supervisor.clone(),
+        monitor,
+        Some(broker),
+    )
+    .with_binary(&fake_bin)
+    .with_turn_timeouts(
+        Duration::from_millis(400),
+        Some(Duration::from_millis(1200)),
+    );
+
+    let run_id_cap = "run-hermes-p2144-cap";
+    let prepared_cap = bounded_adapter
+        .prepare(AdapterPrepareRequest {
+            task_id: "task-hermes-p2144-cap".into(),
+            run_id: run_id_cap.into(),
+            agent_id: "agent-hermes".into(),
+            cwd: project_dir.clone(),
+            project_root: Some(project_dir.clone()),
+            workspace_root: Some(root.path().to_path_buf()),
+            worktree_path: Some(project_dir),
+            resource_key: None,
+            model_catalog_id: "ark-code-latest".into(),
+            broker_base_url: format!("{}/v1", broker_handle.base_url()),
+            broker_run_secret: "sec-h-p2144-c".into(),
+            approval_policy: ApprovalPolicy::OnRequest,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            allow_shell: false,
+            allow_plugins: false,
+            managed_instructions: "MANAGED".into(),
+            mcp_servers: vec![],
+            cli_binary: Some(fake_bin),
+        })
+        .await
+        .unwrap();
+    bounded_adapter.start(prepared_cap).await.unwrap();
+
+    let err = bounded_adapter
+        .send_prompt(run_id_cap, "HUNG_TOOL")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::Timeout(_)));
+
+    bounded_adapter.cancel(run_id_cap).await.unwrap();
+    gw_handle.abort();
+    broker_handle.shutdown();
+    supervisor
+        .cleanup_run_home(&env_runtime, run_id_cap)
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_144_hermes_idle_timeout_paused_during_pending_approval() {
+    use futures_util::{SinkExt, StreamExt};
+    use rj_agent_adapter::ApprovalDecision;
+    use rj_approval::{
+        ApprovalCliEngine, ApprovalMode, ApprovalService, EffectiveCapabilityProfile,
+        ProjectApprovalPolicy,
+    };
+    use std::time::Duration;
+    use tokio::sync::Mutex as AsyncMutex;
+    use tokio_tungstenite::tungstenite::Message;
+    use uuid::Uuid;
+
+    let root = TempDir::new().unwrap();
+    let short_tmp = TempDir::new().unwrap();
+    let project_dir = root.path().join("proj-p2144-appr");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let pending_aid: Arc<AsyncMutex<Option<String>>> = Arc::new(AsyncMutex::new(None));
+    let pending_aid_srv = Arc::clone(&pending_aid);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gw_listener.local_addr().unwrap().port();
+    let gw_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = gw_listener.accept().await {
+            let aid_c = Arc::clone(&pending_aid_srv);
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let (mut write, mut read) = ws.split();
+                while let Some(Ok(Message::Text(txt))) = read.next().await {
+                    let Ok(msg) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = msg.get("id").cloned().unwrap_or(json!(1));
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "session.create" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stored_session_id": "hermes-p2144-appr", "execution_generation": 1 }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                        "prompt.submit" => {
+                            let aid = format!("adm-{}", Uuid::new_v4().simple());
+                            *aid_c.lock().await = Some(aid.clone());
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "admission_id": aid }
+                            });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+
+                            let req_ev = json!({
+                                "jsonrpc": "2.0",
+                                "method": "gateway.event",
+                                "params": {
+                                    "session_id": "hermes-p2144-appr",
+                                    "execution_generation": 1,
+                                    "type": "approval.request",
+                                    "payload": {
+                                        "prompt_id": "ap-p2144",
+                                        "execution_generation": 1,
+                                        "tool": "terminal",
+                                        "command": "echo ok"
+                                    }
+                                }
+                            });
+                            let _ = write.send(Message::Text(req_ev.to_string())).await;
+                        }
+                        "approval.respond" => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                            let aid = aid_c.lock().await.take().unwrap_or_default();
+                            let done = json!({
+                                "jsonrpc": "2.0",
+                                "method": "gateway.event",
+                                "params": {
+                                    "session_id": "hermes-p2144-appr",
+                                    "execution_generation": 1,
+                                    "admission_id": aid,
+                                    "type": "message.complete",
+                                    "payload": { "text": "APPROVAL_DONE" }
+                                }
+                            });
+                            let _ = write.send(Message::Text(done.to_string())).await;
+                        }
+                        _ => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                            let _ = write.send(Message::Text(resp.to_string())).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let fake_bin = write_fake_gateway_launcher(root.path(), gw_port);
+    let paths = AccountRuntimePaths::new(root.path(), "acc-hermes-p2144-appr").unwrap();
+    let env_runtime = Arc::new(LocalEnvRuntime::new(paths, short_tmp.path()).unwrap());
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let monitor = Arc::new(ControlledPointMonitor::new());
+    let broker = Arc::new(ModelBrokerService::new());
+    let broker_handle = broker.start_loopback_server().await.unwrap();
+
+    let approval = Arc::new(ApprovalService::new());
+    approval
+        .register_task(
+            "task-hermes-p2144-appr",
+            ProjectApprovalPolicy {
+                project_id: "proj-p2144-appr".into(),
+                ceiling: ApprovalMode::FullAccess,
+                default_mode: ApprovalMode::Manual,
+                allow_unsandboxed_shell_auto_approve: true,
+                ..Default::default()
+            },
+            Some(ApprovalMode::Manual),
+            "dev",
+        )
+        .unwrap();
+    let run_id = "run-hermes-p2144-appr";
+    let cap = EffectiveCapabilityProfile {
+        role_id: "developer".into(),
+        cli: ApprovalCliEngine::Hermes,
+        granted_capabilities: BTreeSet::from(["filesystem.read".into(), "filesystem.write".into()]),
+        allow_shell: true,
+        has_verified_os_sandbox: false,
+        sandbox_allows_write: true,
+        writable_roots: vec![project_dir.clone()],
+        allow_network: false,
+        role_declared_always_confirm_actions: BTreeSet::new(),
+    };
+    approval
+        .attach_run(
+            "task-hermes-p2144-appr",
+            run_id,
+            ApprovalCliEngine::Hermes,
+            cap,
+            true,
+            "manual",
+        )
+        .unwrap();
+
+    let adapter = Arc::new(
+        HermesAdapter::new(
+            env_runtime.clone(),
+            supervisor.clone(),
+            monitor,
+            Some(broker),
+        )
+        .with_binary(&fake_bin)
+        .with_approval_service(approval)
+        .with_turn_timeouts(Duration::from_millis(500), Some(Duration::from_secs(10))),
+    );
+
+    let prepared = adapter
+        .prepare(AdapterPrepareRequest {
+            task_id: "task-hermes-p2144-appr".into(),
+            run_id: run_id.into(),
+            agent_id: "agent-hermes".into(),
+            cwd: project_dir.clone(),
+            project_root: Some(project_dir.clone()),
+            workspace_root: Some(root.path().to_path_buf()),
+            worktree_path: Some(project_dir),
+            resource_key: None,
+            model_catalog_id: "ark-code-latest".into(),
+            broker_base_url: format!("{}/v1", broker_handle.base_url()),
+            broker_run_secret: "sec-h-p2144-a".into(),
+            approval_policy: ApprovalPolicy::OnRequest,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
+            allow_shell: true,
+            allow_plugins: false,
+            managed_instructions: "MANAGED".into(),
+            mcp_servers: vec![],
+            cli_binary: Some(fake_bin),
+        })
+        .await
+        .unwrap();
+
+    adapter.start(prepared).await.unwrap();
+    let mut rx = adapter.stream_events(run_id).unwrap();
+
+    let adapter_c = Arc::clone(&adapter);
+    let responder = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev.event_type == "approval.request" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // Wait 1.2s (> 2x 500ms idle timeout) before user submits approval decision.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        adapter_c
+            .respond_approval(run_id, "ap-p2144", ApprovalDecision::Accept)
+            .await
+            .unwrap();
+    });
+
+    let reply = adapter.send_prompt(run_id, "WAIT_APPROVAL").await.unwrap();
+    responder.await.unwrap();
+    assert_eq!(reply, "APPROVAL_DONE");
+
+    adapter.cancel(run_id).await.unwrap();
+    gw_handle.abort();
+    broker_handle.shutdown();
+    supervisor.cleanup_run_home(&env_runtime, run_id).unwrap();
+}

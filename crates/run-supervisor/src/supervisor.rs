@@ -634,6 +634,8 @@ impl LocalRunSupervisor {
     /// Spawns an additional managed root (e.g., stdio MCP, managed Git, built-in browser)
     /// under an existing Run with its own independent session (`setsid`).
     pub fn spawn_managed_root(&self, run_id: &str, cmd: Command) -> Result<u32, SupervisorError> {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
         let mut guard = self
             .runs
             .lock()
@@ -651,7 +653,7 @@ impl LocalRunSupervisor {
                 run_id: run_id.into(),
                 reason: "run process missing".into(),
             })?;
-        proc.spawn_additional_root(cmd)
+        proc.spawn_additional_root_unlocked(cmd)
     }
 
     /// Spawns an additional managed root (e.g. backend stdio MCP for ToolBroker) via
@@ -662,6 +664,8 @@ impl LocalRunSupervisor {
         run_id: &str,
         cmd: Command,
     ) -> Result<(u32, ChildStdioHandles), SupervisorError> {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
         let mut guard = self
             .runs
             .lock()
@@ -679,9 +683,45 @@ impl LocalRunSupervisor {
                 run_id: run_id.into(),
                 reason: "run process missing".into(),
             })?;
-        let pid = proc.spawn_additional_root(cmd)?;
+        let pid = proc.spawn_additional_root_unlocked(cmd)?;
         let stdio = proc.take_extra_child_stdio(pid);
         Ok((pid, stdio))
+    }
+
+    /// Serializes `create_inheritable_handles -> spawn -> close` against every child-process
+    /// spawn in the application on Windows so concurrent Run spawns cannot inherit CDP pipes (P2-140).
+    #[cfg(windows)]
+    pub fn spawn_managed_root_with_windows_inherit_setup<T, E, F>(
+        &self,
+        run_id: &str,
+        prepare_cmd_and_handles: F,
+    ) -> Result<u32, E>
+    where
+        F: FnOnce() -> Result<(Command, T), E>,
+        E: From<SupervisorError>,
+    {
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+        let mut guard = self
+            .runs
+            .lock()
+            .map_err(|_| SupervisorError::InvalidState {
+                run_id: run_id.into(),
+                reason: "supervisor mutex poisoned".into(),
+            })?;
+        let entry = guard
+            .get_mut(run_id)
+            .ok_or_else(|| SupervisorError::RunNotFound(run_id.into()))?;
+        let proc = entry
+            .process
+            .as_mut()
+            .ok_or_else(|| SupervisorError::InvalidState {
+                run_id: run_id.into(),
+                reason: "run process missing".into(),
+            })?;
+        let (cmd, owned_inherit_handles) = prepare_cmd_and_handles()?;
+        let pid = proc.spawn_additional_root_unlocked(cmd)?;
+        drop(owned_inherit_handles);
+        Ok(pid)
     }
 
     /// Registers a temporary browser profile lock file to be tracked and cleaned with the Run.

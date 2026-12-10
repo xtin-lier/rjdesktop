@@ -2,6 +2,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ArtifactBundleView } from "./ArtifactPanel";
 import type { CliEngine, TaskSessionView, WorkflowRunTrace } from "./TaskWorkspace";
+import {
+  AgentAvatar,
+  Button,
+  Icon,
+  IconButton,
+  Input,
+  Notice,
+  Pill,
+  SegmentedControl,
+  Select,
+  Tag,
+} from "./ui";
+import { cliDisplayName } from "../utils/formatters";
 
 export interface CustomParticipantSpec {
   participant_id: string;
@@ -183,6 +196,13 @@ interface Props {
   onArtifactsProduced: (artifacts: ArtifactBundleView[]) => void;
 }
 
+const NODE_KIND_LABELS: Record<CustomWorkflowNode["kind"], string> = {
+  role_step: "角色步骤",
+  parallel_group: "并行组",
+  review: "审查",
+  user_confirm: "等我确认",
+};
+
 export function CustomOrchestrationPanel({
   session,
   draftText,
@@ -200,7 +220,12 @@ export function CustomOrchestrationPanel({
     opencode: "ark-code-latest",
     codex: "ark-code-latest",
   });
-  const [selectedTemplateId, setSelectedTemplateId] = useState("wt-bid-mutual-review");
+  const [sourceMode, setSourceMode] = useState<"template" | "free">(() =>
+    session.workflow?.custom?.plan.workflow_template_id ? "template" : "free",
+  );
+  const [selectedTemplateId, setSelectedTemplateId] = useState(
+    () => session.workflow?.custom?.plan.workflow_template_id ?? "",
+  );
   const [selectedAddRoleId, setSelectedAddRoleId] = useState("");
   const [planDraft, setPlanDraft] = useState<CustomOrchestrationPlan>(() => {
     return (
@@ -223,6 +248,10 @@ export function CustomOrchestrationPanel({
   useEffect(() => {
     if (customState?.plan) {
       setPlanDraft(customState.plan);
+      if (customState.plan.workflow_template_id) {
+        setSourceMode("template");
+        setSelectedTemplateId(customState.plan.workflow_template_id);
+      }
     } else {
       setPlanDraft({
         workflow_template_id: null,
@@ -296,19 +325,21 @@ export function CustomOrchestrationPanel({
     2,
   );
 
-  async function handleApplyTemplate() {
-    if (!selectedTemplateId) return;
+  async function handleApplyTemplate(tplId: string) {
+    if (!tplId) return;
+    setSelectedTemplateId(tplId);
     setBusy(true);
     setErrorMsg(null);
     try {
       const updated = await invoke<TaskSessionView>("apply_workflow_template_cmd", {
         request: {
           task_id: session.task_id,
-          template_id: selectedTemplateId,
+          template_id: tplId,
         },
       });
       onSessionUpdated(updated);
-      setSessionNotice(`已应用工作流模板 ${selectedTemplateId}（仅引用角色版本，不内嵌正文）`);
+      const tpl = templates.find((t) => t.template_id === tplId);
+      setSessionNotice(`已应用工作流模板「${tpl?.name ?? tplId}」`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -378,7 +409,7 @@ export function CustomOrchestrationPanel({
           },
         ],
       }));
-      setSessionNotice(`已复制内置角色为个人副本「${forked.version.content.guidance.name}」并加入编排`);
+      setSessionNotice(`已复制为个人角色「${forked.version.content.guidance.name}」并加入编排`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -428,7 +459,7 @@ export function CustomOrchestrationPanel({
       newNode = {
         kind: "user_confirm",
         node_id: nid,
-        title: `用户裁决确认 ${planDraft.nodes.length + 1}`,
+        title: `由我裁决 ${planDraft.nodes.length + 1}`,
         prompt: "请审阅前序步骤产出并确认是否继续。",
         required_decision: true,
       };
@@ -450,7 +481,7 @@ export function CustomOrchestrationPanel({
         },
       });
       onSessionUpdated(updated);
-      setSessionNotice("自定义编排表单校验通过并已保存");
+      setSessionNotice("编排配置校验通过并已保存");
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -476,7 +507,7 @@ export function CustomOrchestrationPanel({
       if (res.artifacts.length > 0) {
         onArtifactsProduced(res.artifacts);
       }
-      setSessionNotice(`自定义编排当前阶段：${res.custom.stage}（运行记录 ${res.custom.runs.length} 条）`);
+      setSessionNotice(`自定义编排已执行（当前阶段：${res.custom.stage}）`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -508,7 +539,7 @@ export function CustomOrchestrationPanel({
         onArtifactsProduced(res.artifacts);
       }
       setAdjudicateNote("");
-      setSessionNotice(`已完成节点裁决（${decision}），当前阶段：${res.custom.stage}`);
+      setSessionNotice(`已完成裁决，当前阶段：${res.custom.stage}`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -519,331 +550,366 @@ export function CustomOrchestrationPanel({
   const locked = Boolean(session.mode_config_session.frozen_revision && session.state !== "draft");
 
   return (
-    <div className="custom-orch-panel">
-      <div className="info-box">
-        <div>
-          <strong>自定义编排表单（06 §7 / D15 / D17 / A16）</strong> · 首版禁用{" "}
-          <code>environment.deploy</code>，Hermes 与调研类角色禁止 <code>repository.write</code>
-          {!session.has_local_code && " · 当前无源码：全员强制关闭 Shell 并按只读契约执行"}
-        </div>
-        <div className="small muted">
-          返工上限生效值：<strong>{effectiveReworkPreview}</strong> 次 = min(角色上限{" "}
-          {roleMinReworkPreview}, 编排上限 {planDraft.orchestration_max_auto_rework}, 系统硬上限 2)
-        </div>
-      </div>
+    <div className="col" style={{ gap: 12 }}>
+      {!locked && (
+        <SegmentedControl
+          value={sourceMode}
+          onChange={setSourceMode}
+          options={[
+            { value: "template", label: "工作流模板" },
+            { value: "free", label: "自己组合" },
+          ]}
+        />
+      )}
 
-      {/* Workflow Template Picker */}
-      <div className="custom-section">
-        <div className="inline-row">
-          <strong className="small">工作流模板（06 §7.3）：</strong>
-          <select
-            value={selectedTemplateId}
-            disabled={busy || locked}
-            onChange={(e) => setSelectedTemplateId(e.target.value)}
-          >
-            {templates.map((t) => (
-              <option key={t.template_version_id} value={t.template_id}>
-                {t.name} ({t.version})
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="btn-inline"
-            disabled={busy || locked}
-            onClick={() => void handleApplyTemplate()}
-          >
-            应用模板
-          </button>
-          {planDraft.workflow_template_version_id && (
-            <span className="pill-tag">模板版本：{planDraft.workflow_template_version_id}</span>
+      {sourceMode === "template" && !locked && (
+        <div className="col" style={{ gap: 6 }}>
+          {templates.length === 0 ? (
+            <div className="faint small">当前暂无可用工作流模板，可切换到「自己组合」。</div>
+          ) : (
+            templates.map((w) => {
+              const active =
+                planDraft.workflow_template_id === w.template_id ||
+                selectedTemplateId === w.template_id;
+              return (
+                <button
+                  key={w.template_version_id}
+                  type="button"
+                  className={`choice ${active ? "on" : ""}`}
+                  style={{ marginBottom: 0 }}
+                  disabled={busy}
+                  onClick={() => void handleApplyTemplate(w.template_id)}
+                >
+                  <span className="radio" />
+                  <div className="grow">
+                    <div>
+                      <b>{w.name}</b>{" "}
+                      <span className="mono faint small">v{w.version}</span>
+                    </div>
+                    <div className="faint small">{w.description}</div>
+                  </div>
+                </button>
+              );
+            })
           )}
         </div>
-      </div>
+      )}
 
-      {/* Participants Builder */}
-      <div className="custom-section">
-        <div className="inline-row" style={{ justifyContent: "space-between" }}>
-          <strong className="small">参与者与兼容 CLI（D17 模型由管理员配置自动带出）</strong>
-          <div className="inline-row">
-            <select
-              value={selectedAddRoleId}
-              disabled={busy || locked || eligibleRoles.length === 0}
-              onChange={(e) => setSelectedAddRoleId(e.target.value)}
-            >
-              {eligibleRoles.map((r) => (
-                <option key={r.definition.role_id} value={r.definition.role_id}>
-                  {r.version.content.guidance.name} (
-                  {r.definition.source === "market" ? "市场" : "个人"}
-                  {r.version.content.meta.is_research_class ? " · 调研类" : ""})
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="btn-inline"
-              disabled={busy || locked || !selectedAddRoleId}
-              onClick={() => handleAddParticipant(selectedAddRoleId)}
-            >
-              + 添加参与者
-            </button>
-          </div>
+      {/* Participants */}
+      <div>
+        <div className="small" style={{ fontWeight: 600, marginBottom: 4 }}>
+          参与者
         </div>
+        <table className="ptable">
+          <tbody>
+            {planDraft.participants.length === 0 ? (
+              <tr>
+                <td className="faint small">还没有参与者，请从下方添加或应用工作流模板。</td>
+              </tr>
+            ) : (
+              planDraft.participants.map((p, idx) => {
+                const roleMeta = rolesById.get(p.role_id);
+                const compatClis = roleMeta?.version.content.meta.compatible_clis ?? [
+                  "hermes",
+                  "opencode",
+                  "codex",
+                ];
+                return (
+                  <tr key={p.participant_id}>
+                    <td style={{ width: "38%" }}>
+                      <div className="row">
+                        <AgentAvatar cli={p.cli} />
+                        <span className="grow ellipsis" style={{ fontWeight: 500 }}>
+                          {p.role_name}
+                        </span>
+                        {p.is_research_class && <Pill>调研类</Pill>}
+                      </div>
+                    </td>
+                    <td style={{ width: "26%" }}>
+                      <Select
+                        style={{ height: 28 }}
+                        value={p.cli}
+                        disabled={busy || locked}
+                        onChange={(e) => {
+                          const nextCli = e.target.value as CliEngine;
+                          setPlanDraft((prev) => {
+                            const next = [...prev.participants];
+                            next[idx] = {
+                              ...next[idx],
+                              cli: nextCli,
+                              model_id: cliDefaults[nextCli] ?? "ark-code-latest",
+                            };
+                            return { ...prev, participants: next };
+                          });
+                        }}
+                      >
+                        {compatClis.map((c) => (
+                          <option key={c} value={c}>
+                            {cliDisplayName(c)}
+                          </option>
+                        ))}
+                      </Select>
+                    </td>
+                    <td className="mono small faint" title={`管理员为自定义模式 × ${cliDisplayName(p.cli)} 配置的模型`}>
+                      {p.model_id}
+                    </td>
+                    <td style={{ width: 34 }}>
+                      {!locked && (
+                        <IconButton
+                          icon="x"
+                          iconSize="sm"
+                          label="移除参与者"
+                          onClick={() =>
+                            setPlanDraft((prev) => ({
+                              ...prev,
+                              participants: prev.participants.filter((_, i) => i !== idx),
+                            }))
+                          }
+                        />
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
 
-        {builtinRoles.length > 0 && !locked && (
-          <div className="inline-row small muted" style={{ marginTop: 4 }}>
-            <span>固定模式内置角色需先复制为个人副本：</span>
-            {builtinRoles.slice(0, 3).map((br) => (
-              <button
-                key={br.definition.role_id}
-                type="button"
-                className="btn-inline"
-                disabled={busy}
-                onClick={() => void handleForkBuiltinAndAdd(br.definition.role_id)}
+        {!locked && (
+          <div className="col" style={{ gap: 6, marginTop: 8 }}>
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              <Select
+                style={{ height: 28, width: 220 }}
+                value={selectedAddRoleId}
+                disabled={busy || eligibleRoles.length === 0}
+                onChange={(e) => setSelectedAddRoleId(e.target.value)}
               >
-                复制「{br.version.content.guidance.name}」并加入
-              </button>
-            ))}
+                {eligibleRoles.length === 0 ? (
+                  <option value="">暂无我的/市场角色</option>
+                ) : (
+                  eligibleRoles.map((r) => (
+                    <option key={r.definition.role_id} value={r.definition.role_id}>
+                      {r.version.content.guidance.name}（
+                      {r.definition.source === "market" ? "市场" : "我的"}）
+                    </option>
+                  ))
+                )}
+              </Select>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy || !selectedAddRoleId}
+                onClick={() => handleAddParticipant(selectedAddRoleId)}
+              >
+                <Icon name="plus" size="sm" />
+                添加参与者
+              </Button>
+            </div>
+
+            {builtinRoles.length > 0 && (
+              <div className="row" style={{ flexWrap: "wrap" }}>
+                <span className="faint small">或复制内置角色加入：</span>
+                {builtinRoles.slice(0, 3).map((br) => (
+                  <Button
+                    key={br.definition.role_id}
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => void handleForkBuiltinAndAdd(br.definition.role_id)}
+                  >
+                    复制「{br.version.content.guidance.name}」
+                  </Button>
+                ))}
+              </div>
+            )}
           </div>
         )}
-
-        <div className="custom-list">
-          {planDraft.participants.map((p, idx) => {
-            const roleMeta = rolesById.get(p.role_id);
-            const compatClis = roleMeta?.version.content.meta.compatible_clis ?? [
-              "hermes",
-              "opencode",
-              "codex",
-            ];
-            return (
-              <div key={p.participant_id} className="custom-row-card">
-                <span>
-                  <strong>{p.role_name}</strong> <code>{p.participant_id}</code>{" "}
-                  {p.is_research_class && <span className="pill-tag">调研类</span>}
-                </span>
-                <div className="inline-row">
-                  <select
-                    value={p.cli}
-                    disabled={busy || locked}
-                    onChange={(e) => {
-                      const nextCli = e.target.value as CliEngine;
-                      setPlanDraft((prev) => {
-                        const next = [...prev.participants];
-                        next[idx] = {
-                          ...next[idx],
-                          cli: nextCli,
-                          model_id: cliDefaults[nextCli] ?? "ark-code-latest",
-                        };
-                        return { ...prev, participants: next };
-                      });
-                    }}
-                  >
-                    {compatClis.map((c) => (
-                      <option key={c} value={c}>
-                        CLI: {c}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="muted small">模型（只读）：{p.model_id}</span>
-                  {!locked && (
-                    <button
-                      type="button"
-                      className="btn-inline"
-                      onClick={() =>
-                        setPlanDraft((prev) => ({
-                          ...prev,
-                          participants: prev.participants.filter((_, i) => i !== idx),
-                        }))
-                      }
-                    >
-                      移除
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
       </div>
 
-      {/* Nodes Builder */}
-      <div className="custom-section">
-        <div className="inline-row" style={{ justifyContent: "space-between" }}>
-          <strong className="small">流程节点表单（RoleStep / ParallelGroup / Review / UserConfirm）</strong>
-          {!locked && (
-            <div className="inline-row">
-              <button
-                type="button"
-                className="btn-inline"
-                disabled={busy || planDraft.participants.length === 0}
-                onClick={() => handleAddNode("role_step")}
-              >
-                + 角色步骤
-              </button>
-              <button
-                type="button"
-                className="btn-inline"
-                disabled={busy || planDraft.participants.length === 0}
-                onClick={() => handleAddNode("parallel_group")}
-              >
-                + 并行组
-              </button>
-              <button
-                type="button"
-                className="btn-inline"
-                disabled={busy || planDraft.participants.length < 2}
-                onClick={() => handleAddNode("review")}
-              >
-                + 审查节点
-              </button>
-              <button
-                type="button"
-                className="btn-inline"
-                disabled={busy}
-                onClick={() => handleAddNode("user_confirm")}
-              >
-                + 用户确认
-              </button>
-            </div>
-          )}
+      {/* Flow Steps */}
+      <div>
+        <div className="small" style={{ fontWeight: 600, marginBottom: 4 }}>
+          流程
         </div>
-
-        <div className="custom-list">
+        <div className="col" style={{ gap: 6 }}>
           {planDraft.nodes.map((n, idx) => (
-            <div key={n.node_id} className="custom-row-card">
-              <div className="inline-row" style={{ width: "100%", justifyContent: "space-between" }}>
-                <span>
-                  <span className="pill-tag">{n.kind}</span> <strong>{n.title}</strong>{" "}
-                  <code>{n.node_id}</code>
-                </span>
-                {!locked && (
-                  <button
-                    type="button"
-                    className="btn-inline"
-                    onClick={() =>
-                      setPlanDraft((prev) => ({
-                        ...prev,
-                        nodes: prev.nodes.filter((_, i) => i !== idx),
-                      }))
-                    }
-                  >
-                    删除
-                  </button>
-                )}
-              </div>
+            <div
+              key={n.node_id}
+              className="row"
+              style={{
+                padding: "6px 10px",
+                border: "1px solid var(--line)",
+                borderRadius: "var(--r)",
+                flexWrap: "wrap",
+              }}
+            >
+              <Tag>{idx + 1}</Tag>
+              <Pill>{NODE_KIND_LABELS[n.kind]}</Pill>
+              <span className="small" style={{ fontWeight: 500 }}>
+                {n.title}
+              </span>
               {n.kind === "review" && (
-                <div className="inline-row small">
-                  <label className="inline-row">
-                    <input
-                      type="checkbox"
-                      checked={n.blind_review}
-                      disabled={busy || locked}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setPlanDraft((prev) => {
-                          const next = [...prev.nodes];
-                          const cur = next[idx];
-                          if (cur.kind === "review") {
-                            next[idx] = { ...cur, blind_review: checked };
-                          }
-                          return { ...prev, nodes: next };
-                        });
-                      }}
-                    />
-                    <span>开启盲审（隔离同伴评语）</span>
-                  </label>
-                  <span className="muted">
-                    被审节点：{n.author_node_id} → 审查者：{n.reviewer_participant_id}
-                  </span>
-                </div>
+                <label className="checkbox-row small" style={{ marginLeft: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={n.blind_review}
+                    disabled={busy || locked}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setPlanDraft((prev) => {
+                        const next = [...prev.nodes];
+                        const cur = next[idx];
+                        if (cur.kind === "review") {
+                          next[idx] = { ...cur, blind_review: checked };
+                        }
+                        return { ...prev, nodes: next };
+                      });
+                    }}
+                  />
+                  <span>盲审</span>
+                </label>
+              )}
+              <span className="grow" />
+              {!locked && (
+                <IconButton
+                  icon="x"
+                  iconSize="sm"
+                  label="删除步骤"
+                  onClick={() =>
+                    setPlanDraft((prev) => ({
+                      ...prev,
+                      nodes: prev.nodes.filter((_, i) => i !== idx),
+                    }))
+                  }
+                />
               )}
             </div>
           ))}
         </div>
 
-        <div className="inline-row" style={{ marginTop: 8 }}>
-          <label className="inline-row small">
-            <span>编排返工上限：</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              style={{ width: 64 }}
-              value={planDraft.orchestration_max_auto_rework}
-              disabled={busy || locked}
-              onChange={(e) =>
-                setPlanDraft((prev) => ({
-                  ...prev,
-                  orchestration_max_auto_rework: Number(e.target.value) || 0,
-                }))
-              }
-            />
-          </label>
+        <div className="row" style={{ flexWrap: "wrap", marginTop: 8 }}>
           {!locked && (
-            <button
-              type="button"
-              className="btn-inline"
-              disabled={busy}
-              onClick={() => void handleSavePlan()}
-            >
-              保存编排表单
-            </button>
+            <>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy || planDraft.participants.length === 0}
+                onClick={() => handleAddNode("role_step")}
+              >
+                <Icon name="plus" size="sm" />
+                角色步骤
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy || planDraft.participants.length === 0}
+                onClick={() => handleAddNode("parallel_group")}
+              >
+                <Icon name="plus" size="sm" />
+                并行组
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy || planDraft.participants.length < 2}
+                onClick={() => handleAddNode("review")}
+              >
+                <Icon name="plus" size="sm" />
+                审查
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => handleAddNode("user_confirm")}
+              >
+                <Icon name="plus" size="sm" />
+                由我确认
+              </Button>
+            </>
           )}
-          <button
-            type="button"
-            className="primary-btn"
+          <span className="grow" />
+          <span className="small muted">自动返工上限</span>
+          <Input
+            type="number"
+            min={0}
+            max={3}
+            style={{ width: 56, height: 26 }}
+            value={planDraft.orchestration_max_auto_rework}
+            disabled={busy || locked}
+            onChange={(e) =>
+              setPlanDraft((prev) => ({
+                ...prev,
+                orchestration_max_auto_rework: Number(e.target.value) || 0,
+              }))
+            }
+          />
+          {!locked && (
+            <Button size="sm" disabled={busy} onClick={() => void handleSavePlan()}>
+              保存编排
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="primary"
             disabled={busy || !customState?.validation.valid}
             onClick={() => void handleRunCustomWorkflow()}
           >
-            执行自定义编排
-          </button>
+            执行编排
+          </Button>
+        </div>
+        <div className="faint small" style={{ marginTop: 6 }}>
+          生效返工上限 {effectiveReworkPreview} 次（受角色上限与系统上限共同约束）。
+          {!session.has_local_code && " 当前无本地源码，Shell 已关闭并按只读契约执行。"}
         </div>
       </div>
 
       {customState?.same_model_notices.map((msg) => (
-        <div key={msg} className="warn-banner">
+        <Notice key={msg} tone="warn">
           {msg}
-        </div>
+        </Notice>
       ))}
 
       {customState?.pending_user_confirm_node_id && (
-        <div className="divergence-card">
-          <div>
-            <strong>待用户确认 / 裁决（{customState.pending_user_confirm_node_id}）：</strong>
-            {customState.pending_user_confirm_prompt}
+        <div className="card attn">
+          <div className="card-h">
+            <span>需要你决定</span>
+            <span className="grow" />
+            <Pill tone="warn">等待裁决</Pill>
           </div>
-          <div className="inline-row" style={{ marginTop: 6 }}>
-            <input
-              type="text"
+          <div className="card-b col" style={{ gap: 8 }}>
+            <div style={{ fontWeight: 600 }}>{customState.pending_user_confirm_prompt}</div>
+            <Input
               placeholder="输入裁决说明或修订意见"
               value={adjudicateNote}
               disabled={busy}
               onChange={(e) => setAdjudicateNote(e.target.value)}
             />
-            <button
-              type="button"
-              className="primary-btn"
-              disabled={busy}
-              onClick={() => void handleAdjudicateNode("approve_continue")}
-            >
-              批准并继续
-            </button>
-            <button
-              type="button"
-              className="btn-inline"
+          </div>
+          <div className="card-f">
+            <span className="faint small grow">由你做出并记录，不会无限自动互审。</span>
+            <Button
+              size="sm"
               disabled={busy}
               onClick={() => void handleAdjudicateNode("request_rework")}
             >
               退回修订
-            </button>
-            <button
-              type="button"
-              className="btn-inline"
+            </Button>
+            <Button
+              size="sm"
               disabled={busy}
               onClick={() => void handleAdjudicateNode("custom_decision")}
             >
-              自定义裁决继续
-            </button>
+              补充裁决继续
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => void handleAdjudicateNode("approve_continue")}
+            >
+              批准并继续
+            </Button>
           </div>
         </div>
       )}

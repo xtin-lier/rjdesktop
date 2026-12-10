@@ -58,9 +58,15 @@ pub(crate) fn probe_binary_version(
     name: &str,
 ) -> Result<ProbeInfo, AdapterError> {
     let bin = resolve_binary_path(binary);
-    let output = Command::new(&bin).arg("--version").output().map_err(|e| {
-        AdapterError::ProbeFailed(format!("failed to invoke {} --version: {e}", name))
-    })?;
+    let output = {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+        Command::new(&bin)
+            .arg("--version")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+    }
+    .map_err(|e| AdapterError::ProbeFailed(format!("failed to invoke {} --version: {e}", name)))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AdapterError::ProbeFailed(format!(

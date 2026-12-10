@@ -149,7 +149,14 @@ jobs:
 
       - name: Build Platform Installer, SBOM & Signing Scaffold
         shell: bash
+        env:
+          RJ_DEPLOY_CLOUD_BASE_URL: ${{ secrets.RJ_DEPLOY_CLOUD_BASE_URL }}
+          RJ_DEPLOY_CA_CERT_PEM: ${{ secrets.RJ_DEPLOY_CA_CERT_PEM }}
         run: |
+          if [ -z "${RJ_DEPLOY_CLOUD_BASE_URL}" ]; then
+            echo "WARNING: RJ_DEPLOY_CLOUD_BASE_URL secret not configured on public CI mirror; using CI probe HTTPS placeholder"
+            export RJ_DEPLOY_CLOUD_BASE_URL="https://ci-probe.rjdesktop.invalid"
+          fi
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/packaging-probe/package_installer.py \
             --target ${{ matrix.target }} \

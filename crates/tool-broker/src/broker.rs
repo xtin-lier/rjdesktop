@@ -4181,6 +4181,7 @@ fn spawn_controlled_knowledge_mcp_task(
                                             .unwrap_or_default(),
                                         query: args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                                         limit: args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32,
+                                        cursor: args.get("cursor").and_then(|v| v.as_str()).map(str::to_string),
                                         run_id: Some(run_id.clone()),
                                     };
                                     match knowledge

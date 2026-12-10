@@ -1,154 +1,107 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace";
 import { MarketWorkspace } from "./components/MarketWorkspace";
+import { OnboardingGate } from "./components/OnboardingGate";
 import { RoleWorkspace } from "./components/RoleWorkspace";
-import { TaskWorkspace } from "./components/TaskWorkspace";
+import { SettingsView } from "./components/SettingsView";
+import { TaskWorkspace, type TaskMode, type TaskSessionView } from "./components/TaskWorkspace";
+import {
+  Button,
+  CrewChip,
+  Icon,
+  IconButton,
+  Modal,
+  Notice,
+  Pill,
+  PopoverContainer,
+  SegmentedControl,
+  StatusDot,
+  type IconName,
+} from "./components/ui";
+import type {
+  ArtifactRegistryStatus,
+  AuthorizedProject,
+  CliPlatformCapabilities,
+  GitLabTokenStatus,
+  LocalDeleteOutcome,
+  LocalProjectDir,
+  LoginStartResult,
+  NavSection,
+  NetworkDiagnostics,
+  ReleaseManifest,
+  ReleaseVerificationOutcome,
+  RuntimeSelfCheckReport,
+  RuntimeStatus,
+  SessionIdentity,
+  SettingsTab,
+  WorkspaceBinding,
+  WorkspaceStateView,
+} from "./types/shell";
+import {
+  applyThemeMode,
+  formatRelativeTime,
+  getTaskStateMeta,
+  MODE_DISPLAY_LABELS,
+  projectInitials,
+  readStoredTheme,
+  type UiThemeMode,
+} from "./utils/formatters";
 
-type NavSection = "tasks" | "roles" | "knowledge" | "market" | "settings";
-type PublicTab = "login" | "diagnostics" | "about";
-
-interface SessionIdentity {
-  user_id: string;
-  account_id: string;
-  display_name: string;
-  capabilities: string[];
-}
-
-interface RuntimeComponentCheckStatus {
-  component_id: string;
-  display_name: string;
-  version: string;
-  license: string;
-  install_path: string;
-  entrypoint: string;
-  expected_sha256: string;
-  actual_sha256: string | null;
-  exists: boolean;
-  sha256_verified: boolean;
-  status: string;
-  detail: string;
-}
-
-interface RuntimeSelfCheckReport {
-  target: string;
-  runtime_root: string | null;
-  manifest_version: string;
-  overall_ok: boolean;
-  missing_count: number;
-  failed_count: number;
-  summary: string;
-  components: RuntimeComponentCheckStatus[];
-}
-
-interface RuntimeStatus {
-  version: string;
-  authenticated: boolean;
-  identity: SessionIdentity | null;
-  cloud_base_url: string;
-  ca_cert_path?: string | null;
-  market_monitor_running: boolean;
-  market_monitor_error: string | null;
-  startup_recovery_status?: string | null;
-  runtime_self_check: RuntimeSelfCheckReport;
-}
-
-interface NetworkDiagnostics {
-  ok: boolean;
-  cloud_base_url: string;
-  issuer: string | null;
-  authorization_endpoint: string | null;
-  error: string | null;
-}
-
-interface LoginStartResult {
-  authorize_url: string;
-  browser_opened: boolean;
-}
-
-interface WorkspaceOwner {
-  schema_version: number;
-  account_id: string;
-  bound_at: string;
-}
-
-interface WorkspaceBinding {
-  root_path: string;
-  owner: WorkspaceOwner;
-  account_state_dir: string;
-}
-
-interface LocalProjectDir {
-  project_id: string;
-  name: string;
-  project_dir: string;
-  materials_dir: string;
-  artifacts_dir: string;
-  tasks_dir: string;
-  knowledge_cache_dir: string;
-}
-
-interface WorkspaceStateView {
-  binding: WorkspaceBinding | null;
-  active_project: LocalProjectDir | null;
-}
-
-interface AuthorizedProject {
-  project_id: string;
-  name: string;
-  capabilities: string[];
-  approval_mode_ceiling: string;
-  external_network_enabled: boolean;
-}
-
-interface GitLabTokenStatus {
-  gitlab_instance_id: string;
-  canonical_https_host: string;
-  port: number;
-  configured: boolean;
-  invalidated: boolean;
-  invalidated_reason: string | null;
-  updated_at: string | null;
-  storage_backend: string;
-  os_boundary_note: string;
-  remote_revocation_note: string;
-}
-
-interface LocalDeleteOutcome {
-  gitlab_instance_id: string;
-  deleted_from_os_store: boolean;
-  remotely_revoked_on_gitlab: boolean;
-  notice: string;
-}
-
-interface ArtifactRegistryStatus {
-  registry_id: string;
-  kind: string;
-  canonical_base_url: string;
-  auth_scheme: string;
-  configured: boolean;
-  updated_at: string | null;
-  storage_backend: string;
-}
-
-const NAV_ITEMS: { id: NavSection; label: string }[] = [
-  { id: "tasks", label: "任务会话" },
-  { id: "roles", label: "角色" },
-  { id: "knowledge", label: "知识" },
-  { id: "market", label: "扩展市场" },
-  { id: "settings", label: "设置" },
+const NAV_ITEMS: { id: NavSection; label: string; icon: IconName }[] = [
+  { id: "tasks", label: "任务", icon: "tasks" },
+  { id: "roles", label: "角色", icon: "badge" },
+  { id: "knowledge", label: "资料与知识库", icon: "book" },
+  { id: "market", label: "扩展市场", icon: "store" },
+  { id: "settings", label: "设置", icon: "gear" },
 ];
+
+const NEW_TASK_MODES: { id: TaskMode; title: string; desc: string }[] = [
+  { id: "research", title: "调研", desc: "资料检索、访谈纪要、报告与计划" },
+  { id: "design", title: "设计", desc: "业务＋技术现状，两份文档互审" },
+  { id: "dev", title: "开发", desc: "编码、独立审查与可选测试" },
+  { id: "test", title: "测试", desc: "黑盒或已有源码测试" },
+  { id: "ops", title: "运维", desc: "定位、修复、受管部署" },
+  { id: "custom", title: "自定义", desc: "自己组合角色与流程" },
+];
+
+interface NewTaskRoleAssignment {
+  role_id: string;
+  role_name: string;
+  cli: string;
+  model_id: string;
+  available: boolean;
+  unavailable_reason: string | null;
+  optional: boolean;
+}
+
+interface NewTaskModeConfigPreview {
+  config: {
+    modes: Record<string, NewTaskRoleAssignment[]>;
+  };
+}
+
+interface NewTaskWorkflowTemplate {
+  template_id: string;
+  version: string;
+  name: string;
+  description: string;
+}
 
 export function App() {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
-  const [publicTab, setPublicTab] = useState<PublicTab>("login");
   const [activeNav, setActiveNav] = useState<NavSection>("tasks");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
 
-  const [cloudUrlInput, setCloudUrlInput] = useState("http://127.0.0.1:8787");
+  const [themeMode, setThemeMode] = useState<UiThemeMode>(() => readStoredTheme());
+  const [cloudUrlInput, setCloudUrlInput] = useState("");
   const [caCertInput, setCaCertInput] = useState("");
   const [diagnostics, setDiagnostics] = useState<NetworkDiagnostics | null>(null);
   const [loginPendingUrl, setLoginPendingUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [selfCheckBusy, setSelfCheckBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [workspaceInput, setWorkspaceInput] = useState("");
@@ -159,6 +112,17 @@ export function App() {
   });
   const [projects, setProjects] = useState<AuthorizedProject[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [projMenuOpen, setProjMenuOpen] = useState(false);
+
+  const [sessions, setSessions] = useState<TaskSessionView[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [modeFilter, setModeFilter] = useState<"all" | TaskMode>("all");
+  const [newTaskModalOpen, setNewTaskModalOpen] = useState(false);
+  const [newTaskMode, setNewTaskMode] = useState<TaskMode>("research");
+  const [newTaskTemplateId, setNewTaskTemplateId] = useState<string>("");
+  const [modeConfigPreview, setModeConfigPreview] = useState<NewTaskModeConfigPreview | null>(null);
+  const [workflowTemplates, setWorkflowTemplates] = useState<NewTaskWorkflowTemplate[]>([]);
+
   const [gitlabStatuses, setGitlabStatuses] = useState<GitLabTokenStatus[]>([]);
   const [selectedGitLabInstanceId, setSelectedGitLabInstanceId] = useState("");
   const [gitlabTokenInput, setGitlabTokenInput] = useState("");
@@ -166,59 +130,156 @@ export function App() {
   const [artifactStatuses, setArtifactStatuses] = useState<ArtifactRegistryStatus[]>([]);
   const [selectedRegistryId, setSelectedRegistryId] = useState("");
   const [artifactSecretInput, setArtifactSecretInput] = useState("");
-  const [showWorkspaceSetup, setShowWorkspaceSetup] = useState(false);
+  const [platformCaps, setPlatformCaps] = useState<CliPlatformCapabilities | null>(null);
   const [selfCheck, setSelfCheck] = useState<RuntimeSelfCheckReport | null>(null);
 
-  async function refreshStatus(currentProjectId?: string) {
-    const res = await invoke<RuntimeStatus>("get_runtime_status");
-    setStatus(res);
-    setSelfCheck(res.runtime_self_check);
-    setCloudUrlInput(res.cloud_base_url);
-    setCaCertInput(res.ca_cert_path ?? "");
-    if (res.authenticated) {
-      const list = await invoke<AuthorizedProject[]>("list_authorized_projects");
-      setProjects(list);
-      if (list.length > 0 && !(currentProjectId ?? selectedProjectId)) {
-        setSelectedProjectId(list[0].project_id);
-      }
-      const ws = await invoke<WorkspaceStateView>("get_workspace_state");
-      setWorkspaceState(ws);
-      const gl = await invoke<GitLabTokenStatus[]>("get_gitlab_token_statuses");
-      setGitlabStatuses(gl);
-      if (gl.length > 0 && !selectedGitLabInstanceId) {
-        setSelectedGitLabInstanceId(gl[0].gitlab_instance_id);
-      }
-      const ar = await invoke<ArtifactRegistryStatus[]>("get_artifact_registry_statuses");
-      setArtifactStatuses(ar);
-      if (ar.length > 0 && !selectedRegistryId) {
-        setSelectedRegistryId(ar[0].registry_id);
-      }
-    } else {
-      setWorkspaceState({ binding: null, active_project: null });
-      setProjects([]);
-      setSelectedProjectId("");
-      setGitlabStatuses([]);
-      setSelectedGitLabInstanceId("");
-      setGitlabTokenInput("");
-      setArtifactStatuses([]);
-      setSelectedRegistryId("");
-      setArtifactSecretInput("");
-      setSettingsNotice(null);
+  const [releases, setReleases] = useState<ReleaseManifest[]>([]);
+  const [releaseCheckBusy, setReleaseCheckBusy] = useState(false);
+  const [releaseCheckedOnce, setReleaseCheckedOnce] = useState(false);
+  const [downloadOutcome, setDownloadOutcome] = useState<ReleaseVerificationOutcome | null>(null);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+
+  const isReleaseBuild = status?.is_release_build ?? !import.meta.env.DEV;
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+  }, [themeMode]);
+
+  const loadSessionsForProject = useCallback(async (projectId: string) => {
+    try {
+      const list = await invoke<TaskSessionView[]>("list_task_sessions", { projectId });
+      setSessions(list);
+      setSelectedTaskId((cur) => {
+        if (cur && list.some((s) => s.task_id === cur)) return cur;
+        return list[0]?.task_id ?? null;
+      });
+    } catch {
+      // Keep sidebar usable if initial session listing fails transiently.
     }
-  }
+  }, []);
+
+  const refreshStatus = useCallback(
+    async (currentProjectId?: string) => {
+      const res = await invoke<RuntimeStatus>("get_runtime_status");
+      setStatus(res);
+      setSelfCheck(res.runtime_self_check);
+      if (import.meta.env.DEV && !(res.is_release_build ?? false)) {
+        setCloudUrlInput(res.cloud_base_url);
+        setCaCertInput(res.ca_cert_path ?? "");
+      }
+      if (res.authenticated) {
+        const [list, ws, gl, ar] = await Promise.all([
+          invoke<AuthorizedProject[]>("list_authorized_projects"),
+          invoke<WorkspaceStateView>("get_workspace_state"),
+          invoke<GitLabTokenStatus[]>("get_gitlab_token_statuses"),
+          invoke<ArtifactRegistryStatus[]>("get_artifact_registry_statuses"),
+        ]);
+        setProjects(list);
+        if (list.length > 0 && !(currentProjectId ?? selectedProjectId)) {
+          setSelectedProjectId(list[0].project_id);
+        }
+        setWorkspaceState(ws);
+        setGitlabStatuses(gl);
+        if (gl.length > 0 && !selectedGitLabInstanceId) {
+          setSelectedGitLabInstanceId(gl[0].gitlab_instance_id);
+        }
+        setArtifactStatuses(ar);
+        if (ar.length > 0 && !selectedRegistryId) {
+          setSelectedRegistryId(ar[0].registry_id);
+        }
+        void invoke<CliPlatformCapabilities>("get_platform_capabilities")
+          .then(setPlatformCaps)
+          .catch(() => {});
+        if (ws.binding && ws.active_project) {
+          void loadSessionsForProject(ws.active_project.project_id);
+        } else {
+          setSessions([]);
+          setSelectedTaskId(null);
+        }
+        void invoke<ReleaseManifest[]>("check_desktop_releases")
+          .then((rel) => {
+            setReleases(rel);
+            setReleaseCheckedOnce(true);
+          })
+          .catch(() => {
+            // Release check is best-effort when offline.
+          });
+      } else {
+        setWorkspaceState({ binding: null, active_project: null });
+        setProjects([]);
+        setSelectedProjectId("");
+        setSessions([]);
+        setSelectedTaskId(null);
+        setGitlabStatuses([]);
+        setSelectedGitLabInstanceId("");
+        setGitlabTokenInput("");
+        setArtifactStatuses([]);
+        setSelectedRegistryId("");
+        setArtifactSecretInput("");
+        setSettingsNotice(null);
+        setReleases([]);
+        setDownloadOutcome(null);
+      }
+    },
+    [loadSessionsForProject, selectedGitLabInstanceId, selectedProjectId, selectedRegistryId],
+  );
 
   useEffect(() => {
     void refreshStatus("").catch((err: unknown) => {
       setErrorMsg(String(err));
     });
+    let unlisten: (() => void) | undefined;
+    void listen<RuntimeSelfCheckReport>("runtime-self-check-completed", (event) => {
+      setSelfCheck(event.payload);
+      setStatus((prev) => (prev ? { ...prev, runtime_self_check: event.payload } : prev));
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Non-Tauri test environments may not support event listeners.
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, []);
+
+  useEffect(() => {
+    const currentCheckState = selfCheck?.check_state ?? status?.runtime_self_check?.check_state;
+    if (currentCheckState !== "checking") return;
+    const timer = window.setInterval(() => {
+      void invoke<RuntimeStatus>("get_runtime_status")
+        .then((res) => {
+          setStatus(res);
+          setSelfCheck(res.runtime_self_check);
+        })
+        .catch(() => {});
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [selfCheck?.check_state, status?.runtime_self_check?.check_state]);
+
+  const bound = workspaceState.binding;
+  const activeProj = workspaceState.active_project;
+
+  useEffect(() => {
+    const title = activeProj ? `${activeProj.name} — RJDeskTop` : "RJDeskTop";
+    document.title = title;
+    try {
+      void getCurrentWindow().setTitle(title).catch(() => {});
+    } catch {
+      // Ignore outside Tauri runtime.
+    }
+  }, [activeProj]);
 
   async function handleStartLogin() {
     setErrorMsg(null);
     setBusy(true);
     try {
-      await invoke("set_cloud_base_url", { url: cloudUrlInput.trim() });
-      await invoke("set_cloud_ca_cert", { path: caCertInput.trim() || null });
+      if (import.meta.env.DEV && !isReleaseBuild) {
+        await invoke("set_cloud_base_url", { url: cloudUrlInput.trim() });
+        await invoke("set_cloud_ca_cert", { path: caCertInput.trim() || null });
+      }
       const started = await invoke<LoginStartResult>("start_oidc_login");
       setLoginPendingUrl(started.authorize_url);
       await invoke<SessionIdentity>("complete_oidc_login");
@@ -236,8 +297,10 @@ export function App() {
     setErrorMsg(null);
     setBusy(true);
     try {
-      await invoke("set_cloud_base_url", { url: cloudUrlInput.trim() });
-      await invoke("set_cloud_ca_cert", { path: caCertInput.trim() || null });
+      if (import.meta.env.DEV && !isReleaseBuild) {
+        await invoke("set_cloud_base_url", { url: cloudUrlInput.trim() });
+        await invoke("set_cloud_ca_cert", { path: caCertInput.trim() || null });
+      }
       const res = await invoke<NetworkDiagnostics>("check_network_diagnostics");
       setDiagnostics(res);
     } catch (err) {
@@ -247,33 +310,40 @@ export function App() {
     }
   }
 
-  async function handleBindWorkspace() {
+  async function handleBindWorkspace(overridePath?: string): Promise<boolean> {
+    const targetPath = (overridePath ?? workspaceInput).trim();
+    if (!targetPath) return false;
     setErrorMsg(null);
     setBusy(true);
     try {
       await invoke<WorkspaceBinding>("select_workspace", {
-        path: workspaceInput.trim(),
+        path: targetPath,
         createIfMissing,
       });
       await refreshStatus();
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleOpenProject() {
-    if (!selectedProjectId) return;
+  async function handleOpenProject(projectIdOverride?: string): Promise<boolean> {
+    const pid = projectIdOverride ?? selectedProjectId;
+    if (!pid) return false;
     setErrorMsg(null);
     setBusy(true);
     try {
-      await invoke<LocalProjectDir>("open_authorized_project", {
-        projectId: selectedProjectId,
-      });
-      await refreshStatus();
+      await invoke<LocalProjectDir>("open_authorized_project", { projectId: pid });
+      setSelectedProjectId(pid);
+      setProjMenuOpen(false);
+      await refreshStatus(pid);
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -285,8 +355,10 @@ export function App() {
     try {
       await invoke("logout");
       setLoginPendingUrl(null);
+      setWorkspaceInput("");
       setGitlabTokenInput("");
       setArtifactSecretInput("");
+      setProjMenuOpen(false);
       await refreshStatus();
     } catch (err) {
       setErrorMsg(String(err));
@@ -295,8 +367,46 @@ export function App() {
     }
   }
 
-  async function handleSaveGitLabToken() {
-    if (!selectedGitLabInstanceId || !gitlabTokenInput.trim()) return;
+  useEffect(() => {
+    if (!newTaskModalOpen || !activeProj) return;
+    void invoke<NewTaskModeConfigPreview>("fetch_project_mode_config", {
+      projectId: activeProj.project_id,
+    })
+      .then(setModeConfigPreview)
+      .catch(() => {});
+    void invoke<NewTaskWorkflowTemplate[]>("list_workflow_templates")
+      .then(setWorkflowTemplates)
+      .catch(() => {});
+  }, [newTaskModalOpen, activeProj]);
+
+  async function handleCreateNewTask() {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      let created = await invoke<TaskSessionView>("create_task_session", {
+        mode: newTaskMode,
+      });
+      if (newTaskMode === "custom" && newTaskTemplateId) {
+        created = await invoke<TaskSessionView>("apply_workflow_template_cmd", {
+          request: {
+            task_id: created.task_id,
+            template_id: newTaskTemplateId,
+          },
+        });
+      }
+      setSessions((prev) => [created, ...prev.filter((x) => x.task_id !== created.task_id)]);
+      setSelectedTaskId(created.task_id);
+      setActiveNav("tasks");
+      setNewTaskModalOpen(false);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveGitLabToken(): Promise<boolean> {
+    if (!selectedGitLabInstanceId || !gitlabTokenInput.trim()) return false;
     setErrorMsg(null);
     setSettingsNotice(null);
     setBusy(true);
@@ -308,17 +418,19 @@ export function App() {
         token: secret,
       });
       setSettingsNotice(
-        `已保存 ${updated.gitlab_instance_id} (${updated.canonical_https_host}:${updated.port}) 的个人 PAT 至 OS 凭据库（${updated.storage_backend}）。${updated.remote_revocation_note}`,
+        `已保存 ${updated.canonical_https_host} 的个人令牌至系统凭据库（${updated.storage_backend}）。${updated.remote_revocation_note}`,
       );
       await refreshStatus();
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleDeleteGitLabToken(instanceId: string) {
+  async function handleDeleteGitLabToken(instanceId: string): Promise<boolean> {
     setErrorMsg(null);
     setSettingsNotice(null);
     setBusy(true);
@@ -328,15 +440,17 @@ export function App() {
       });
       setSettingsNotice(res.notice);
       await refreshStatus();
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleSaveArtifactSecret() {
-    if (!selectedRegistryId || !artifactSecretInput.trim()) return;
+  async function handleSaveArtifactSecret(): Promise<boolean> {
+    if (!selectedRegistryId || !artifactSecretInput.trim()) return false;
     setErrorMsg(null);
     setSettingsNotice(null);
     setBusy(true);
@@ -347,544 +461,599 @@ export function App() {
         registryId: selectedRegistryId,
         secret,
       });
-      setSettingsNotice(
-        `已保存制品库 ${updated.registry_id} 凭据至 OS 凭据库（${updated.storage_backend}），仅通过本地 ArtifactProxy 注入。`,
-      );
+      setSettingsNotice(`已保存 ${updated.canonical_base_url} 凭据至系统凭据库。`);
       await refreshStatus();
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleDeleteArtifactSecret(registryId: string) {
+  async function handleDeleteArtifactSecret(registryId: string): Promise<boolean> {
     setErrorMsg(null);
     setSettingsNotice(null);
     setBusy(true);
     try {
       await invoke<boolean>("delete_artifact_registry_credential", { registryId });
-      setSettingsNotice(`已从本机 OS 凭据库移除制品库 ${registryId} 的凭据。`);
+      setSettingsNotice("已从本机系统凭据库移除该制品库凭据。");
       await refreshStatus();
+      return true;
     } catch (err) {
       setErrorMsg(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
   async function handleRunRuntimeSelfCheck() {
-    setBusy(true);
+    setSelfCheckBusy(true);
     setErrorMsg(null);
     try {
       const report = await invoke<RuntimeSelfCheckReport>("run_runtime_self_check");
       setSelfCheck(report);
+      setStatus((prev) => (prev ? { ...prev, runtime_self_check: report } : prev));
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setBusy(false);
+      setSelfCheckBusy(false);
     }
   }
 
-  function renderRuntimeSelfCheckBox() {
-    const report = selfCheck ?? status?.runtime_self_check ?? null;
-    if (!report) return null;
-    const gitComp = report.components.find((c) => c.component_id === "git");
+  async function handleCheckReleases() {
+    setReleaseCheckBusy(true);
+    setErrorMsg(null);
+    try {
+      const list = await invoke<ReleaseManifest[]>("check_desktop_releases");
+      setReleases(list);
+      setReleaseCheckedOnce(true);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setReleaseCheckBusy(false);
+    }
+  }
+
+  async function handleDownloadRelease(version: string) {
+    setDownloadBusy(true);
+    setErrorMsg(null);
+    try {
+      const outcome = await invoke<ReleaseVerificationOutcome>("download_and_verify_release", {
+        version,
+      });
+      setDownloadOutcome(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setDownloadBusy(false);
+    }
+  }
+
+  const filteredSessions = useMemo(() => {
+    if (modeFilter === "all") return sessions;
+    return sessions.filter((s) => s.mode === modeFilter);
+  }, [sessions, modeFilter]);
+
+  const attentionSessions = useMemo(
+    () => filteredSessions.filter((s) => getTaskStateMeta(s.state).needsAttention),
+    [filteredSessions],
+  );
+  const otherSessions = useMemo(
+    () => filteredSessions.filter((s) => !getTaskStateMeta(s.state).needsAttention),
+    [filteredSessions],
+  );
+
+  // Onboarding gate: Login -> Choose Workspace -> Open First Project Workspace
+  if (!status?.authenticated || !bound || !activeProj) {
     return (
-      <div className={report.overall_ok ? "info-box" : "error-banner"} style={{ marginTop: 12 }}>
-        <div className="inline-row" style={{ marginTop: 0, justifyContent: "space-between" }}>
-          <strong>
-            随包运行时自检（{report.target} · {report.overall_ok ? "全部通过" : "未通过"}）
-          </strong>
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => void handleRunRuntimeSelfCheck()}
-            disabled={busy}
-          >
-            重新自检
-          </button>
-        </div>
-        <div>{report.summary}</div>
-        {gitComp && (!gitComp.exists || !gitComp.sha256_verified) && (
-          <div className="error-banner" style={{ marginTop: 6 }}>
-            缺少或未校验通过随包 Git 组件（<code>{gitComp.status}</code>）：{gitComp.detail}
-            。受管 Git 禁止静默回退系统 PATH，开发/运维检出与推送不可用。
-          </div>
-        )}
-        <div className="muted">
-          清单版本：{report.manifest_version} · 随包根目录：
-          <code>{report.runtime_root ?? "未配置（禁止回退系统 PATH）"}</code>
-        </div>
-        <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
-          {report.components.map((c) => (
-            <li key={c.component_id}>
-              <code>{c.component_id}</code> ({c.version}, {c.license}):{" "}
-              {c.exists && c.sha256_verified ? "OK" : `${c.status} — ${c.detail}`}
-            </li>
-          ))}
-        </ul>
-      </div>
+      <OnboardingGate
+        status={status}
+        isReleaseBuild={isReleaseBuild}
+        bound={bound}
+        projects={projects}
+        selectedProjectId={selectedProjectId}
+        onSelectProjectId={setSelectedProjectId}
+        cloudUrlInput={cloudUrlInput}
+        onCloudUrlChange={setCloudUrlInput}
+        caCertInput={caCertInput}
+        onCaCertChange={setCaCertInput}
+        workspaceInput={workspaceInput}
+        onWorkspaceInputChange={setWorkspaceInput}
+        createIfMissing={createIfMissing}
+        onCreateIfMissingChange={setCreateIfMissing}
+        loginPendingUrl={loginPendingUrl}
+        diagnostics={diagnostics}
+        selfCheck={selfCheck}
+        busy={busy}
+        selfCheckBusy={selfCheckBusy}
+        errorMsg={errorMsg}
+        onStartLogin={() => void handleStartLogin()}
+        onCancelLoginWait={() => {
+          setBusy(false);
+          setLoginPendingUrl(null);
+        }}
+        onDiagnostics={() => void handleDiagnostics()}
+        onRunSelfCheck={() => void handleRunRuntimeSelfCheck()}
+        onBindWorkspace={(p) => void handleBindWorkspace(p)}
+        onOpenProject={() => void handleOpenProject()}
+        onLogout={() => void handleLogout()}
+      />
     );
   }
 
-  // Unauthenticated gate (A01): only Login, Network Diagnostics, About/Privacy are visible.
-  if (!status?.authenticated) {
+  const activeAuthorizedProject =
+    projects.find((p) => p.project_id === activeProj.project_id) ?? null;
+  const activeSession = sessions.find((s) => s.task_id === selectedTaskId) ?? null;
+  const newerRelease = releases.find((r) => r.version !== status.version) ?? null;
+  const displayName = status.identity?.display_name ?? "企业成员";
+  const userInitial = Array.from(displayName.trim())[0] ?? "我";
+  const nextTheme: UiThemeMode =
+    themeMode === "auto" ? "light" : themeMode === "light" ? "dark" : "auto";
+  const themeIcon: IconName =
+    themeMode === "light" ? "sun" : themeMode === "dark" ? "moon" : "monitor";
+  const themeLabel =
+    themeMode === "light"
+      ? "当前浅色，点击切换深色"
+      : themeMode === "dark"
+        ? "当前深色，点击跟随系统"
+        : "当前跟随系统，点击切换浅色";
+
+  function renderTaskRow(s: TaskSessionView) {
+    const meta = getTaskStateMeta(s.state);
+    const active = activeNav === "tasks" && s.task_id === selectedTaskId;
     return (
-      <div className="gate-shell">
-        <div className="gate-card">
-          <div className="gate-header">
-            <div className="brand">RJDeskTop</div>
-            <span className="badge">v{status?.version ?? "0.1.0"} · 未登录门禁</span>
-          </div>
-
-          <div className="tab-row">
-            <button
-              type="button"
-              className={`tab-btn ${publicTab === "login" ? "active" : ""}`}
-              onClick={() => setPublicTab("login")}
-            >
-              登录
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${publicTab === "diagnostics" ? "active" : ""}`}
-              onClick={() => setPublicTab("diagnostics")}
-            >
-              网络诊断
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${publicTab === "about" ? "active" : ""}`}
-              onClick={() => setPublicTab("about")}
-            >
-              关于与隐私
-            </button>
-          </div>
-
-          {errorMsg && <div className="error-banner">{errorMsg}</div>}
-
-          {publicTab === "login" && (
-            <div className="panel-body">
-              <p className="muted">
-                请通过企业 OIDC（Authorization Code + PKCE）完成登录。未登录状态无法访问项目、历史与本地工作区。
-              </p>
-              <label className="field">
-                <span>云端服务地址</span>
-                <input
-                  type="url"
-                  value={cloudUrlInput}
-                  onChange={(e) => setCloudUrlInput(e.target.value)}
-                  disabled={busy}
-                />
-              </label>
-              <label className="field">
-                <span>测试 CA 证书路径（可选，用于自签名 HTTPS）</span>
-                <input
-                  type="text"
-                  placeholder="可选，例如 deploy/certs/ca.crt（或设置 RJ_CLOUD_CA_CERT）"
-                  value={caCertInput}
-                  onChange={(e) => setCaCertInput(e.target.value)}
-                  disabled={busy}
-                />
-              </label>
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => void handleStartLogin()}
-                disabled={busy}
-              >
-                {busy ? "正在等待浏览器授权..." : "使用浏览器 OIDC 登录"}
-              </button>
-              {loginPendingUrl && (
-                <div className="info-box">
-                  <div>若系统浏览器未自动打开，请复制以下链接在浏览器完成登录：</div>
-                  <code className="url-code">{loginPendingUrl}</code>
-                </div>
-              )}
-            </div>
+      <button
+        key={s.task_id}
+        type="button"
+        className={`task-item ${active ? "on" : ""}`}
+        onClick={() => {
+          setSelectedTaskId(s.task_id);
+          setActiveNav("tasks");
+          setProjMenuOpen(false);
+        }}
+      >
+        <div className="t">{s.title}</div>
+        <div className="m">
+          <span>{MODE_DISPLAY_LABELS[s.mode] ?? s.mode}</span>
+          {s.updated_at && (
+            <>
+              <span>·</span>
+              <span>{formatRelativeTime(s.updated_at)}</span>
+            </>
           )}
-
-          {publicTab === "diagnostics" && (
-            <div className="panel-body">
-              <label className="field">
-                <span>检测目标地址</span>
-                <input
-                  type="url"
-                  value={cloudUrlInput}
-                  onChange={(e) => setCloudUrlInput(e.target.value)}
-                  disabled={busy}
-                />
-              </label>
-              <label className="field">
-                <span>测试 CA 证书路径（可选）</span>
-                <input
-                  type="text"
-                  placeholder="可选，例如 deploy/certs/ca.crt"
-                  value={caCertInput}
-                  onChange={(e) => setCaCertInput(e.target.value)}
-                  disabled={busy}
-                />
-              </label>
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => void handleDiagnostics()}
-                disabled={busy}
-              >
-                执行连通性与 OIDC Discovery 诊断
-              </button>
-              {diagnostics && (
-                <div className={diagnostics.ok ? "info-box" : "error-banner"}>
-                  <div>状态：{diagnostics.ok ? "连通正常" : "不可达"}</div>
-                  {diagnostics.issuer && <div>Issuer: {diagnostics.issuer}</div>}
-                  {diagnostics.authorization_endpoint && (
-                    <div>授权端点：{diagnostics.authorization_endpoint}</div>
-                  )}
-                  {diagnostics.error && <div>错误：{diagnostics.error}</div>}
-                </div>
-              )}
-            </div>
-          )}
-
-          {publicTab === "about" && (
-            <div className="panel-body muted">
-              <p>
-                RJDeskTop 使用系统浏览器执行标准 OIDC PKCE 登录，桌面端不保存 client secret，令牌仅保留在 Rust 运行时与 OS 凭据存储中。
-              </p>
-              <p>
-                本地 workspace 通过 <code>.rjdesktop/owner.json</code> 与单一 <code>account_id</code> 强绑定，用于应用层账号隔离；同一操作系统用户下的文件系统隔离需配合 OS 账户与磁盘加密策略。
-              </p>
-              {renderRuntimeSelfCheckBox()}
-            </div>
-          )}
+          <span className="grow" />
+          <StatusDot tone={meta.tone} pulse={meta.pulse} title={meta.label} />
         </div>
-      </div>
+      </button>
     );
   }
-
-  // Authenticated: bind workspace + select authorized project
-  const bound = workspaceState.binding;
-  const activeProj = workspaceState.active_project;
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">RJDeskTop</div>
-        <nav className="nav-list">
-          {NAV_ITEMS.map((item) => (
+    <div className="window">
+      <div className="body">
+        <aside className="side" aria-label="工作区与任务导航">
+          <div className="side-top">
             <button
-              key={item.id}
               type="button"
-              className={`nav-item ${activeNav === item.id ? "active" : ""}`}
-              onClick={() => setActiveNav(item.id)}
-              disabled={item.id !== "settings" && (!bound || !activeProj)}
+              className="proj-btn"
+              onClick={() => setProjMenuOpen((v) => !v)}
+              aria-expanded={projMenuOpen}
             >
-              {item.label}
+              <span className="proj-mark">{projectInitials(activeProj.name)}</span>
+              <span className="grow" style={{ minWidth: 0 }}>
+                <div className="proj-name ellipsis">{activeProj.name}</div>
+                <div className="proj-meta ellipsis">
+                  {activeSession?.has_local_code ? "已有本地代码" : "工作区已就绪"}
+                </div>
+              </span>
+              <Icon name="down" size="sm" />
             </button>
-          ))}
-        </nav>
-        <div className="auth-gate">
-          <div>
-            已登录：{status.identity?.display_name} ({status.identity?.account_id})
-          </div>
-          <button
-            type="button"
-            className="logout-btn"
-            onClick={() => void handleLogout()}
-            disabled={busy}
-          >
-            退出登录
-          </button>
-        </div>
-      </aside>
 
-      <main className="main-area">
-        <header className="topbar">
-          <h1>
-            {bound && activeProj
-              ? `${activeProj.name} · ${NAV_ITEMS.find((i) => i.id === activeNav)?.label}`
-              : "初始化 Workspace 与授权项目"}
-          </h1>
-          <div className="inline-row" style={{ marginTop: 0 }}>
-            {bound && activeProj && (
+            <PopoverContainer
+              open={projMenuOpen}
+              onClose={() => setProjMenuOpen(false)}
+              className="proj-menu-pop"
+            >
+              <div className="card-b" style={{ padding: 6 }}>
+                {projects.map((p) => (
+                  <button
+                    key={p.project_id}
+                    type="button"
+                    className={`task-item ${p.project_id === activeProj.project_id ? "on" : ""}`}
+                    onClick={() => void handleOpenProject(p.project_id)}
+                    disabled={busy}
+                  >
+                    <div className="row">
+                      <span
+                        className="proj-mark"
+                        style={{ width: 22, height: 22, fontSize: 10, borderRadius: 6 }}
+                      >
+                        {projectInitials(p.name)}
+                      </span>
+                      <span className="grow ellipsis">{p.name}</span>
+                      {p.project_id === activeProj.project_id && <Icon name="check" size="sm" />}
+                    </div>
+                  </button>
+                ))}
+              </div>
+              <div className="card-f" style={{ padding: "6px 8px" }}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setProjMenuOpen(false);
+                    setSettingsTab("account");
+                    setActiveNav("settings");
+                  }}
+                >
+                  <Icon name="gear" size="sm" />
+                  管理工作区目录
+                </Button>
+              </div>
+            </PopoverContainer>
+
+            <Button
+              variant="primary"
+              style={{ width: "100%" }}
+              disabled={busy}
+              onClick={() => setNewTaskModalOpen(true)}
+            >
+              <Icon name="plus" size="sm" />
+              新建任务
+            </Button>
+
+            <SegmentedControl
+              variant="mode-filter"
+              value={modeFilter}
+              onChange={setModeFilter}
+              options={[
+                { value: "all", label: "全部" },
+                { value: "research", label: "调研" },
+                { value: "design", label: "设计" },
+                { value: "dev", label: "开发" },
+                { value: "test", label: "测试" },
+                { value: "ops", label: "运维" },
+                { value: "custom", label: "自定义" },
+              ]}
+            />
+          </div>
+
+          <div className="side-list">
+            {attentionSessions.length > 0 && (
+              <>
+                <div className="side-label">需要关注</div>
+                {attentionSessions.map(renderTaskRow)}
+              </>
+            )}
+            {otherSessions.length > 0 && (
+              <>
+                <div className="side-label">其他任务</div>
+                {otherSessions.map(renderTaskRow)}
+              </>
+            )}
+            {filteredSessions.length === 0 && (
+              <div className="faint small" style={{ padding: "16px 8px" }}>
+                {modeFilter === "all"
+                  ? "当前项目还没有任务，点击上方「新建任务」开始。"
+                  : `${MODE_DISPLAY_LABELS[modeFilter]}分类下还没有任务。`}
+              </div>
+            )}
+          </div>
+
+          <nav className="side-nav" aria-label="主导航">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ${activeNav === item.id ? "on" : ""}`}
+                onClick={() => {
+                  setActiveNav(item.id);
+                  setProjMenuOpen(false);
+                }}
+              >
+                <Icon name={item.icon} />
+                <span>{item.label}</span>
+                {item.id === "settings" && newerRelease && (
+                  <span className="count">
+                    <Pill tone="accent">新版本</Pill>
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+
+          <div className="me">
+            <span className="avatar">{userInitial}</span>
+            <div className="grow" style={{ minWidth: 0 }}>
+              <div className="ellipsis" style={{ fontWeight: 600, fontSize: 12.5 }}>
+                {displayName}
+              </div>
+              <div className="faint ellipsis" style={{ fontSize: 11.5 }}>
+                企业账号已登录
+              </div>
+            </div>
+            <IconButton
+              icon={themeIcon}
+              label={themeLabel}
+              onClick={() => setThemeMode(nextTheme)}
+            />
+            <IconButton
+              icon="logout"
+              label="退出登录"
+              onClick={() => void handleLogout()}
+              disabled={busy}
+            />
+          </div>
+        </aside>
+
+        <main className="main">
+          {(status.startup_recovery_status ||
+            status.market_monitor_error ||
+            errorMsg ||
+            (newerRelease && !updateBannerDismissed)) && (
+            <div className="shell-banners">
+              {status.startup_recovery_status && (
+                <Notice tone="info">{status.startup_recovery_status}</Notice>
+              )}
+              {status.market_monitor_error && (
+                <Notice tone="bad">后台扩展监视异常：{status.market_monitor_error}</Notice>
+              )}
+              {errorMsg && (
+                <Notice tone="bad">
+                  <div className="row">
+                    <span className="grow">{errorMsg}</span>
+                    <Button size="sm" variant="ghost" onClick={() => setErrorMsg(null)}>
+                      关闭
+                    </Button>
+                  </div>
+                </Notice>
+              )}
+              {newerRelease && !updateBannerDismissed && activeNav !== "settings" && (
+                <Notice tone="info">
+                  <div className="row" style={{ flexWrap: "wrap" }}>
+                    <span className="grow">
+                      <b>发现新版本 v{newerRelease.version}</b>，可前往设置下载并校验安装包。
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        setSettingsTab("account");
+                        setActiveNav("settings");
+                      }}
+                    >
+                      查看更新
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setUpdateBannerDismissed(true)}
+                    >
+                      稍后
+                    </Button>
+                  </div>
+                </Notice>
+              )}
+            </div>
+          )}
+
+          {activeNav === "tasks" && (
+            <TaskWorkspace
+              activeProject={activeAuthorizedProject}
+              localProject={activeProj}
+              userDisplayName={displayName}
+              busy={busy}
+              setBusy={setBusy}
+              setErrorMsg={setErrorMsg}
+              shellSidebarManaged
+              externalSessions={sessions}
+              setExternalSessions={setSessions}
+              externalSelectedTaskId={selectedTaskId}
+              setExternalSelectedTaskId={setSelectedTaskId}
+              onRequestNewTask={() => setNewTaskModalOpen(true)}
+              onNavigateSettings={() => {
+                setSettingsTab("gitlab");
+                setActiveNav("settings");
+              }}
+            />
+          )}
+
+          {activeNav === "roles" && (
+            <div className="page">
+              <div className="page-in">
+                <RoleWorkspace
+                  activeProject={activeAuthorizedProject}
+                  localProject={activeProj}
+                  busy={busy}
+                  setBusy={setBusy}
+                  setErrorMsg={setErrorMsg}
+                  onNavigateMarket={() => setActiveNav("market")}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeNav === "knowledge" && (
+            <div className="page">
+              <div className="page-in">
+                <KnowledgeWorkspace
+                  activeProject={activeAuthorizedProject}
+                  localProject={activeProj}
+                  busy={busy}
+                  setBusy={setBusy}
+                  setErrorMsg={setErrorMsg}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeNav === "market" && (
+            <div className="page">
+              <div className="page-in">
+                <MarketWorkspace
+                  activeProject={activeAuthorizedProject}
+                  localProject={activeProj}
+                  busy={busy}
+                  setBusy={setBusy}
+                  setErrorMsg={setErrorMsg}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeNav === "settings" && (
+            <SettingsView
+              activeTab={settingsTab}
+              onTabChange={setSettingsTab}
+              status={status}
+              bound={bound}
+              activeProj={activeProj}
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              onSelectProjectId={setSelectedProjectId}
+              workspaceInput={workspaceInput}
+              onWorkspaceInputChange={setWorkspaceInput}
+              createIfMissing={createIfMissing}
+              onCreateIfMissingChange={setCreateIfMissing}
+              onBindWorkspace={() => handleBindWorkspace()}
+              onOpenProject={() => handleOpenProject()}
+              onLogout={() => void handleLogout()}
+              gitlabStatuses={gitlabStatuses}
+              selectedGitLabInstanceId={selectedGitLabInstanceId}
+              onSelectGitLabInstanceId={setSelectedGitLabInstanceId}
+              gitlabTokenInput={gitlabTokenInput}
+              onGitlabTokenInputChange={setGitlabTokenInput}
+              onSaveGitLabToken={handleSaveGitLabToken}
+              onDeleteGitLabToken={handleDeleteGitLabToken}
+              artifactStatuses={artifactStatuses}
+              selectedRegistryId={selectedRegistryId}
+              onSelectRegistryId={setSelectedRegistryId}
+              artifactSecretInput={artifactSecretInput}
+              onArtifactSecretInputChange={setArtifactSecretInput}
+              onSaveArtifactSecret={handleSaveArtifactSecret}
+              onDeleteArtifactSecret={handleDeleteArtifactSecret}
+              settingsNotice={settingsNotice}
+              platformCaps={platformCaps}
+              selfCheck={selfCheck}
+              selfCheckBusy={selfCheckBusy}
+              onRunSelfCheck={() => void handleRunRuntimeSelfCheck()}
+              themeMode={themeMode}
+              onThemeChange={setThemeMode}
+              releases={releases}
+              releaseCheckBusy={releaseCheckBusy}
+              releaseCheckedOnce={releaseCheckedOnce}
+              downloadOutcome={downloadOutcome}
+              downloadBusy={downloadBusy}
+              onCheckReleases={() => void handleCheckReleases()}
+              onDownloadRelease={(v) => void handleDownloadRelease(v)}
+              busy={busy}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* New Task Modal */}
+      <Modal
+        open={newTaskModalOpen}
+        onClose={() => setNewTaskModalOpen(false)}
+        title={`新建任务 · ${activeProj.name}`}
+        size="lg"
+        footer={
+          <>
+            <span className="faint small grow">
+              只创建一个空会话。你在对话框里描述任务并发送后，角色才开始工作。
+            </span>
+            <Button onClick={() => setNewTaskModalOpen(false)}>取消</Button>
+            <Button
+              variant="primary"
+              loading={busy}
+              disabled={busy}
+              onClick={() => void handleCreateNewTask()}
+            >
+              创建会话
+            </Button>
+          </>
+        }
+      >
+        <div className="col" style={{ gap: 14 }}>
+          <div className="mode-cards">
+            {NEW_TASK_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                className={`mode-card ${newTaskMode === m.id ? "on" : ""}`}
+                onClick={() => setNewTaskMode(m.id)}
+              >
+                <b>{m.title}</b>
+                <span>{m.desc}</span>
+              </button>
+            ))}
+          </div>
+
+          {newTaskMode !== "custom" ? (
+            <div>
+              <div className="small faint" style={{ marginBottom: 6 }}>
+                参与角色（管理员配置）
+              </div>
+              <div className="crew">
+                {(modeConfigPreview?.config.modes[newTaskMode] ?? [])
+                  .filter((c) => !c.optional)
+                  .map((c) => (
+                    <CrewChip
+                      key={`${c.role_id}-${c.cli}`}
+                      roleName={c.role_name || c.role_id}
+                      cli={c.cli}
+                      modelId={c.model_id}
+                      available={c.available}
+                      unavailableReason={c.unavailable_reason}
+                    />
+                  ))}
+                {(modeConfigPreview?.config.modes[newTaskMode] ?? []).filter((c) => !c.optional)
+                  .length === 0 && (
+                  <span className="faint small">
+                    {NEW_TASK_MODES.find((x) => x.id === newTaskMode)?.desc}
+                  </span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div>
+              <div className="small faint" style={{ marginBottom: 6 }}>
+                从哪里开始
+              </div>
               <button
                 type="button"
-                className="btn-inline"
-                onClick={() => setShowWorkspaceSetup((v) => !v)}
+                className={`choice ${newTaskTemplateId === "" ? "on" : ""}`}
+                onClick={() => setNewTaskTemplateId("")}
               >
-                {showWorkspaceSetup ? "收起项目切换" : "切换 Workspace / 项目"}
+                <span className="radio" />
+                <div>
+                  <b>空白</b>
+                  <div className="faint small">在会话里自己添加参与者和流程</div>
+                </div>
               </button>
-            )}
-            <span className="badge">
-              v{status.version} · 已认证
-              {bound && activeProj
-                ? status.market_monitor_running
-                  ? " · 监视运行中"
-                  : " · 监视未运行"
-                : ""}
-            </span>
-          </div>
-        </header>
-
-        {status.startup_recovery_status && (
-          <div className="info-box">
-            <strong>启动升级恢复（P1-34）：</strong>
-            {status.startup_recovery_status}
-          </div>
-        )}
-        {status.market_monitor_error && (
-          <div className="error-banner">
-            后台扩展监视异常：{status.market_monitor_error}
-          </div>
-        )}
-        {errorMsg && <div className="error-banner">{errorMsg}</div>}
-
-        {(!bound || !activeProj || showWorkspaceSetup) && (
-          <>
-            <section className="content-card">
-              <h2>1. 本地 Workspace 绑定（owner.json）</h2>
-              {bound ? (
-                <div className="info-box">
-                  <div>根目录：<code>{bound.root_path}</code></div>
-                  <div>绑定主体：<code>{bound.owner.account_id}</code>（绑定时间：{bound.owner.bound_at}）</div>
-                </div>
-              ) : (
-                <p className="muted">请选择当前账号专属本地目录，系统将写入 <code>.rjdesktop/owner.json</code>。</p>
-              )}
-              <div className="inline-row">
-                <input
-                  type="text"
-                  placeholder="输入本地 workspace 路径，例如 /Users/you/rj-workspace"
-                  value={workspaceInput}
-                  onChange={(e) => setWorkspaceInput(e.target.value)}
-                  disabled={busy}
-                />
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={createIfMissing}
-                    onChange={(e) => setCreateIfMissing(e.target.checked)}
-                  />
-                  目录不存在时创建空目录
-                </label>
+              {workflowTemplates.map((wf) => (
                 <button
+                  key={wf.template_id}
                   type="button"
-                  className="primary-btn"
-                  onClick={() => void handleBindWorkspace()}
-                  disabled={busy || !workspaceInput.trim()}
+                  className={`choice ${newTaskTemplateId === wf.template_id ? "on" : ""}`}
+                  onClick={() => setNewTaskTemplateId(wf.template_id)}
                 >
-                  {bound ? "切换 Workspace" : "绑定 Workspace"}
+                  <span className="radio" />
+                  <div>
+                    <b>{wf.name}</b>{" "}
+                    <span className="mono faint small">v{wf.version}</span>
+                    <div className="faint small">{wf.description}</div>
+                  </div>
                 </button>
-              </div>
-            </section>
-
-            {bound && (
-              <section className="content-card">
-                <h2>2. 选择已授权云端项目</h2>
-                <p className="muted">
-                  下拉列表仅包含当前账号在云端获准的项目，禁止自由输入项目 ID 或任意 Git URL。
-                </p>
-                <div className="inline-row">
-                  <select
-                    value={selectedProjectId}
-                    onChange={(e) => setSelectedProjectId(e.target.value)}
-                    disabled={busy || projects.length === 0}
-                  >
-                    {projects.map((p) => (
-                      <option key={p.project_id} value={p.project_id}>
-                        {p.name} ({p.project_id}) · 审批上限: {p.approval_mode_ceiling}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => {
-                      void handleOpenProject().then(() => setShowWorkspaceSetup(false));
-                    }}
-                    disabled={busy || !selectedProjectId}
-                  >
-                    打开本地项目目录
-                  </button>
-                </div>
-                {activeProj && (
-                  <div className="info-box">
-                    <div>项目目录：<code>{activeProj.project_dir}</code></div>
-                    <div>子目录已就绪：<code>materials/</code>、<code>artifacts/</code>、<code>tasks/</code>、<code>knowledge-cache/</code>（未进入开发/运维模式，不建立 <code>repos/</code>）</div>
-                  </div>
-                )}
-              </section>
-            )}
-          </>
-        )}
-
-        {activeNav === "tasks" && bound && activeProj && (
-          <TaskWorkspace
-            activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
-            localProject={activeProj}
-            busy={busy}
-            setBusy={setBusy}
-            setErrorMsg={setErrorMsg}
-          />
-        )}
-
-        {activeNav === "roles" && bound && activeProj && (
-          <RoleWorkspace
-            activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
-            localProject={activeProj}
-            busy={busy}
-            setBusy={setBusy}
-            setErrorMsg={setErrorMsg}
-          />
-        )}
-
-        {activeNav === "knowledge" && bound && activeProj && (
-          <KnowledgeWorkspace
-            activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
-            localProject={activeProj}
-            busy={busy}
-            setBusy={setBusy}
-            setErrorMsg={setErrorMsg}
-          />
-        )}
-
-        {activeNav === "market" && bound && activeProj && (
-          <MarketWorkspace
-            activeProject={projects.find((p) => p.project_id === activeProj.project_id) ?? null}
-            localProject={activeProj}
-            busy={busy}
-            setBusy={setBusy}
-            setErrorMsg={setErrorMsg}
-          />
-        )}
-
-        {activeNav === "settings" && (
-          <section className="content-card">
-            <h2>3. 设置 · 个人 GitLab Token 与私有制品库凭据（OS 凭据库）</h2>
-            <p className="muted">
-              仅可为云端已登记的 GitLab 实例与制品库维护个人凭据；拒绝任意主机输入。录入后前端立即清空输入且不持久化、不回显，保存凭据不授予项目或部署权限。
-            </p>
-            {settingsNotice && <div className="info-box">{settingsNotice}</div>}
-
-            <h3>随包运行时自检（CLI / Python / Node / Chromium / PDF 字体）</h3>
-            {renderRuntimeSelfCheckBox()}
-
-            <h3>GitLab 个人 PAT（仅开发/运维按需取码与推送）</h3>
-            {gitlabStatuses.length === 0 ? (
-              <p className="muted">当前云端未下发已登记 GitLab 实例。</p>
-            ) : (
-              <>
-                <div className="inline-row">
-                  <select
-                    value={selectedGitLabInstanceId}
-                    onChange={(e) => setSelectedGitLabInstanceId(e.target.value)}
-                    disabled={busy}
-                  >
-                    {gitlabStatuses.map((g) => (
-                      <option key={g.gitlab_instance_id} value={g.gitlab_instance_id}>
-                        {g.gitlab_instance_id} ({g.canonical_https_host}:{g.port})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    placeholder="输入个人 GitLab PAT（录入后即清）"
-                    value={gitlabTokenInput}
-                    onChange={(e) => setGitlabTokenInput(e.target.value)}
-                    disabled={busy}
-                  />
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => void handleSaveGitLabToken()}
-                    disabled={busy || !selectedGitLabInstanceId || !gitlabTokenInput.trim()}
-                  >
-                    保存 / 替换 PAT
-                  </button>
-                </div>
-                {gitlabStatuses.map((g) => (
-                  <div key={g.gitlab_instance_id} className="info-box">
-                    <div>
-                      实例：<code>{g.gitlab_instance_id}</code> ({g.canonical_https_host}:{g.port}) ·
-                      状态：{g.configured ? (g.invalidated ? "已失效（需更新）" : "已配置（脱敏）") : "未配置"} ·
-                      存储：{g.storage_backend}
-                    </div>
-                    {g.invalidated_reason && <div>失效原因：{g.invalidated_reason}</div>}
-                    <div className="muted">{g.os_boundary_note}</div>
-                    {g.configured && (
-                      <button
-                        type="button"
-                        className="logout-btn"
-                        onClick={() => void handleDeleteGitLabToken(g.gitlab_instance_id)}
-                        disabled={busy}
-                      >
-                        仅从本机删除 PAT
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </>
-            )}
-
-            <h3>私有制品库凭据（经本地 ArtifactProxy 注入）</h3>
-            {artifactStatuses.length === 0 ? (
-              <p className="muted">当前未登记私有制品库。</p>
-            ) : (
-              <>
-                <div className="inline-row">
-                  <select
-                    value={selectedRegistryId}
-                    onChange={(e) => setSelectedRegistryId(e.target.value)}
-                    disabled={busy}
-                  >
-                    {artifactStatuses.map((r) => (
-                      <option key={r.registry_id} value={r.registry_id}>
-                        {r.registry_id} ({r.kind} · {r.canonical_base_url})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    placeholder="输入制品库 token 或 user:password"
-                    value={artifactSecretInput}
-                    onChange={(e) => setArtifactSecretInput(e.target.value)}
-                    disabled={busy}
-                  />
-                  <button
-                    type="button"
-                    className="primary-btn"
-                    onClick={() => void handleSaveArtifactSecret()}
-                    disabled={busy || !selectedRegistryId || !artifactSecretInput.trim()}
-                  >
-                    保存制品库凭据
-                  </button>
-                </div>
-                {artifactStatuses.map((r) => (
-                  <div key={r.registry_id} className="info-box">
-                    <div>
-                      制品库：<code>{r.registry_id}</code> ({r.kind}) · {r.canonical_base_url} ·
-                      状态：{r.configured ? "已配置（脱敏）" : "未配置"}
-                    </div>
-                    {r.configured && (
-                      <button
-                        type="button"
-                        className="logout-btn"
-                        onClick={() => void handleDeleteArtifactSecret(r.registry_id)}
-                        disabled={busy}
-                      >
-                        从本机删除制品库凭据
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </>
-            )}
-          </section>
-        )}
-      </main>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

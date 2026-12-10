@@ -96,8 +96,8 @@ pub fn list_available_workflow_templates() -> Vec<WorkflowTemplateVersion> {
 fn ensure_custom_mode(session: &StoredTaskSession) -> Result<(), String> {
     if session.mode != TaskMode::Custom {
         return Err(format!(
-            "当前任务模式为 {:?}，仅自定义编排模式（custom）可操作编排表单",
-            session.mode
+            "当前任务模式为「{}」，仅自定义编排模式可操作编排表单",
+            session.mode.as_str()
         ));
     }
     Ok(())
@@ -237,6 +237,7 @@ pub fn apply_workflow_template_to_session(
 struct NodeRunContext<'a> {
     cloud_base_url: &'a str,
     bearer_token: &'a str,
+    ca_cert_path: Option<&'a str>,
     workspace: Option<&'a WorkspaceBinding>,
     account_id: &'a str,
     dir: &'a LocalProjectDir,
@@ -282,9 +283,9 @@ async fn execute_single_participant_step(
 
     if !participant.effective_capabilities.compatible {
         return Err(format!(
-            "参与者「{}」与 CLI '{:?}' 不兼容：{}",
+            "参与者「{}」与引擎「{}」不兼容：{}",
             participant.role_name,
-            participant.cli,
+            cli_engine_display_name(participant.cli),
             participant
                 .effective_capabilities
                 .incompatibility_reasons
@@ -295,6 +296,7 @@ async fn execute_single_participant_step(
     let grant = authorize_run_with_cloud(
         ctx.cloud_base_url,
         ctx.bearer_token,
+        ctx.ca_cert_path,
         session,
         &participant,
         &role_bundle,
@@ -304,13 +306,13 @@ async fn execute_single_participant_step(
 
     // Defense in depth: verify cloud grant obeys 06 §7.2 & §8 even if cloud-mock were misconfigured.
     if grant.granted_capabilities.contains(CAP_ENVIRONMENT_DEPLOY) {
-        return Err("A16 拦截：自定义模式禁止获得 environment.deploy".into());
+        return Err("安全校验拦截：自定义模式禁止获得部署权限".into());
     }
     if (participant.cli == CliEngine::Hermes
         || participant.effective_capabilities.is_research_class)
         && grant.granted_capabilities.contains(CAP_REPOSITORY_WRITE)
     {
-        return Err("06 §8 拦截：Hermes 或调研类角色禁止获得 repository.write".into());
+        return Err("安全校验拦截：Hermes 或调研类角色禁止获得仓库写入权限".into());
     }
 
     freeze_and_launch_coordinator_run_with_id(coord, session, catalog, Some(&grant.run_id))?;
@@ -348,7 +350,7 @@ async fn execute_single_participant_step(
     if !session.has_local_code
         && participant.effective_capabilities.effective_shell != RoleShellPolicy::Off
     {
-        return Err("01 §3 / A16 拦截：无源码模式下必须关闭 Shell".into());
+        return Err("无本地源码时必须关闭命令行".into());
     }
 
     // Controlled knowledge lookup (read-only governance summary if no local source).
@@ -365,6 +367,7 @@ async fn execute_single_participant_step(
                 evidence_types: Vec::new(),
                 query: format!("{step_title} {instruction}"),
                 limit: 3,
+                cursor: None,
                 run_id: Some(grant.run_id.clone()),
             },
             Some(&session.task_id),
@@ -390,7 +393,7 @@ async fn execute_single_participant_step(
         gaps.push(EvidenceGap {
             gap_id: format!("gap-{}", &Uuid::new_v4().simple().to_string()[..6]),
             claim_or_section: format!("{step_title}（需源码核实）"),
-            reason: "当前任务无本地源码，按 01 §3 / 06 §7.2 只读契约标记「需源码核实」，未编造实现细节。".into(),
+            reason: "当前任务无本地源码，保持只读并标记「需源码核实」，未编造实现细节。".into(),
             severity: "warning".into(),
             resolved: false,
             resolution_note: None,
@@ -525,6 +528,7 @@ async fn execute_single_participant_step(
             .worktree_path
             .map(|p| p.to_string_lossy().into_owned()),
         protected_roots_enforced: prepared.protected_roots_count,
+        error_detail: None,
     };
 
     Ok((trace, bundle, content_md))
@@ -534,6 +538,7 @@ async fn execute_single_participant_step(
 pub async fn execute_custom_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -562,7 +567,7 @@ pub async fn execute_custom_workflow(
 ) -> Result<CustomWorkflowOutcome, String> {
     ensure_custom_mode(session)?;
     if has_outcome_unknown_lock(coord, &session.task_id)? {
-        return Err("任务处于 outcome_unknown 写锁持有状态，禁止继续执行自定义编排".into());
+        return Err("当前任务停止结果未确认并已加操作锁，禁止继续执行自定义编排".into());
     }
 
     let mut state = session
@@ -645,6 +650,7 @@ pub async fn execute_custom_workflow(
     let ctx = NodeRunContext {
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         workspace,
         account_id,
         dir,
@@ -765,6 +771,7 @@ pub async fn execute_custom_workflow(
                     let grant = authorize_run_with_cloud(
                         cloud_base_url,
                         bearer_token,
+                        ca_cert_path,
                         session,
                         &participant,
                         &role_bundle,
@@ -772,15 +779,13 @@ pub async fn execute_custom_workflow(
                     )
                     .await?;
                     if grant.granted_capabilities.contains(CAP_ENVIRONMENT_DEPLOY) {
-                        return Err("A16 拦截：自定义编排并行组禁止获得 environment.deploy".into());
+                        return Err("安全校验拦截：自定义编排并行组禁止获得部署权限".into());
                     }
                     if (participant.cli == CliEngine::Hermes
                         || participant.effective_capabilities.is_research_class)
                         && grant.granted_capabilities.contains(CAP_REPOSITORY_WRITE)
                     {
-                        return Err(
-                            "06 §8 拦截：Hermes 或调研类角色禁止获得 repository.write".into()
-                        );
+                        return Err("安全校验拦截：Hermes 或调研类角色禁止获得仓库写入权限".into());
                     }
                     freeze_and_launch_coordinator_run_with_id(
                         coord,
@@ -870,6 +875,7 @@ pub async fn execute_custom_workflow(
                                     evidence_types: Vec::new(),
                                     query: format!("{} {}", pb.branch_id, pb.instruction),
                                     limit: 2,
+                                    cursor: None,
                                     run_id: Some(pb.run_id.clone()),
                                 },
                                 Some(&t_id),
@@ -999,6 +1005,7 @@ pub async fn execute_custom_workflow(
                                 .map(|p| p.to_string_lossy().into_owned()),
                             worktree_path: None,
                             protected_roots_enforced: pb.prepared_runtime.protected_roots_count,
+                            error_detail: None,
                         };
                         let branch_res = CustomParallelBranchResult {
                             branch_id: pb.branch_id,
@@ -1101,6 +1108,7 @@ pub async fn execute_custom_workflow(
                     let rev_grant = authorize_run_with_cloud(
                         cloud_base_url,
                         bearer_token,
+                        ca_cert_path,
                         session,
                         rev_view,
                         rev_role,
@@ -1247,6 +1255,7 @@ pub async fn execute_custom_workflow(
                             .map(|p| p.to_string_lossy().into_owned()),
                         worktree_path: None,
                         protected_roots_enforced: rev_prepared.protected_roots_count,
+                        error_detail: None,
                     };
                     state.runs.push(rev_trace);
 
@@ -1473,7 +1482,7 @@ pub async fn execute_custom_workflow(
         actor_role_name: Some("自定义编排调度器".into()),
         actor_cli: None,
         text: format!(
-            "自定义编排全部 {} 个节点执行完成，共生成 {} 个 Run 追踪记录；请审阅并接受最终成果。",
+            "自定义编排全部 {} 个节点执行完成，共生成 {} 条执行记录；请审阅并接受最终成果。",
             total_nodes,
             state.runs.len()
         ),
@@ -1510,6 +1519,7 @@ pub async fn execute_custom_workflow(
 pub async fn adjudicate_custom_workflow_node(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -1642,6 +1652,7 @@ pub async fn adjudicate_custom_workflow_node(
     execute_custom_workflow(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         workspace,
         account_id,
         dir,

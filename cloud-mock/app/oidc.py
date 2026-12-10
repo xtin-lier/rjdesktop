@@ -23,6 +23,7 @@ class MockAccount:
     account_id: str
     display_name: str
     capabilities: tuple[str, ...]
+    is_admin: bool = False
 
 
 MOCK_ACCOUNTS: dict[str, MockAccount] = {
@@ -31,6 +32,7 @@ MOCK_ACCOUNTS: dict[str, MockAccount] = {
         account_id="acc-demo-1",
         display_name="Demo User",
         capabilities=("knowledge.read", "knowledge.source_snippet.read", "market.submit"),
+        is_admin=True,
     ),
     "acc-demo-2": MockAccount(
         user_id="user-demo-2",
@@ -49,6 +51,7 @@ MOCK_ACCOUNTS: dict[str, MockAccount] = {
         account_id="acc-admin-1",
         display_name="Independent Market Reviewer",
         capabilities=("knowledge.read", "knowledge.source_snippet.read", "market.review", "market.revoke", "admin.mode_config"),
+        is_admin=True,
     ),
 }
 

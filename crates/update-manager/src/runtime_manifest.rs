@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static BUNDLE_TREE_HASH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn bundle_tree_hash_call_count() -> usize {
+    BUNDLE_TREE_HASH_COUNT.load(Ordering::SeqCst)
+}
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,16 +95,42 @@ pub struct ComponentCheckStatus {
     pub detail: String,
 }
 
+fn default_check_state_completed() -> String {
+    "completed".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeSelfCheckReport {
     pub target: String,
     pub runtime_root: Option<String>,
     pub manifest_version: String,
+    #[serde(default = "default_check_state_completed")]
+    pub check_state: String,
     pub overall_ok: bool,
     pub missing_count: usize,
     pub failed_count: usize,
     pub summary: String,
     pub components: Vec<ComponentCheckStatus>,
+}
+
+impl RuntimeSelfCheckReport {
+    pub fn checking(
+        target: String,
+        runtime_root: Option<String>,
+        manifest_version: String,
+    ) -> Self {
+        Self {
+            target,
+            runtime_root,
+            manifest_version,
+            check_state: "checking".to_string(),
+            overall_ok: false,
+            missing_count: 0,
+            failed_count: 0,
+            summary: "随包运行时自检检查中，请稍候...".to_string(),
+            components: Vec::new(),
+        }
+    }
 }
 
 pub fn host_target_id() -> String {
@@ -353,6 +386,8 @@ fn verify_bundle_tree(
             format!("组件 '{}' 完整性文件列表为空", comp.id),
         );
     }
+
+    BUNDLE_TREE_HASH_COUNT.fetch_add(1, Ordering::SeqCst);
 
     for (rel, expected) in &rec.files {
         let Ok(sub) = validate_relative_subpath(rel) else {
@@ -683,11 +718,97 @@ pub fn verify_bundled_runtime(
         target: target.to_string(),
         runtime_root: root_str,
         manifest_version: manifest.manifest_version.clone(),
+        check_state: "completed".to_string(),
         overall_ok,
         missing_count,
         failed_count,
         summary,
         components: statuses,
+    }
+}
+
+/// Fast-path verification of ONLY a component's entrypoint file + `.rj-bundle-integrity.json`
+/// metadata (without re-hashing the full component directory tree). Intended for post-self-check
+/// runtime resolution so CLI/Chromium/Git launches stay fast while still catching entrypoint swaps.
+pub fn verify_component_entrypoint_only(
+    manifest: &RuntimeManifest,
+    runtime_root: Option<&Path>,
+    target: &str,
+    component_id: &str,
+) -> Result<PathBuf, String> {
+    let Some(comp) = manifest.components.iter().find(|c| c.id == component_id) else {
+        return Err(format!("随包组件 '{component_id}' 未在运行时清单中声明"));
+    };
+    let Some(spec) = comp.targets.get(target) else {
+        return Err(format!("清单未声明目标平台 '{target}'"));
+    };
+    let Some(root) = runtime_root.filter(|r| r.is_dir()) else {
+        return Err(format!(
+            "随包组件 '{}' ({}) 未就绪 [missing]: 未配置或未发现随包运行时根目录（禁止回退到系统 PATH）",
+            comp.display_name, component_id
+        ));
+    };
+    let install_sub = validate_relative_subpath(&spec.install_path).map_err(|e| e.to_string())?;
+    let ep_sub = validate_relative_subpath(&spec.entrypoint).map_err(|e| e.to_string())?;
+    let install_abs = root.join(install_sub);
+    let ep_abs = root.join(ep_sub);
+    if !ep_abs.is_file() {
+        return Err(format!(
+            "随包组件 '{}' ({}) 未就绪 [missing]: 未找到入口文件 {}",
+            comp.display_name,
+            component_id,
+            ep_abs.display()
+        ));
+    }
+
+    match spec.verify_mode {
+        VerifyMode::FileSha256 => {
+            let actual = sha256_file(&ep_abs)
+                .map_err(|e| format!("读取 '{}' 失败: {e}", ep_abs.display()))?;
+            if actual != spec.sha256 {
+                return Err(format!(
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: SHA-256 校验失败",
+                    comp.display_name, component_id
+                ));
+            }
+            Ok(ep_abs)
+        }
+        VerifyMode::BundleTree => {
+            let integrity_path = install_abs.join(BUNDLE_INTEGRITY_FILENAME);
+            let raw = fs::read_to_string(&integrity_path).map_err(|e| {
+                format!(
+                    "随包组件 '{}' ({}) 未就绪 [integrity_manifest_missing]: 无法读取 {}: {e}",
+                    comp.display_name,
+                    component_id,
+                    integrity_path.display()
+                )
+            })?;
+            let rec: BundleIntegrityRecord = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "随包组件 '{}' ({}) 未就绪 [integrity_corrupted]: 完整性清单解析失败: {e}",
+                    comp.display_name, component_id
+                )
+            })?;
+            if rec.component_id != comp.id
+                || rec.target != target
+                || rec.version != spec.version
+                || rec.source_archive_sha256 != spec.sha256
+            {
+                return Err(format!(
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 完整性清单元数据不匹配",
+                    comp.display_name, component_id
+                ));
+            }
+            let actual_ep =
+                sha256_file(&ep_abs).map_err(|e| format!("计算入口文件 SHA-256 失败: {e}"))?;
+            if actual_ep != rec.entrypoint_sha256 {
+                return Err(format!(
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 入口文件 SHA-256 校验失败",
+                    comp.display_name, component_id
+                ));
+            }
+            Ok(ep_abs)
+        }
     }
 }
 

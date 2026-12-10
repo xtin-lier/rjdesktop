@@ -434,6 +434,7 @@ def make_venv_relocatable(bundle_root: Path, venv_dir: Path, python_exe: Path) -
             "@echo off\r\n"
             "setlocal\r\n"
             "for %%I in (\"%~dp0..\") do set \"RJ_BUNDLE_ROOT=%%~fI\"\r\n"
+            "if not defined PYTHONDONTWRITEBYTECODE set \"PYTHONDONTWRITEBYTECODE=1\"\r\n"
             "set \"PYTHONPATH=%RJ_BUNDLE_ROOT%\\app;%RJ_BUNDLE_ROOT%\\venv\\Lib\\site-packages;%PYTHONPATH%\"\r\n"
             "set \"PATH=%RJ_BUNDLE_ROOT%\\venv\\Lib\\site-packages\\pywin32_system32;%PATH%\"\r\n"
             f"set \"RJ_PY=%RJ_BUNDLE_ROOT%\\{rel_py_exe}\"\r\n"
@@ -463,6 +464,7 @@ def make_venv_relocatable(bundle_root: Path, venv_dir: Path, python_exe: Path) -
         "set -eu\n"
         "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
         "BUNDLE_ROOT=\"$(CDPATH= cd -- \"$SCRIPT_DIR/..\" && pwd)\"\n"
+        "export PYTHONDONTWRITEBYTECODE=\"${PYTHONDONTWRITEBYTECODE:-1}\"\n"
         "export PYTHONPATH=\"$BUNDLE_ROOT/app${PYTHONPATH:+:$PYTHONPATH}\"\n"
         "exec \"$BUNDLE_ROOT/venv/bin/python\" -m hermes_cli.main \"$@\"\n",
         encoding="utf-8",
@@ -473,6 +475,7 @@ def make_venv_relocatable(bundle_root: Path, venv_dir: Path, python_exe: Path) -
         "set -eu\n"
         "SCRIPT_DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
         "BUNDLE_ROOT=\"$(CDPATH= cd -- \"$SCRIPT_DIR/..\" && pwd)\"\n"
+        "export PYTHONDONTWRITEBYTECODE=\"${PYTHONDONTWRITEBYTECODE:-1}\"\n"
         "export PYTHONPATH=\"$BUNDLE_ROOT/app${PYTHONPATH:+:$PYTHONPATH}\"\n"
         "exec \"$BUNDLE_ROOT/venv/bin/python\" \"$@\"\n",
         encoding="utf-8",

@@ -56,7 +56,8 @@ use crate::workflows::{
     run_prepared_cli_turn, CliBinaryRegistry,
 };
 
-pub const D10_BOUNDARY_NOTICE: &str = "D10 边界：首版运维仅限受管部署/CI MCP 连接器（rj-ci-deploy），不开放本机 Shell 排障例外；云端 RBAC 不宣称阻断同 OS 用户在本机终端直连 SSH/kubectl。";
+pub const D10_BOUNDARY_NOTICE: &str =
+    "运维安全边界：首版运维仅限受管部署/CI 连接器，不开放本机命令行排障例外。";
 pub const DEFAULT_ALLOWED_DEPLOY_ENVIRONMENTS: &[&str] = &["staging", "production"];
 
 fn validate_allowed_deploy_environment(env_name: &str) -> Result<(), String> {
@@ -153,16 +154,13 @@ fn validate_ops_actor_rules(
     roles_store: &LocalRoleStore,
 ) -> Result<(), String> {
     if cli == CliEngine::Hermes || delegate_cli == Some(CliEngine::Hermes) {
-        return Err(
-            "06 §8 CLI 层硬规则拒绝：运维模式严禁使用或间接委派 Hermes（包括直接配置、改任务 JSON 或委派）"
-                .to_string(),
-        );
+        return Err("安全规则拒绝：运维模式严禁使用或间接委派 Hermes".to_string());
     }
     if role.version.content.meta.is_research_class
         || role.version.content.meta.inherited_research_class
     {
         return Err(format!(
-            "06 §8 角色层硬规则拒绝：调研类角色「{}」禁止进入运维模式或获得部署权限",
+            "安全规则拒绝：调研类角色「{}」禁止进入运维模式或获得部署权限",
             role.version.content.guidance.name
         ));
     }
@@ -174,7 +172,7 @@ fn validate_ops_actor_rules(
             || del_role.version.content.meta.inherited_research_class
         {
             return Err(format!(
-                "06 §8 角色层硬规则拒绝：禁止运维任务间接委派调研类角色「{}」（{}）",
+                "安全规则拒绝：禁止运维任务间接委派调研类角色「{}」（{}）",
                 del_role.version.content.guidance.name, del_id
             ));
         }
@@ -208,6 +206,7 @@ fn ensure_ops_state_mut(session: &mut StoredTaskSession) -> &mut OpsWorkflowStat
 pub async fn execute_ops_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -238,7 +237,7 @@ pub async fn execute_ops_workflow(
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
         return Err(
-            "当前任务处于 outcome_unknown 并持有写锁，禁止直接重试或新建诊断 Run，请先核查远端实际状态并完成解锁"
+            "当前任务停止结果未确认并已加操作锁，暂不能直接重试或发起诊断，请先核查远端实际状态并完成解锁"
                 .to_string(),
         );
     }
@@ -262,7 +261,7 @@ pub async fn execute_ops_workflow(
             json!({ "attempted_command": cmd_txt }),
         );
         return Err(format!(
-            "D10 拒绝：首版运维仅限受管部署/CI MCP 连接器（rj-ci-deploy），不开放本机 Shell 排障例外（拦截命令：{cmd_txt}）。"
+            "安全规则拒绝：首版运维仅限受管部署连接器，不开放本机命令行排障例外（已拦截命令：{cmd_txt}）。"
         ));
     }
 
@@ -307,7 +306,7 @@ pub async fn execute_ops_workflow(
                 return Err(err);
             }
         } else if a.cli == CliEngine::Hermes {
-            return Err("06 §8 CLI 层硬规则拒绝：运维模式严禁 Hermes".to_string());
+            return Err("安全规则拒绝：运维模式严禁使用 Hermes".to_string());
         }
     }
 
@@ -369,6 +368,7 @@ pub async fn execute_ops_workflow(
         let co_auth = authorize_run_with_cloud(
             cloud_base_url,
             bearer_token,
+            ca_cert_path,
             session,
             &pre_part,
             &ops_role,
@@ -384,6 +384,7 @@ pub async fn execute_ops_workflow(
         let checkout_grant = request_repository_grant_from_cloud(
             cloud_base_url,
             bearer_token,
+            ca_cert_path,
             account_id,
             &dir.project_id,
             &co_auth.run_id,
@@ -454,6 +455,7 @@ pub async fn execute_ops_workflow(
     let ops_grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &ops_part,
         &ops_role,
@@ -649,6 +651,7 @@ pub async fn execute_ops_workflow(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         protected_roots_enforced: ops_runtime.protected_roots_count,
+        error_detail: None,
     };
 
     let ops_state = {
@@ -708,6 +711,7 @@ pub async fn execute_ops_workflow(
 pub async fn request_ops_deploy_approval(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     account_id: &str,
     dir: &LocalProjectDir,
     base_project_ctx: &ProjectCapabilityContext,
@@ -723,7 +727,7 @@ pub async fn request_ops_deploy_approval(
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
         return Err(
-            "当前任务处于 outcome_unknown 并持有写锁，禁止提交新部署审批单或重试，请先核查远端实际状态"
+            "当前任务停止结果未确认并已加操作锁，暂不能提交新部署审批单或重试，请先核查远端实际状态"
                 .to_string(),
         );
     }
@@ -790,6 +794,7 @@ pub async fn request_ops_deploy_approval(
     let grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &ops_part,
         &ops_role,
@@ -830,7 +835,7 @@ pub async fn request_ops_deploy_approval(
         {
             if dup.status == "outcome_unknown" {
                 return Err(format!(
-                    "幂等键 '{idempotency_key}' 处于 outcome_unknown 状态，禁止复用重试"
+                    "幂等键 '{idempotency_key}' 上一次执行结果尚未确认，禁止复用重试"
                 ));
             }
             if dup.environment != env_name || dup.release_version != rel_ver {
@@ -927,7 +932,7 @@ pub fn confirm_and_execute_ops_deploy(
     }
     if has_outcome_unknown_lock(coord, &session.task_id)? {
         return Err(
-            "当前任务处于 outcome_unknown 并持有写锁，禁止直接重试部署！请先查询远端实际状态并完成核查解锁"
+            "当前任务部署结果尚未确认并已加操作锁，禁止直接重试部署！请先查询远端实际状态并完成核查解锁"
                 .to_string(),
         );
     }
@@ -1102,7 +1107,7 @@ pub fn confirm_and_execute_ops_deploy(
                 actor_role_name: Some("受管部署连接器".into()),
                 actor_cli: None,
                 text: format!(
-                    "部署超时结果未知（outcome_unknown）：{}@{}（幂等键 `{}`）。已持有任务写锁并禁止直接重试，请先查询远端实际状态。",
+                    "部署超时，结果尚未确认：{}@{}（幂等键 `{}`）。已加操作锁并禁止直接重试，请先查询远端实际状态。",
                     exec.environment, exec.release_version, exec.idempotency_key
                 ),
                 attachments: Vec::new(),
@@ -1485,8 +1490,8 @@ pub fn resolve_ops_outcome_unknown(
 ) -> Result<OpsWorkflowState, String> {
     if session.state != TaskState::OutcomeUnknown.as_str() {
         return Err(format!(
-            "当前任务状态为 '{}'，并非 outcome_unknown",
-            session.state
+            "当前任务状态为「{}」，并非结果待确认状态",
+            crate::task_session::task_state_display_name(&session.state)
         ));
     }
     let clean_reason = req.reason.trim();
@@ -1538,7 +1543,7 @@ pub fn resolve_ops_outcome_unknown(
                 "outcome_resolved_not_deployed",
             )
         }
-        other => return Err(format!("非法 outcome_unknown 核查动作：'{other}'")),
+        other => return Err(format!("不支持的结果核查操作：'{other}'")),
     };
 
     let resolved_task = coord
@@ -1560,11 +1565,11 @@ pub fn resolve_ops_outcome_unknown(
                     session.title, last_check.environment, last_check.release_version
                 ),
                 summary: format!(
-                    "outcome_unknown 经受管连接器核查确认为 deployed_active：{}@{}",
+                    "经受管连接器核查确认为已部署生效：{}@{}",
                     last_check.environment, last_check.release_version
                 ),
                 body_markdown: format!(
-                    "# outcome_unknown 核查后确认部署记录\n\n\
+                    "# 核查后确认部署记录\n\n\
                      - 环境：`{}`\n\
                      - 版本：`{}`\n\
                      - 幂等键：`{}`\n\
@@ -1617,8 +1622,8 @@ pub fn resolve_ops_outcome_unknown(
         actor_role_name: Some(account_id.to_string()),
         actor_cli: None,
         text: format!(
-            "已完成 outcome_unknown 核查并解除写锁（结论 -> {}）：{clean_reason}",
-            session.state
+            "已完成结果核查并解除操作锁（结论 -> {}）：{clean_reason}",
+            crate::task_session::task_state_display_name(&session.state)
         ),
         attachments: Vec::new(),
         references: Vec::new(),
@@ -1637,7 +1642,7 @@ pub fn manual_release_ops_write_lock(
 ) -> Result<OpsWorkflowState, String> {
     let clean_reason = req.reason.trim();
     if clean_reason.is_empty() {
-        return Err("手动释放写锁必须填写原因（将写入审计日志）".to_string());
+        return Err("手动解除操作锁必须填写原因（将写入审计日志）".to_string());
     }
     let rec = coord
         .manual_release_write_lock(&session.task_id, account_id, clean_reason)
@@ -1662,7 +1667,7 @@ pub fn manual_release_ops_write_lock(
         actor_role_name: Some(account_id.to_string()),
         actor_cli: None,
         text: format!(
-            "已手动释放写锁（结果仍保留为：停止未确认（已手动释放），未宣称部署或停止成功）：{clean_reason}"
+            "已手动解除操作锁（结果仍保留为：停止未确认（已手动释放），未宣称部署或停止成功）：{clean_reason}"
         ),
         attachments: Vec::new(),
         references: Vec::new(),

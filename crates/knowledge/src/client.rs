@@ -217,8 +217,13 @@ impl KnowledgeClient {
             if let Some(tid) = task_id {
                 let _ = st.pin_task_snapshot(tid, &parsed.snapshot.knowledge_snapshot_id);
             }
-            let _ =
-                st.update_search_cache(&parsed.snapshot, &parsed.hits, Some(&parsed.quota_summary));
+            if req.cursor.is_none() {
+                let _ = st.update_search_cache(
+                    &parsed.snapshot,
+                    &parsed.hits,
+                    Some(&parsed.quota_summary),
+                );
+            }
         }
         Ok(parsed)
     }

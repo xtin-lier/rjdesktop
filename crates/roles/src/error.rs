@@ -16,7 +16,7 @@ pub enum RoleError {
     )]
     CannotClearInheritedResearchClass,
 
-    #[error("06 §8 rule violation: {0}")]
+    #[error("安全规则限制：{0}")]
     DualLayerRuleViolation(String),
 
     #[error("CLI '{cli}' is incompatible with role '{role_id}': {reason}")]
@@ -51,7 +51,7 @@ pub enum RoleError {
     #[error("invalid AI-generated local role: {0}")]
     AiGeneratedSanitizationError(String),
 
-    #[error("skill '{skill_id}@{version}' is not in locked skill sources (P2-75)")]
+    #[error("技能「{skill_id}@{version}」未在锁定技能来源中")]
     UnverifiedSkillSource { skill_id: String, version: String },
 
     #[error("skill '{skill_id}@{version}' SHA-256 mismatch: expected {expected}, actual {actual}")]

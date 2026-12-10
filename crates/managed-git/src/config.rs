@@ -10,10 +10,12 @@ pub const MIN_GIT_MINOR: u32 = 31;
 
 /// Parses `git --version` output and enforces Git >= 2.31.0 (01 §6: required for `GIT_CONFIG_COUNT`).
 pub fn verify_git_version(git_bin: &Path) -> Result<(u32, u32, u32), ManagedGitError> {
-    let out = Command::new(git_bin)
-        .arg("--version")
-        .output()
-        .map_err(ManagedGitError::Io)?;
+    let out = {
+        #[cfg(windows)]
+        let _spawn_guard = rj_env_runtime::acquire_windows_child_spawn_lock();
+        Command::new(git_bin).arg("--version").output()
+    }
+    .map_err(ManagedGitError::Io)?;
     if !out.status.success() {
         return Err(ManagedGitError::UnsupportedGitVersion {
             found: String::from_utf8_lossy(&out.stderr).trim().to_string(),

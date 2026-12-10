@@ -39,6 +39,18 @@ pub enum BrowserBridgeError {
     #[error("browser run '{0}' is not prepared")]
     RunNotPrepared(String),
 
+    #[error("browser is paused because user took over control")]
+    PausedByUserTakeover,
+
+    #[error("browser session was stopped by user and temporary profile was cleaned")]
+    StoppedByUser,
+
+    #[error("browser action requires user takeover mode")]
+    UserTakeoverRequired,
+
+    #[error("role is prohibited from filling user personal information: {0}")]
+    PersonalInfoBlocked(String),
+
     #[error("browser runtime error: {0}")]
     Runtime(String),
 

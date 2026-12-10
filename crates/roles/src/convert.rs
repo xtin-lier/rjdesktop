@@ -343,7 +343,7 @@ fn build_cli_preview(
                 "去掉 skills toolset，设 curator.enabled=false 与 skills.project_discovery=false".into(),
                 "已批准 Skill 只读预置到隔离 HERMES_HOME/skills/<name>/SKILL.md（基线捕获前）".into(),
                 "保留 file / terminal 工具时，ApprovalService 强制拒绝写入 HERMES_HOME/skills、.hermes/skills、.agents/skills（包括 file 工具与 terminal 命令）".into(),
-                "ControlledPointMonitor 在 PreInference/PreResumeOrRestart/PreIntegrate 监控 HERMES_HOME/skills 与仓库 .hermes/.agents，发现新增/修改立即中止 Run".into(),
+                "ControlledPointMonitor 在 PreInference/PreResumeOrRestart/PreIntegrate 监控 HERMES_HOME/skills 与仓库 .hermes/.agents，发现新增/修改立即中止运行".into(),
             ];
             (
                 "yaml".to_string(),

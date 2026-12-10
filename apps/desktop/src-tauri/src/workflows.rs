@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rj_agent_adapter::{
-    hermes_protected_write_roots, AgentAdapter, CliEngine, CodexAdapter, HermesAdapter,
-    OpenCodeAdapter, PreparedRun,
+    hermes_protected_write_roots, AdapterError, AgentAdapter, CliEngine, CodexAdapter,
+    HermesAdapter, OpenCodeAdapter, PreparedRun,
 };
 use rj_approval::{ApprovalMode, ApprovalService};
 use rj_artifact_store::{
@@ -47,7 +47,8 @@ use rj_tool_broker::{
 };
 use rj_update_manager::{
     default_embedded_runtime_manifest, discover_bundled_runtime_root, host_target_id,
-    resolve_bundled_component, verify_bundled_runtime, RuntimeManifest, RuntimeSelfCheckReport,
+    resolve_bundled_component, verify_bundled_runtime, verify_component_entrypoint_only,
+    RuntimeManifest, RuntimeSelfCheckReport,
 };
 use rj_workspace::{LocalProjectDir, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,8 @@ use crate::task_session::{
     build_controlled_link_policy, freeze_and_launch_coordinator_run_with_id,
     record_session_journal_event, register_task_run_in_approval_with_cloud_grants,
     DesignDivergenceItem, DesignNoSourceContract, DesignWorkflowState, ResearchWorkflowState,
-    StoredTaskSession, TaskParticipantView, TaskWorkflowState, TimelineEvent, WorkflowRunTrace,
+    StoredTaskSession, TaskParticipantView, TaskReferenceChip, TaskWorkflowState, TimelineEvent,
+    WorkflowRunTrace,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +81,7 @@ pub struct CliBinaryRegistry {
     pub runtime_root: Option<PathBuf>,
     pub runtime_manifest: Option<RuntimeManifest>,
     pub platform_capabilities_path: Option<PathBuf>,
+    pub cached_self_check: Arc<std::sync::RwLock<RuntimeSelfCheckReport>>,
     #[cfg(test)]
     pub test_bundled_bin_dir: Option<PathBuf>,
     #[cfg(test)]
@@ -136,6 +139,15 @@ impl CliBinaryRegistry {
                     .filter(|p| p.is_file())
             })
         });
+        let manifest_version = runtime_manifest
+            .as_ref()
+            .map(|m| m.manifest_version.clone())
+            .unwrap_or_else(|| "invalid".to_string());
+        let initial_report = RuntimeSelfCheckReport::checking(
+            target.clone(),
+            runtime_root.as_ref().map(|p| p.display().to_string()),
+            manifest_version,
+        );
         Self {
             hermes: rel_or_default("hermes_closure", "hermes/bin/hermes"),
             opencode: rel_or_default("opencode", "opencode/node_modules/.bin/opencode"),
@@ -143,6 +155,7 @@ impl CliBinaryRegistry {
             runtime_root,
             runtime_manifest,
             platform_capabilities_path,
+            cached_self_check: Arc::new(std::sync::RwLock::new(initial_report)),
             #[cfg(test)]
             test_bundled_bin_dir: None,
             #[cfg(test)]
@@ -170,41 +183,54 @@ impl CliBinaryRegistry {
         );
 
         if self.runtime_root.is_some() {
-            let report = self.run_self_check();
-            let comp_err = |cid: &str| -> Option<String> {
-                report
-                    .components
-                    .iter()
-                    .find(|c| c.component_id == cid && (!c.exists || !c.sha256_verified))
-                    .map(|c| format!("{}({})", c.component_id, c.status))
-            };
-            let codex_errs: Vec<String> =
-                ["codex", "node"].into_iter().filter_map(comp_err).collect();
-            if !codex_errs.is_empty() {
-                caps.disable_cli_stage_c(
-                    CliEngine::Codex,
-                    format!("随包运行时自检未通过（{}）", codex_errs.join("、")),
-                );
-            }
-            let oc_errs: Vec<String> = ["opencode", "node", "opencode_plugin_deps"]
-                .into_iter()
-                .filter_map(comp_err)
-                .collect();
-            if !oc_errs.is_empty() {
-                caps.disable_cli_stage_c(
-                    CliEngine::OpenCode,
-                    format!("随包运行时自检未通过（{}）", oc_errs.join("、")),
-                );
-            }
-            let hermes_errs: Vec<String> = ["hermes", "python", "hermes_closure"]
-                .into_iter()
-                .filter_map(comp_err)
-                .collect();
-            if !hermes_errs.is_empty() {
-                caps.disable_cli_stage_c(
-                    CliEngine::Hermes,
-                    format!("随包运行时自检未通过（{}）", hermes_errs.join("、")),
-                );
+            let report = self.cached_self_check_report();
+            if report.check_state == "completed" {
+                let check_components = |cids: &[&str]| -> Option<String> {
+                    let failing: Vec<_> = cids
+                        .iter()
+                        .filter_map(|cid| {
+                            report.components.iter().find(|c| {
+                                c.component_id == *cid && (!c.exists || !c.sha256_verified)
+                            })
+                        })
+                        .collect();
+                    if failing.is_empty() {
+                        return None;
+                    }
+                    let raw_details: Vec<String> = failing
+                        .iter()
+                        .map(|c| format!("{}({}): {}", c.component_id, c.status, c.detail))
+                        .collect();
+                    eprintln!(
+                        "[runtime-self-check] bundled runtime check failed: {}",
+                        raw_details.join("; ")
+                    );
+                    let tampered = failing.iter().any(|c| {
+                        matches!(
+                            c.status.as_str(),
+                            "unexpected_extra_file"
+                                | "sha256_mismatch"
+                                | "integrity_corrupted"
+                                | "integrity_manifest_missing"
+                        )
+                    });
+                    if tampered {
+                        Some("随包运行时自检未通过：随包运行时文件被改动，请重新安装".to_string())
+                    } else {
+                        Some("随包运行时自检未通过：随包运行时文件缺失，请重新安装".to_string())
+                    }
+                };
+                if let Some(reason) = check_components(&["codex", "node"]) {
+                    caps.disable_cli_stage_c(CliEngine::Codex, reason);
+                }
+                if let Some(reason) =
+                    check_components(&["opencode", "node", "opencode_plugin_deps"])
+                {
+                    caps.disable_cli_stage_c(CliEngine::OpenCode, reason);
+                }
+                if let Some(reason) = check_components(&["hermes", "python", "hermes_closure"]) {
+                    caps.disable_cli_stage_c(CliEngine::Hermes, reason);
+                }
             }
         }
         caps
@@ -222,11 +248,65 @@ impl CliBinaryRegistry {
         self.runtime_root = rebuilt.runtime_root;
         self.runtime_manifest = rebuilt.runtime_manifest;
         self.platform_capabilities_path = rebuilt.platform_capabilities_path;
+        let new_rep_opt = rebuilt.cached_self_check.read().ok().map(|g| g.clone());
+        if let Some(new_rep) = new_rep_opt {
+            self.set_cached_self_check(new_rep);
+        }
+    }
+
+    pub fn cached_self_check_report(&self) -> RuntimeSelfCheckReport {
+        self.cached_self_check
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| RuntimeSelfCheckReport {
+                target: host_target_id(),
+                runtime_root: self.runtime_root.as_ref().map(|p| p.display().to_string()),
+                manifest_version: "invalid".to_string(),
+                check_state: "completed".to_string(),
+                overall_ok: false,
+                missing_count: 0,
+                failed_count: 1,
+                summary: "随包运行时自检缓存锁损坏".to_string(),
+                components: Vec::new(),
+            })
+    }
+
+    pub fn set_cached_self_check(&self, report: RuntimeSelfCheckReport) {
+        if let Ok(mut guard) = self.cached_self_check.write() {
+            *guard = report;
+        }
+    }
+
+    pub fn mark_component_failed_in_cache(&self, component_id: &str, status: &str, detail: &str) {
+        if let Ok(mut guard) = self.cached_self_check.write() {
+            if guard.check_state != "completed" {
+                return;
+            }
+            let mut newly_failed = false;
+            if let Some(comp) = guard
+                .components
+                .iter_mut()
+                .find(|c| c.component_id == component_id)
+            {
+                if comp.sha256_verified {
+                    newly_failed = true;
+                }
+                comp.sha256_verified = false;
+                comp.status = status.to_string();
+                comp.detail = detail.to_string();
+            }
+            if newly_failed {
+                guard.failed_count += 1;
+                guard.overall_ok = false;
+            } else {
+                guard.overall_ok = false;
+            }
+        }
     }
 
     pub fn run_self_check(&self) -> RuntimeSelfCheckReport {
         let target = host_target_id();
-        match &self.runtime_manifest {
+        let report = match &self.runtime_manifest {
             Some(manifest) => {
                 verify_bundled_runtime(manifest, self.runtime_root.as_deref(), &target)
             }
@@ -234,13 +314,16 @@ impl CliBinaryRegistry {
                 target,
                 runtime_root: self.runtime_root.as_ref().map(|p| p.display().to_string()),
                 manifest_version: "invalid".to_string(),
+                check_state: "completed".to_string(),
                 overall_ok: false,
                 missing_count: 0,
                 failed_count: 1,
                 summary: "随包运行时清单解析失败，无法执行自检（禁止回退系统 PATH）".to_string(),
                 components: Vec::new(),
             },
-        }
+        };
+        self.set_cached_self_check(report.clone());
+        report
     }
 
     pub fn configured_binary(&self, cli: CliEngine) -> &Path {
@@ -316,6 +399,52 @@ impl CliBinaryRegistry {
         }
 
         let main_id = cli_engine_manifest_component_id(cli);
+        let required_ids: &[&str] = match cli {
+            CliEngine::Hermes => &["hermes_closure", "python", "hermes"],
+            CliEngine::OpenCode => &["opencode", "node", "opencode_plugin_deps"],
+            CliEngine::Codex => &["codex", "node"],
+        };
+
+        let cached = self.cached_self_check_report();
+        if cached.check_state == "completed" {
+            let Some(ref manifest) = self.runtime_manifest else {
+                return Err("随包运行时清单不可用，禁止回退系统 PATH".to_string());
+            };
+            let target = host_target_id();
+            for &cid in required_ids {
+                if let Some(comp) = cached.components.iter().find(|c| c.component_id == cid) {
+                    if !comp.exists || !comp.sha256_verified {
+                        return Err(format!(
+                            "随包组件 '{}' ({}) 未就绪 [{}]: {}。自检未通过，禁止回退系统 PATH",
+                            comp.display_name, cid, comp.status, comp.detail
+                        ));
+                    }
+                }
+            }
+            let mut main_bin: Option<PathBuf> = None;
+            for &cid in required_ids {
+                match verify_component_entrypoint_only(
+                    manifest,
+                    self.runtime_root.as_deref(),
+                    &target,
+                    cid,
+                ) {
+                    Ok(p) => {
+                        if cid == main_id {
+                            main_bin = Some(p);
+                        }
+                    }
+                    Err(err) => {
+                        self.mark_component_failed_in_cache(cid, "sha256_mismatch", &err);
+                        return Err(err);
+                    }
+                }
+            }
+            if let Some(bin) = main_bin {
+                return Ok(bin);
+            }
+        }
+
         let main_bin = self.resolve_bundled_component_by_id(main_id)?;
         // Also enforce that the required bundled runtime interpreter/dependencies pass integrity check.
         match cli {
@@ -396,13 +525,14 @@ pub struct PreparedCliRuntime {
 pub async fn authorize_run_with_cloud(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     session: &StoredTaskSession,
     participant: &TaskParticipantView,
     role_bundle: &RoleBundle,
     approval_mode: ApprovalMode,
 ) -> Result<RunAuthorizationGrant, String> {
     if bearer_token.trim().is_empty() {
-        return Err("未获取到有效会话 Bearer 令牌，拒绝请求 runs/authorize".to_string());
+        return Err("未获取到有效登录凭证，无法申请运行授权".to_string());
     }
     let frozen_rev = session
         .mode_config_session
@@ -471,8 +601,9 @@ pub async fn authorize_run_with_cloud(
         "{}/desktop/v1/runs/authorize",
         cloud_base_url.trim_end_matches('/')
     );
-    let client = rj_auth::build_cloud_http_client(None, Duration::from_secs(15), true)
-        .map_err(|e| e.to_string())?;
+    let client =
+        rj_auth::build_cloud_http_client_strict(ca_cert_path, Duration::from_secs(15), true)
+            .map_err(|e| e.to_string())?;
 
     let resp = client
         .post(&url)
@@ -480,13 +611,13 @@ pub async fn authorize_run_with_cloud(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("云端 runs/authorize 不可达（失败关闭）：{e}"))?;
+        .map_err(|e| rj_auth::format_cloud_request_error("运行授权", &e))?;
 
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取 runs/authorize 响应失败：{e}"))?;
+        .map_err(|e| format!("读取云端运行授权响应失败：{e}"))?;
 
     if !status.is_success() {
         let detail = serde_json::from_str::<serde_json::Value>(&text)
@@ -499,26 +630,26 @@ pub async fn authorize_run_with_cloud(
             })
             .unwrap_or(text);
         return Err(format!(
-            "云端 runs/authorize 拒绝签发 Run 令牌（HTTP {}）：{detail}",
+            "云端运行授权被拒绝（HTTP {}）：{detail}",
             status.as_u16()
         ));
     }
 
     let val: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("runs/authorize 返回无效 JSON：{e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("云端运行授权返回无效 JSON：{e}"))?;
     let run_id = val
         .get("run_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "runs/authorize 响应缺少 run_id".to_string())?
+        .ok_or_else(|| "云端运行授权响应缺少运行编号".to_string())?
         .to_string();
     let run_inference_token = val
         .get("run_inference_token")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "runs/authorize 响应缺少 run_inference_token".to_string())?
+        .ok_or_else(|| "云端运行授权响应缺少推理令牌".to_string())?
         .to_string();
     let expires_at = val
         .get("expires_at")
@@ -634,6 +765,90 @@ fn infer_bundled_runtime_companions(cli_binary: &Path) -> (Option<PathBuf>, Opti
         }
     }
     (bundled_py, bundled_node)
+}
+
+pub fn hermes_turn_timeouts_for_mode(mode: TaskMode) -> (Duration, Option<Duration>) {
+    let idle = Duration::from_secs(60);
+    let max_cap = match mode {
+        TaskMode::Research => Duration::from_secs(600),
+        TaskMode::Design | TaskMode::Dev | TaskMode::Custom => Duration::from_secs(900),
+        TaskMode::Test | TaskMode::Ops => Duration::from_secs(600),
+    };
+    (idle, Some(max_cap))
+}
+
+pub fn format_cli_resolve_error_for_user(cli: CliEngine, raw_err: &str) -> String {
+    let name = cli_engine_display_name(cli);
+    eprintln!("[runtime-resolve] {name} resolve failed: {raw_err}");
+    if raw_err.contains("unexpected_extra_file")
+        || raw_err.contains("sha256_mismatch")
+        || raw_err.contains("integrity_corrupted")
+        || raw_err.contains("integrity_manifest_missing")
+    {
+        return "随包运行时文件被改动，请重新安装".to_string();
+    }
+    if raw_err.contains("[missing]") || raw_err.contains("未配置或未发现随包运行时根目录")
+    {
+        return "随包运行时文件缺失，请重新安装".to_string();
+    }
+    format!("{name} 随包运行环境未就绪，请检查设置中的运行环境诊断或重新安装")
+}
+
+pub fn format_adapter_error_for_user(cli: CliEngine, phase: &str, err: &AdapterError) -> String {
+    let name = cli_engine_display_name(cli);
+    eprintln!("[agent-adapter] {name} {phase} failed: {err}");
+    let prefix = if phase == "未就绪" {
+        format!("{name} 未就绪：")
+    } else {
+        String::new()
+    };
+    match err {
+        AdapterError::Timeout(_) => {
+            format!("{prefix}角色长时间没有响应，已停止本次运行。可以重试或查看运行详情")
+        }
+        AdapterError::ControlledPointViolation(_) => {
+            format!("{prefix}{name} 未通过运行前安全复检，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::ConfigVerificationFailed(_) => {
+            format!("{prefix}{name} 运行环境或配置核验未通过，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::ProbeFailed(_) => {
+            format!("{prefix}{name} 运行时探测失败，请检查随包运行环境后重试")
+        }
+        AdapterError::Unsupported(_) => {
+            format!("{prefix}{name} 不支持当前所需能力，请检查角色与项目配置")
+        }
+        AdapterError::ProtocolError(_) => {
+            format!("{prefix}{name} 通信异常，已停止本次运行。可以重试或查看运行详情")
+        }
+        AdapterError::ModelBroker(_) => {
+            format!("{prefix}模型调用受限或上游服务异常，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::ToolBroker(_) => {
+            format!("{prefix}受控工具通道异常或被拒绝，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::Egress(_) => {
+            format!("{prefix}网络访问受项目策略限制或连接异常，请查看运行详情")
+        }
+        AdapterError::Approval(_) => {
+            format!("{prefix}操作审批校验未通过，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::ManagedGit(_) => {
+            format!("{prefix}受管代码仓库操作异常，请查看运行详情")
+        }
+        AdapterError::Supervisor(_) => {
+            format!("{prefix}进程监管异常，已停止本次运行。请查看运行详情")
+        }
+        AdapterError::EnvRuntime(_) => {
+            format!("{prefix}隔离运行环境准备失败，请查看运行详情")
+        }
+        AdapterError::Io(_) => {
+            format!("{prefix}本地运行文件读写失败，请查看运行详情")
+        }
+        AdapterError::RunNotFound(_) | AdapterError::ApprovalNotFound(_) => {
+            format!("{prefix}当前运行上下文已失效，请重新发送消息")
+        }
+    }
 }
 
 /// Prepares `ModelBroker`, `ToolBroker` slots (`ControlledKnowledge`/`ControlledEgress`/`ControlledBrowser`),
@@ -770,13 +985,7 @@ pub async fn prepare_managed_cli_runtime_with_market(
         cli_platform: Default::default(),
         prompt_variables: BTreeMap::from([
             ("项目名".to_string(), dir.name.clone()),
-            (
-                "知识快照".to_string(),
-                session
-                    .pinned_knowledge_snapshot_id
-                    .clone()
-                    .unwrap_or_else(|| "pending".to_string()),
-            ),
+            ("知识快照".to_string(), format!("{} 项目知识库", dir.name)),
             ("输入成果".to_string(), session.title.clone()),
         ]),
         cli_binary: Some(cli_binary.clone()),
@@ -946,6 +1155,8 @@ pub async fn prepare_managed_cli_runtime_with_market(
                 true,
                 BrowserBridgePolicy {
                     egress_policy: egress_pol,
+                    block_role_personal_info: true,
+                    user_personal_identifiers: vec![account_id.to_string()],
                     ..Default::default()
                 },
                 browser_mode,
@@ -1033,6 +1244,19 @@ pub async fn prepare_managed_cli_runtime_with_market(
         })
         .map_err(|e| e.to_string())?;
 
+    let cli_code = match participant.cli {
+        CliEngine::Codex => "codex",
+        CliEngine::OpenCode => "opencode",
+        CliEngine::Hermes => "hermes",
+    };
+    let _ = _browser_bridge.bind_run_context(
+        &grant.run_id,
+        &session.task_id,
+        &participant.role_id,
+        &participant.role_name,
+        cli_code,
+    );
+
     let ws_root = workspace
         .map(|w| w.root_path.clone())
         .unwrap_or_else(|| dir.project_dir.clone());
@@ -1046,6 +1270,7 @@ pub async fn prepare_managed_cli_runtime_with_market(
 
     match participant.cli {
         CliEngine::Hermes => {
+            let (idle_timeout, max_timeout) = hermes_turn_timeouts_for_mode(session.mode);
             let adapter = HermesAdapter::new(
                 env_runtime,
                 supervisor.clone(),
@@ -1056,12 +1281,13 @@ pub async fn prepare_managed_cli_runtime_with_market(
             .with_egress_proxy(egress_proxy.clone())
             .with_approval_service(approval.clone())
             .with_binary(&cli_binary)
-            .with_bundled_python_binary(bundled_python_binary);
+            .with_bundled_python_binary(bundled_python_binary)
+            .with_turn_timeouts(idle_timeout, max_timeout);
             adapter.set_run_approved_skills(&grant.run_id, conv.hermes_approved_skills.clone());
             let prepared = adapter
                 .prepare(conv.adapter_request.clone())
                 .await
-                .map_err(|e| format!("Hermes 未就绪：{e}"))?;
+                .map_err(|e| format_adapter_error_for_user(CliEngine::Hermes, "未就绪", &e))?;
 
             let protected = hermes_protected_write_roots(&prepared.layout.hermes_home);
             approval
@@ -1104,7 +1330,7 @@ pub async fn prepare_managed_cli_runtime_with_market(
             let prepared = adapter
                 .prepare(conv.adapter_request.clone())
                 .await
-                .map_err(|e| format!("OpenCode 未就绪：{e}"))?;
+                .map_err(|e| format_adapter_error_for_user(CliEngine::OpenCode, "未就绪", &e))?;
 
             let count = approval
                 .run_role_guards(&grant.run_id)
@@ -1147,12 +1373,12 @@ pub async fn prepare_managed_cli_runtime_with_market(
             } else {
                 adapter.prepare(conv.adapter_request.clone()).await
             }
-            .map_err(|e| format!("Codex 未就绪：{e}"))?;
+            .map_err(|e| format_adapter_error_for_user(CliEngine::Codex, "未就绪", &e))?;
             #[cfg(not(test))]
             let prepared = adapter
                 .prepare(conv.adapter_request.clone())
                 .await
-                .map_err(|e| format!("Codex 未就绪：{e}"))?;
+                .map_err(|e| format_adapter_error_for_user(CliEngine::Codex, "未就绪", &e))?;
             let codex_home = prepared.layout.codex_home.clone();
 
             let count = approval
@@ -1180,43 +1406,57 @@ pub async fn start_prepared_cli(
     cli: CliEngine,
     runtime: &PreparedCliRuntime,
 ) -> Result<(), String> {
-    let prepared = runtime
-        .prepared_run
-        .clone()
-        .ok_or_else(|| format!("{} 缺少已准备的运行环境", cli_engine_display_name(cli)))?;
+    start_prepared_cli_with_detail(cli, runtime)
+        .await
+        .map_err(|(user_msg, _)| user_msg)
+}
+
+async fn start_prepared_cli_with_detail(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+) -> Result<(), (String, Option<String>)> {
+    let prepared = runtime.prepared_run.clone().ok_or_else(|| {
+        (
+            format!("{} 缺少已准备的运行环境", cli_engine_display_name(cli)),
+            None,
+        )
+    })?;
     match cli {
         CliEngine::Hermes => {
             let adapter = runtime
                 .hermes_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 HermesAdapter 实例".to_string())?;
-            adapter
-                .start(prepared)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("启动 Hermes 失败：{e}"))
+                .ok_or_else(|| ("缺少 HermesAdapter 实例".to_string(), None))?;
+            adapter.start(prepared).await.map(|_| ()).map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::Hermes, "启动", &e),
+                    Some(e.to_string()),
+                )
+            })
         }
         CliEngine::OpenCode => {
             let adapter = runtime
                 .opencode_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 OpenCodeAdapter 实例".to_string())?;
-            adapter
-                .start(prepared)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("启动 OpenCode 失败：{e}"))
+                .ok_or_else(|| ("缺少 OpenCodeAdapter 实例".to_string(), None))?;
+            adapter.start(prepared).await.map(|_| ()).map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::OpenCode, "启动", &e),
+                    Some(e.to_string()),
+                )
+            })
         }
         CliEngine::Codex => {
             let adapter = runtime
                 .codex_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 CodexAdapter 实例".to_string())?;
-            adapter
-                .start(prepared)
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("启动 Codex 失败：{e}"))
+                .ok_or_else(|| ("缺少 CodexAdapter 实例".to_string(), None))?;
+            adapter.start(prepared).await.map(|_| ()).map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::Codex, "启动", &e),
+                    Some(e.to_string()),
+                )
+            })
         }
     }
 }
@@ -1227,51 +1467,82 @@ pub async fn prompt_started_cli(
     run_id: &str,
     prompt: &str,
 ) -> Result<String, String> {
+    prompt_started_cli_with_detail(cli, runtime, run_id, prompt)
+        .await
+        .map_err(|(user_msg, _)| user_msg)
+}
+
+async fn prompt_started_cli_with_detail(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+) -> Result<String, (String, Option<String>)> {
     let text = match cli {
         CliEngine::Hermes => {
             let adapter = runtime
                 .hermes_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 HermesAdapter 实例".to_string())?;
-            adapter
-                .send_prompt(run_id, prompt)
-                .await
-                .map_err(|e| format!("Hermes 执行失败：{e}"))?
+                .ok_or_else(|| ("缺少 HermesAdapter 实例".to_string(), None))?;
+            adapter.send_prompt(run_id, prompt).await.map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::Hermes, "执行", &e),
+                    Some(e.to_string()),
+                )
+            })?
         }
         CliEngine::OpenCode => {
             let adapter = runtime
                 .opencode_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 OpenCodeAdapter 实例".to_string())?;
-            adapter
-                .send_prompt(run_id, prompt)
-                .await
-                .map_err(|e| format!("OpenCode 执行失败：{e}"))?
+                .ok_or_else(|| ("缺少 OpenCodeAdapter 实例".to_string(), None))?;
+            adapter.send_prompt(run_id, prompt).await.map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::OpenCode, "执行", &e),
+                    Some(e.to_string()),
+                )
+            })?
         }
         CliEngine::Codex => {
             let adapter = runtime
                 .codex_adapter
                 .as_ref()
-                .ok_or_else(|| "缺少 CodexAdapter 实例".to_string())?;
-            let (_turn_id, rx) = adapter
-                .start_turn(run_id, prompt)
-                .await
-                .map_err(|e| format!("Codex 提交回合失败：{e}"))?;
-            let status = rx.await.map_err(|e| format!("等待 Codex 响应失败：{e}"))?;
+                .ok_or_else(|| ("缺少 CodexAdapter 实例".to_string(), None))?;
+            let (_turn_id, rx) = adapter.start_turn(run_id, prompt).await.map_err(|e| {
+                (
+                    format_adapter_error_for_user(CliEngine::Codex, "提交回合", &e),
+                    Some(e.to_string()),
+                )
+            })?;
+            let status = rx.await.map_err(|e| {
+                eprintln!("[agent-adapter] Codex wait response failed: {e}");
+                (
+                    "Codex 响应通道已关闭，请查看运行详情".to_string(),
+                    Some(e.to_string()),
+                )
+            })?;
             if status != "completed" {
-                return Err(format!("Codex 回合未正常完成（状态：{status}）"));
+                return Err((
+                    format!("Codex 回合未正常完成（状态：{status}）"),
+                    Some(format!("codex turn status: {status}")),
+                ));
             }
             adapter
                 .collect_artifacts(run_id)
                 .await
-                .map_err(|e| format!("读取 Codex 输出失败：{e}"))?
+                .map_err(|e| {
+                    (
+                        format_adapter_error_for_user(CliEngine::Codex, "读取输出", &e),
+                        Some(e.to_string()),
+                    )
+                })?
                 .final_text
         }
     };
     if text.trim().is_empty() {
-        return Err(format!(
-            "{} 未返回有效文本输出",
-            cli_engine_display_name(cli)
+        return Err((
+            format!("{} 未返回有效文本输出", cli_engine_display_name(cli)),
+            None,
         ));
     }
     Ok(text)
@@ -1304,21 +1575,110 @@ pub async fn run_prepared_cli_turn(
     prompt: &str,
     model_broker: &Arc<ModelBrokerService>,
 ) -> Result<(String, Option<String>), String> {
-    start_prepared_cli(cli, runtime).await?;
-    let res = prompt_started_cli(cli, runtime, run_id, prompt).await;
-    stop_started_cli(cli, runtime, run_id).await;
+    run_prepared_cli_turn_with_detail(cli, runtime, run_id, prompt, model_broker)
+        .await
+        .map_err(|(user_msg, _)| user_msg)
+}
+
+pub async fn run_prepared_cli_turn_with_detail_cancellable(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+    model_broker: &Arc<ModelBrokerService>,
+    cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
+    abort_notify: &Arc<tokio::sync::Notify>,
+) -> Result<(String, Option<String>), (String, Option<String>)> {
+    run_prepared_cli_turn_with_detail_cancellable_locked(
+        cli,
+        runtime,
+        run_id,
+        prompt,
+        model_broker,
+        cancel_flag,
+        abort_notify,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prepared_cli_turn_with_detail_cancellable_locked(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+    model_broker: &Arc<ModelBrokerService>,
+    cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
+    abort_notify: &Arc<tokio::sync::Notify>,
+    stop_mutex: Option<&Arc<tokio::sync::Mutex<()>>>,
+) -> Result<(String, Option<String>), (String, Option<String>)> {
+    use std::sync::atomic::Ordering;
+    async fn stop_with_optional_lock(
+        cli: CliEngine,
+        runtime: &PreparedCliRuntime,
+        run_id: &str,
+        stop_mutex: Option<&Arc<tokio::sync::Mutex<()>>>,
+    ) {
+        if let Some(m) = stop_mutex {
+            let _g = m.lock().await;
+            stop_started_cli(cli, runtime, run_id).await;
+        } else {
+            stop_started_cli(cli, runtime, run_id).await;
+        }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(("__CANCELLED__".to_string(), None));
+    }
+
+    tokio::select! {
+        biased;
+        _ = abort_notify.notified() => {
+            stop_with_optional_lock(cli, runtime, run_id, stop_mutex).await;
+            return Err(("__CANCELLED__".to_string(), None));
+        }
+        start_res = start_prepared_cli_with_detail(cli, runtime) => {
+            start_res?;
+        }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        stop_with_optional_lock(cli, runtime, run_id, stop_mutex).await;
+        return Err(("__CANCELLED__".to_string(), None));
+    }
+
+    let res = tokio::select! {
+        biased;
+        _ = abort_notify.notified() => {
+            stop_with_optional_lock(cli, runtime, run_id, stop_mutex).await;
+            return Err(("__CANCELLED__".to_string(), None));
+        }
+        prompt_res = prompt_started_cli_with_detail(cli, runtime, run_id, prompt) => prompt_res,
+    };
+
+    stop_with_optional_lock(cli, runtime, run_id, stop_mutex).await;
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(("__CANCELLED__".to_string(), None));
+    }
+
     let text = match res {
         Ok(t) => t,
-        Err(err) => {
+        Err((err, raw_detail)) => {
+            let raw_hit = raw_detail.as_deref().is_some_and(|d| {
+                d.contains("model_binding_changed") || d.contains("model_revoked")
+            });
             if model_broker.has_model_revoked(run_id)
                 || err.contains("model_binding_changed")
                 || err.contains("model_revoked")
+                || raw_hit
             {
-                return Err(format!(
-                    "MODEL_PAUSED: 模型绑定已变更或被管理员紧急停用，任务已暂停（不切换模型或供应商）：{err}"
+                return Err((
+                    "MODEL_PAUSED: 模型绑定已变更或被管理员紧急停用，任务已暂停（不切换模型或供应商）".to_string(),
+                    raw_detail,
                 ));
             }
-            return Err(err);
+            return Err((err, raw_detail));
         }
     };
     let upstream_model = model_broker
@@ -1327,6 +1687,27 @@ pub async fn run_prepared_cli_turn(
         .filter_map(|r| r.upstream_model)
         .next_back();
     Ok((text, upstream_model))
+}
+
+pub async fn run_prepared_cli_turn_with_detail(
+    cli: CliEngine,
+    runtime: &PreparedCliRuntime,
+    run_id: &str,
+    prompt: &str,
+    model_broker: &Arc<ModelBrokerService>,
+) -> Result<(String, Option<String>), (String, Option<String>)> {
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort_notify = Arc::new(tokio::sync::Notify::new());
+    run_prepared_cli_turn_with_detail_cancellable(
+        cli,
+        runtime,
+        run_id,
+        prompt,
+        model_broker,
+        &cancel_flag,
+        &abort_notify,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1478,6 +1859,7 @@ fn extract_json_review_value(raw: &str) -> Option<serde_json::Value> {
 pub async fn execute_research_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -1527,6 +1909,7 @@ pub async fn execute_research_workflow(
     let grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &researcher,
         &role_bundle,
@@ -1586,6 +1969,7 @@ pub async fn execute_research_workflow(
                     evidence_types: Vec::new(),
                     query: query_text.clone(),
                     limit: 5,
+                    cursor: None,
                     run_id: Some(run_id.clone()),
                 },
                 Some(&session.task_id),
@@ -1719,11 +2103,8 @@ pub async fn execute_research_workflow(
         .clone()
         .unwrap_or_else(|| format!("围绕「{query_text}」输出带引用与证据缺口的调研报告"));
     let full_prompt = format!(
-        "{base_prompt}\n\n【上下文证据与边界】\n- 固定知识快照：{}\n- {}\n- 已检索引用：\n{}\n- 已知缺口：\n{}",
-        session
-            .pinned_knowledge_snapshot_id
-            .as_deref()
-            .unwrap_or("未绑定"),
+        "{base_prompt}\n\n【上下文证据与边界】\n- 知识来源：{} 项目知识库\n- {}\n- 已检索引用：\n{}\n- 已知缺口：\n{}",
+        dir.name,
         if egress_summary.is_empty() {
             "外网检索：按项目策略执行"
         } else {
@@ -1748,6 +2129,42 @@ pub async fn execute_research_workflow(
         model_broker,
     )
     .await?;
+    let _ = browser_bridge.bind_run_context(
+        &run_id,
+        &session.task_id,
+        &researcher.role_id,
+        &researcher.role_name,
+        "hermes",
+    );
+    if let Some(br_view) = browser_bridge.finish_run_session(&run_id) {
+        if !br_view.pages.is_empty() || !br_view.blocked_events.is_empty() {
+            session.timeline.push(TimelineEvent {
+                event_id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                kind: "browse".into(),
+                timestamp: Utc::now().to_rfc3339(),
+                actor_role_id: Some(researcher.role_id.clone()),
+                actor_role_name: Some(researcher.role_name.clone()),
+                actor_cli: Some(researcher.cli),
+                text: format!(
+                    "浏览网页 {} 个 · 拦截 {} 次",
+                    br_view.pages.len(),
+                    br_view.blocked_events.len()
+                ),
+                attachments: Vec::new(),
+                references: vec![TaskReferenceChip {
+                    kind: "browser_run".into(),
+                    id: br_view.run_id.clone(),
+                    label: br_view.role_name.clone(),
+                }],
+                vision_deliveries: Vec::new(),
+                approval_mode: Some(session.approval_mode),
+            });
+        }
+        session
+            .browser_sessions
+            .retain(|b| b.run_id != br_view.run_id);
+        session.browser_sessions.push(br_view);
+    }
     let resolved_upstream = upstream_model.unwrap_or_else(|| "upstream_undisclosed".into());
 
     let prev_artifact_id = session
@@ -1843,6 +2260,7 @@ pub async fn execute_research_workflow(
         codex_home: None,
         worktree_path: None,
         protected_roots_enforced: runtime.protected_roots_count,
+        error_detail: None,
     };
 
     let mut runs = session
@@ -1929,6 +2347,7 @@ pub async fn execute_research_workflow(
 pub async fn execute_design_workflow(
     cloud_base_url: &str,
     bearer_token: &str,
+    ca_cert_path: Option<&str>,
     workspace: Option<&WorkspaceBinding>,
     account_id: &str,
     dir: &LocalProjectDir,
@@ -2017,6 +2436,7 @@ pub async fn execute_design_workflow(
     let biz_grant = authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &biz,
         &biz_role,
@@ -2060,6 +2480,7 @@ pub async fn execute_design_workflow(
     let arch_grant = match authorize_run_with_cloud(
         cloud_base_url,
         bearer_token,
+        ca_cert_path,
         session,
         &arch,
         &arch_role,
@@ -2138,6 +2559,7 @@ pub async fn execute_design_workflow(
                     evidence_types: Vec::new(),
                     query: String::new(),
                     limit: 6,
+                    cursor: None,
                     run_id: Some(arch_run_id.clone()),
                 },
                 Some(&session.task_id),
@@ -2239,11 +2661,8 @@ pub async fn execute_design_workflow(
         "基于已确认调研结论整理「{topic_hint}」功能设计文档（业务规则、异常边界与验收口径）。"
     );
     let arch_prompt = format!(
-        "基于知识库快照 {} 设计「{topic_hint}」开发文档（无源码只读契约：Shell 已关闭，禁止编造未读取实现细节；需源码核实事项：\n- {markers_text}）。",
-        session
-            .pinned_knowledge_snapshot_id
-            .as_deref()
-            .unwrap_or("pending")
+        "基于「{}」项目知识库设计「{topic_hint}」开发文档（无源码只读契约：Shell 已关闭，禁止编造未读取实现细节；需源码核实事项：\n- {markers_text}）。",
+        dir.name
     );
 
     let biz_live_body =
@@ -2630,14 +3049,28 @@ pub async fn execute_design_workflow(
             business_role_name: biz.role_name.clone(),
             business_position: latest_biz_review.summary.clone(),
             business_evidence: format!(
-                "功能设计 {} v{} / 对开发文档审查结论：{:?}",
-                biz_ver.artifact_id, biz_ver.version, latest_biz_review.status
+                "功能设计 {} v{} / 对开发文档审查结论：{}",
+                biz_ver.artifact_id,
+                biz_ver.version,
+                match latest_biz_review.status {
+                    ReviewStatus::Approved => "通过",
+                    ReviewStatus::ChangesRequested => "需修改",
+                    ReviewStatus::Commented => "有意见",
+                    ReviewStatus::Stale => "已过期",
+                }
             ),
             architect_role_name: arch.role_name.clone(),
             architect_position: latest_arch_review.summary.clone(),
             architect_evidence: format!(
-                "开发文档 {} v{} / 对功能设计审查结论：{:?}",
-                arch_ver.artifact_id, arch_ver.version, latest_arch_review.status
+                "开发文档 {} v{} / 对功能设计审查结论：{}",
+                arch_ver.artifact_id,
+                arch_ver.version,
+                match latest_arch_review.status {
+                    ReviewStatus::Approved => "通过",
+                    ReviewStatus::ChangesRequested => "需修改",
+                    ReviewStatus::Commented => "有意见",
+                    ReviewStatus::Stale => "已过期",
+                }
             ),
             resolution: None,
             resolution_note: None,
@@ -2673,6 +3106,7 @@ pub async fn execute_design_workflow(
             codex_home: None,
             worktree_path: None,
             protected_roots_enforced: biz_runtime.protected_roots_count,
+            error_detail: None,
         },
         WorkflowRunTrace {
             run_id: arch_run_id.clone(),
@@ -2689,6 +3123,7 @@ pub async fn execute_design_workflow(
             codex_home: None,
             worktree_path: None,
             protected_roots_enforced: arch_runtime.protected_roots_count,
+            error_detail: None,
         },
     ];
 

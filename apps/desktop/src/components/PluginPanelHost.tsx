@@ -1,5 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import {
+  Button,
+  Icon,
+  Input,
+  Notice,
+  Pill,
+  Section,
+  Tag,
+} from "./ui";
 
 export interface PluginThemeTokens {
   accent_color: string | null;
@@ -85,11 +94,11 @@ const URL_SPLIT_RE = /(https?:\/\/[^\s"'<>`)\]]+)/gi;
 const SAFE_DATA_IMG_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 
 function renderNonInteractiveText(raw: string) {
-  // P2: Render any URL-like text strictly as non-interactive code text, never <a> or clickable link.
+  // Render URL-like text strictly as non-interactive code text, never <a> or clickable link.
   const parts = raw.split(URL_SPLIT_RE);
   return parts.map((part, idx) =>
     /^https?:\/\//i.test(part) ? (
-      <code key={idx} className="url-code" title="非交互纯文本 URL（P2 禁止外跳）">
+      <code key={idx} className="mono" title="非交互纯文本链接">
         {part}
       </code>
     ) : (
@@ -143,7 +152,7 @@ export function PluginPanelHost({
     try {
       const updated = await invoke<DeclarativePluginPanelView[]>("verify_active_plugins_online");
       setPanels(updated);
-      setStatusNote("已完成声明式插件在线核验（P6）。");
+      setStatusNote("已完成声明式插件在线核验。");
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -160,7 +169,7 @@ export function PluginPanelHost({
         sourceDir: localDir.trim(),
       });
       setLocalPreview(view);
-      setStatusNote(`已以纯声明式只读沙箱加载本地插件：${view.name}@${view.version}`);
+      setStatusNote(`已加载声明式插件预览：${view.name} v${view.version}`);
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -172,207 +181,196 @@ export function PluginPanelHost({
     return (
       <div
         key={`${panel.extension_id}-${isLocal ? "local" : "market"}`}
-        className="info-box"
+        className="section"
         style={buildSafeThemeVars(panel.theme)}
       >
-        <div className="inline-row" style={{ marginTop: 0, justifyContent: "space-between" }}>
-          <div>
-            <strong>{panel.title}</strong>{" "}
-            <code>
-              {panel.extension_id}@{panel.version}
-            </code>{" "}
-            <span className="badge">{panel.placement}</span>
-          </div>
-          <div className="muted" style={{ fontSize: 12 }}>
-            宿主 v{panel.compatibility.host_version} · 声明 v
-            {panel.compatibility.declaration_format_version} · CLI：
-            {panel.compatibility.cli_applicability} · 模型：
-            {panel.compatibility.model_applicability}
-            {!isLocal && panel.expires_in_seconds !== null
-              ? ` · 失联剩余 ${panel.expires_in_seconds}s`
-              : ""}
-          </div>
-        </div>
-        <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-          {panel.isolation_note}
-        </div>
-
-        {!panel.active && (
-          <div className="error-banner" style={{ marginTop: 8 }}>
-            <div>
-              <strong>已停止展示与数据供应：</strong>
-              {panel.paused_reason ?? "未完成有效在线核验"}
-            </div>
-            {!isLocal && (
-              <button
-                type="button"
-                className="btn-inline"
-                style={{ marginTop: 6 }}
-                disabled={busy}
-                onClick={() => void handleVerifyOnline()}
-              >
-                立即联网核验恢复
-              </button>
+        <div className="section-h">
+          <div className="row" style={{ flexWrap: "wrap" }}>
+            <h3 className="grow">{panel.title}</h3>
+            <span className="mono faint small">v{panel.version}</span>
+            <Tag>{panel.placement}</Tag>
+            {!isLocal && panel.expires_in_seconds !== null && (
+              <span className="faint small">有效剩余 {panel.expires_in_seconds}s</span>
             )}
           </div>
-        )}
+          <p>{panel.isolation_note}</p>
+        </div>
 
-        {panel.active && (
-          <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
-            {panel.sections.map((sec) => (
-              <div key={sec.id} className="info-box" style={{ margin: 0 }}>
-                {sec.title && (
-                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{sec.title}</div>
-                )}
-                {sec.component_type === "heading" && sec.text && (
-                  <div style={{ fontSize: sec.level === 1 ? 18 : 15, fontWeight: 600 }}>
-                    {renderNonInteractiveText(sec.text)}
-                  </div>
-                )}
-                {sec.component_type === "markdown_card" && sec.text && (
-                  <div style={{ whiteSpace: "pre-wrap" }}>
-                    {renderNonInteractiveText(sec.text)}
-                  </div>
-                )}
-                {sec.component_type === "status_badge" && sec.badge_label && (
-                  <span className="pill-tag">{sec.badge_label}</span>
-                )}
-                {sec.component_type === "key_value_list" && sec.items.length > 0 && (
-                  <ul style={{ margin: "4px 0 0 18px" }}>
-                    {sec.items.map((it, idx) => (
-                      <li key={idx}>
-                        <strong>{it.label}：</strong>
-                        {renderNonInteractiveText(it.value)}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {sec.component_type === "data_table" && sec.data_view && (
+        <div className="section-b col" style={{ gap: 10 }}>
+          {!panel.active && (
+            <Notice tone="bad">
+              <div className="col" style={{ gap: 8 }}>
+                <div>
+                  <b>已停止展示与数据供应：</b>
+                  {panel.paused_reason ?? "未完成有效在线核验"}
+                </div>
+                {!isLocal && (
                   <div>
-                    {sec.data_view.notice && (
-                      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
-                        {sec.data_view.notice}
-                      </div>
-                    )}
-                    <div style={{ overflowX: "auto" }}>
-                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                        <thead>
-                          <tr>
-                            {sec.data_view.columns.map((col, idx) => (
-                              <th
-                                key={idx}
-                                style={{ textAlign: "left", padding: "4px 6px", borderBottom: "1px solid #cbd5e1" }}
-                              >
-                                {col}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {sec.data_view.rows.map((row, rIdx) => (
-                            <tr key={rIdx}>
-                              {row.map((cell, cIdx) => (
-                                <td
-                                  key={cIdx}
-                                  style={{ padding: "4px 6px", borderBottom: "1px solid #e2e8f0" }}
-                                >
-                                  {renderNonInteractiveText(cell)}
-                                </td>
+                    <Button size="sm" disabled={busy} onClick={() => void handleVerifyOnline()}>
+                      立即联网核验恢复
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </Notice>
+          )}
+
+          {panel.active && (
+            <>
+              {panel.sections.map((sec) => (
+                <div
+                  key={sec.id}
+                  style={{
+                    padding: "10px 12px",
+                    border: "1px solid var(--line)",
+                    borderRadius: "var(--r)",
+                    background: "var(--surface-2)",
+                  }}
+                >
+                  {sec.title && (
+                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{sec.title}</div>
+                  )}
+                  {sec.component_type === "heading" && sec.text && (
+                    <div style={{ fontSize: sec.level === 1 ? 18 : 15, fontWeight: 600 }}>
+                      {renderNonInteractiveText(sec.text)}
+                    </div>
+                  )}
+                  {sec.component_type === "markdown_card" && sec.text && (
+                    <div style={{ whiteSpace: "pre-wrap" }}>
+                      {renderNonInteractiveText(sec.text)}
+                    </div>
+                  )}
+                  {sec.component_type === "status_badge" && sec.badge_label && (
+                    <Pill>{sec.badge_label}</Pill>
+                  )}
+                  {sec.component_type === "key_value_list" && sec.items.length > 0 && (
+                    <ul className="list-plain">
+                      {sec.items.map((it, idx) => (
+                        <li key={idx}>
+                          <b>{it.label}：</b>
+                          {renderNonInteractiveText(it.value)}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {sec.component_type === "data_table" && sec.data_view && (
+                    <div>
+                      {sec.data_view.notice && (
+                        <div className="faint small" style={{ marginBottom: 6 }}>
+                          {sec.data_view.notice}
+                        </div>
+                      )}
+                      <div style={{ overflowX: "auto" }}>
+                        <table className="tbl">
+                          <thead>
+                            <tr>
+                              {sec.data_view.columns.map((col, idx) => (
+                                <th key={idx}>{col}</th>
                               ))}
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </thead>
+                          <tbody>
+                            {sec.data_view.rows.map((row, rIdx) => (
+                              <tr key={rIdx}>
+                                {row.map((cell, cIdx) => (
+                                  <td key={cIdx}>{renderNonInteractiveText(cell)}</td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
-                  </div>
-                )}
-                {sec.component_type === "static_image" &&
-                  sec.image &&
-                  SAFE_DATA_IMG_RE.test(sec.image.data_url) && (
-                    <img
-                      src={sec.image.data_url}
-                      alt={sec.alt ?? sec.image.asset_id}
-                      style={{
-                        maxWidth: sec.max_width_px ? `${sec.max_width_px}px` : "320px",
-                        height: "auto",
-                        borderRadius: 4,
-                      }}
-                    />
                   )}
-              </div>
-            ))}
-
-            {panel.markdown_docs.map((doc) => (
-              <div key={doc.id} className="info-box" style={{ margin: 0 }}>
-                <div style={{ fontWeight: 600 }}>{doc.title}（仅供阅读说明）</div>
-                <div style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
-                  {renderNonInteractiveText(doc.content)}
+                  {sec.component_type === "static_image" &&
+                    sec.image &&
+                    SAFE_DATA_IMG_RE.test(sec.image.data_url) && (
+                      <img
+                        src={sec.image.data_url}
+                        alt={sec.alt ?? sec.image.asset_id}
+                        style={{
+                          maxWidth: sec.max_width_px ? `${sec.max_width_px}px` : "320px",
+                          height: "auto",
+                          borderRadius: 6,
+                        }}
+                      />
+                    )}
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+
+              {panel.markdown_docs.map((doc) => (
+                <div
+                  key={doc.id}
+                  style={{
+                    padding: "10px 12px",
+                    border: "1px solid var(--line)",
+                    borderRadius: "var(--r)",
+                    background: "var(--surface-2)",
+                  }}
+                >
+                  <div style={{ fontWeight: 600 }}>{doc.title}（仅供阅读说明）</div>
+                  <div style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
+                    {renderNonInteractiveText(doc.content)}
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="panel-body">
-      <div className="inline-row" style={{ marginTop: 0, justifyContent: "space-between" }}>
-        <h3>已启用纯声明式插件面板（05 §2 P1–P8）</h3>
-        <div className="inline-row" style={{ marginTop: 0 }}>
-          <button
-            type="button"
-            className="btn-inline"
-            disabled={busy}
-            onClick={() => void loadPanels()}
-          >
-            刷新面板
-          </button>
-          <button
-            type="button"
-            className="primary-btn"
-            disabled={busy}
-            onClick={() => void handleVerifyOnline()}
-          >
-            联网核验插件授权
-          </button>
+    <div className="col" style={{ gap: 14 }}>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <div className="grow">
+          <div style={{ fontWeight: 600 }}>已启用声明式插件面板</div>
+          <div className="faint small">
+            纯声明式只读展示，不执行宿主机脚本或外部链接跳转。
+          </div>
         </div>
+        <Button size="sm" disabled={busy} onClick={() => void loadPanels()}>
+          <Icon name="refresh" size="sm" />
+          刷新
+        </Button>
+        <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleVerifyOnline()}>
+          联网核验授权
+        </Button>
       </div>
 
-      {statusNote && <div className="info-box">{statusNote}</div>}
+      {statusNote && <Notice tone="ok">{statusNote}</Notice>}
 
       {panels.length === 0 ? (
-        <p className="muted">
-          当前项目暂无已启用的声明式插件；请先在扩展市场安装并启用声明式插件，或在下方加载本地声明式插件目录。
-        </p>
+        <Notice>
+          当前项目暂无已启用的声明式插件；可先在「发现」中安装并启用插件，或在下方加载本地插件目录预览。
+        </Notice>
       ) : (
         panels.map((p) => renderPanelCard(p, false))
       )}
 
-      <div className="info-box" style={{ marginTop: 12 }}>
-        <strong>本地声明式插件安全预览（P1 / P7，无子进程、不进入 CLI 或模型）</strong>
-        <div className="inline-row">
-          <input
-            type="text"
-            placeholder="输入包含 manifest.json 的本地声明式插件目录"
-            value={localDir}
-            onChange={(e) => setLocalDir(e.target.value)}
-            disabled={busy}
-          />
-          <button
-            type="button"
-            className="btn-inline"
-            disabled={busy || !localDir.trim()}
-            onClick={() => void handleLoadLocalPlugin()}
-          >
-            按白名单 Schema 加载预览
-          </button>
+      <Section
+        title="本地声明式插件安全预览"
+        description="按白名单 Schema 只读渲染，不启动子进程，也不进入引擎或模型上下文。"
+      >
+        <div className="col" style={{ gap: 10 }}>
+          <div className="row">
+            <Input
+              placeholder="输入包含 manifest.json 的本地插件目录路径"
+              value={localDir}
+              disabled={busy}
+              onChange={(e) => setLocalDir(e.target.value)}
+            />
+            <Button
+              disabled={busy || !localDir.trim()}
+              onClick={() => void handleLoadLocalPlugin()}
+            >
+              加载预览
+            </Button>
+          </div>
+          {localPreview && renderPanelCard(localPreview, true)}
         </div>
-        {localPreview && (
-          <div style={{ marginTop: 8 }}>{renderPanelCard(localPreview, true)}</div>
-        )}
-      </div>
+      </Section>
     </div>
   );
 }
