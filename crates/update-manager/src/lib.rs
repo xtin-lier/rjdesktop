@@ -11,8 +11,9 @@ pub use runtime_manifest::{
     discover_bundled_runtime_root, host_target_id, resolve_bundled_component,
     validate_relative_subpath, verify_bundled_runtime, verify_component_entrypoint_only,
     BundleIntegrityRecord, ComponentCheckStatus, PlatformComponentSpec, RuntimeComponentSpec,
-    RuntimeManifest, RuntimeSelfCheckReport, VerifyMode, ALL_SUPPORTED_TARGETS,
-    BUNDLE_INTEGRITY_FILENAME, TARGET_MACOS_ARM64, TARGET_MACOS_X86_64, TARGET_WINDOWS_X64,
+    RuntimeManifest, RuntimeSelfCheckReport, VerifiedComponentSnapshot, VerifyMode,
+    ALL_SUPPORTED_TARGETS, BUNDLE_INTEGRITY_FILENAME, TARGET_MACOS_ARM64, TARGET_MACOS_X86_64,
+    TARGET_WINDOWS_X64,
 };
 pub use snapshot::{
     create_consistent_sqlite_snapshot, read_sqlite_app_version, read_sqlite_schema_versions,

@@ -1170,6 +1170,17 @@ pub struct DeploymentConfig {
     pub ca_cert_relpath: Option<String>,
 }
 
+fn bundled_deployment_config_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![exe_dir.join("../Resources/deployment-config.json")]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![exe_dir.join("deployment-config.json")]
+    }
+}
+
 fn discover_bundled_deployment_config_path(strict_release: bool) -> Option<PathBuf> {
     if !strict_release {
         if let Ok(env_p) = std::env::var("RJ_DEPLOYMENT_CONFIG_PATH") {
@@ -1181,13 +1192,10 @@ fn discover_bundled_deployment_config_path(strict_release: bool) -> Option<PathB
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            let macos_res = exe_dir.join("../Resources/deployment-config.json");
-            if macos_res.is_file() {
-                return Some(macos_res);
-            }
-            let adjacent = exe_dir.join("deployment-config.json");
-            if adjacent.is_file() {
-                return Some(adjacent);
+            for candidate in bundled_deployment_config_candidates(exe_dir) {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -24517,6 +24525,165 @@ for line in sys.stdin:
         assert!(err.contains("sha256_mismatch"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p2_110_fast_resolve_uses_memory_cache_and_rejects_dual_tamper() {
+        let _bundle_hash_guard = BUNDLE_HASH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("rj-p2-110-{}", Uuid::new_v4().simple()));
+        let runtime_root = root.join("runtime");
+        std::fs::create_dir_all(&runtime_root).unwrap();
+
+        let manifest = rj_update_manager::default_embedded_runtime_manifest().unwrap();
+        let target = test_manifest_target_for_host(&manifest);
+        // Pass 1: create all entrypoints
+        for comp in &manifest.components {
+            let spec = comp.targets.get(&target).unwrap();
+            let ep = runtime_root.join(&spec.entrypoint);
+            std::fs::create_dir_all(ep.parent().unwrap()).unwrap();
+            std::fs::write(&ep, format!("#!/bin/sh\necho {}\n", comp.id)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        // Pass 2: seal each BundleTree component
+        let seal_component = |comp_id: &str| {
+            let comp = manifest
+                .components
+                .iter()
+                .find(|c| c.id == comp_id)
+                .unwrap();
+            let spec = comp.targets.get(&target).unwrap();
+            if spec.verify_mode == rj_update_manager::VerifyMode::BundleTree {
+                let install_abs = runtime_root.join(&spec.install_path);
+                let ep = runtime_root.join(&spec.entrypoint);
+                let ep_rel = ep
+                    .strip_prefix(&install_abs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mut files = BTreeMap::new();
+                let mut stack = vec![install_abs.clone()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).unwrap() {
+                        let p = entry.unwrap().path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file()
+                            && p.file_name().and_then(|n| n.to_str())
+                                != Some(rj_update_manager::BUNDLE_INTEGRITY_FILENAME)
+                        {
+                            let rel = p
+                                .strip_prefix(&install_abs)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            files.insert(rel, rj_update_manager::sha256_file(&p).unwrap());
+                        }
+                    }
+                }
+                let ep_sha = rj_update_manager::sha256_file(&ep).unwrap();
+                let rec = rj_update_manager::BundleIntegrityRecord {
+                    component_id: comp.id.clone(),
+                    target: target.clone(),
+                    version: spec.version.clone(),
+                    source_archive_sha256: spec.sha256.clone(),
+                    entrypoint_relpath: ep_rel,
+                    entrypoint_sha256: ep_sha,
+                    tree_sha256: rj_update_manager::compute_tree_sha256(&files),
+                    files,
+                };
+                std::fs::write(
+                    install_abs.join(rj_update_manager::BUNDLE_INTEGRITY_FILENAME),
+                    serde_json::to_vec_pretty(&rec).unwrap(),
+                )
+                .unwrap();
+            }
+        };
+        for comp in &manifest.components {
+            seal_component(&comp.id);
+        }
+
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        state.set_test_bundled_runtime_target(Some(&target));
+        state.set_test_bundled_runtime_root(Some(&runtime_root));
+
+        let reg = state.current_cli_registry().unwrap();
+        assert_eq!(reg.cached_self_check_report().check_state, "completed");
+
+        // 1. Untampered resolve does NOT compute tree hashes (0 increment)
+        let c_before = rj_update_manager::bundle_tree_hash_call_count();
+        let _ = reg.resolve(CliEngine::Codex).unwrap();
+        let c_after = rj_update_manager::bundle_tree_hash_call_count();
+        assert_eq!(
+            c_after - c_before,
+            0,
+            "untampered resolve after completed self-check must not hash full trees"
+        );
+
+        // 2. Simultaneously tamper with BOTH entrypoint file AND `.rj-bundle-integrity.json`
+        //    (updating entrypoint_sha256, files, and tree_sha256 on disk to match the tampered file).
+        //    Fast resolve compares against in-memory cache and must still reject with sha256_mismatch.
+        let codex_spec = manifest.spec_for("codex", &target).unwrap();
+        let codex_ep = runtime_root.join(&codex_spec.entrypoint);
+        std::fs::write(&codex_ep, "#!/bin/sh\necho dual-tampered-codex\n").unwrap();
+        seal_component("codex");
+
+        let err = reg
+            .resolve(CliEngine::Codex)
+            .expect_err("dual tampering of entrypoint + integrity manifest must be rejected");
+        assert!(
+            err.contains("sha256_mismatch"),
+            "expected sha256_mismatch on dual tamper, got: {err}"
+        );
+
+        // 3. When cache is NOT `completed` (e.g. `checking`), resolve falls back to full verification
+        reg.set_cached_self_check(rj_update_manager::RuntimeSelfCheckReport::checking(
+            target.clone(),
+            Some(runtime_root.display().to_string()),
+            manifest.manifest_version.clone(),
+        ));
+        let c_chk_before = rj_update_manager::bundle_tree_hash_call_count();
+        let _ = reg.resolve(CliEngine::OpenCode).unwrap();
+        let c_chk_after = rj_update_manager::bundle_tree_hash_call_count();
+        assert!(
+            c_chk_after > c_chk_before,
+            "resolve when cache is not completed must fall back to full tree verification"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p2_111_bundled_deployment_config_candidates_are_platform_scoped() {
+        let exe_dir = PathBuf::from("/opt/rjdesktop/Contents/MacOS");
+        let candidates = bundled_deployment_config_candidates(&exe_dir);
+        assert_eq!(candidates.len(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                candidates[0],
+                exe_dir.join("../Resources/deployment-config.json")
+            );
+            assert!(
+                !candidates.contains(&exe_dir.join("deployment-config.json")),
+                "macOS must not search adjacent exe directory"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(candidates[0], exe_dir.join("deployment-config.json"));
+            assert!(
+                !candidates.contains(&exe_dir.join("../Resources/deployment-config.json")),
+                "Windows and Linux must not search parent ../Resources directory"
+            );
+        }
     }
 
     #[tokio::test]

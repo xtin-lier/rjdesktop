@@ -79,6 +79,13 @@ pub struct BundleIntegrityRecord {
     pub files: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedComponentSnapshot {
+    pub component_id: String,
+    pub entrypoint_sha256: String,
+    pub integrity_record_sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComponentCheckStatus {
     pub component_id: String,
@@ -93,6 +100,10 @@ pub struct ComponentCheckStatus {
     pub sha256_verified: bool,
     pub status: String,
     pub detail: String,
+    #[serde(skip)]
+    pub verified_entrypoint_sha256: Option<String>,
+    #[serde(skip)]
+    pub verified_integrity_record_sha256: Option<String>,
 }
 
 fn default_check_state_completed() -> String {
@@ -265,19 +276,42 @@ pub fn compute_tree_sha256(files: &BTreeMap<String, String>) -> String {
     hex::encode(hasher.finalize())
 }
 
+struct VerifyOutcome {
+    exists: bool,
+    sha_ok: bool,
+    actual_sha: Option<String>,
+    status: String,
+    detail: String,
+    verified_entrypoint_sha256: Option<String>,
+    verified_integrity_record_sha256: Option<String>,
+}
+
+impl VerifyOutcome {
+    fn fail(exists: bool, actual_sha: Option<String>, status: &str, detail: String) -> Self {
+        Self {
+            exists,
+            sha_ok: false,
+            actual_sha,
+            status: status.to_string(),
+            detail,
+            verified_entrypoint_sha256: None,
+            verified_integrity_record_sha256: None,
+        }
+    }
+}
+
 fn verify_bundle_tree(
     comp: &RuntimeComponentSpec,
     spec: &PlatformComponentSpec,
     target: &str,
     install_abs: &Path,
     entrypoint_abs: &Path,
-) -> (bool, bool, Option<String>, String, String) {
+) -> VerifyOutcome {
     if !entrypoint_abs.exists() {
-        return (
-            false,
+        return VerifyOutcome::fail(
             false,
             None,
-            "missing".to_string(),
+            "missing",
             format!(
                 "未找到随包组件 '{}' 的入口文件：{}",
                 comp.id,
@@ -289,11 +323,10 @@ fn verify_bundle_tree(
     let integrity_path = install_abs.join(BUNDLE_INTEGRITY_FILENAME);
     if !integrity_path.is_file() {
         let ep_sha = sha256_file(entrypoint_abs).ok();
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             ep_sha,
-            "integrity_manifest_missing".to_string(),
+            "integrity_manifest_missing",
             format!(
                 "组件 '{}' 缺少完整性清单 {}",
                 comp.id,
@@ -305,34 +338,32 @@ fn verify_bundle_tree(
     let raw = match fs::read_to_string(&integrity_path) {
         Ok(r) => r,
         Err(e) => {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 None,
-                "integrity_corrupted".to_string(),
+                "integrity_corrupted",
                 format!("无法读取完整性清单 '{}': {e}", integrity_path.display()),
             );
         }
     };
+    let integrity_record_sha256 = hex::encode(Sha256::digest(raw.as_bytes()));
     let rec: BundleIntegrityRecord = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(e) => {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 None,
-                "integrity_corrupted".to_string(),
+                "integrity_corrupted",
                 format!("完整性清单 JSON 解析失败: {e}"),
             );
         }
     };
 
     if rec.component_id != comp.id || rec.target != target || rec.version != spec.version {
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             Some(rec.tree_sha256),
-            "sha256_mismatch".to_string(),
+            "sha256_mismatch",
             format!(
                 "完整性清单元数据不匹配（manifest={}/{}@{}, bundle={}/{}@{}）",
                 comp.id, target, spec.version, rec.component_id, rec.target, rec.version
@@ -340,11 +371,10 @@ fn verify_bundle_tree(
         );
     }
     if rec.source_archive_sha256 != spec.sha256 {
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             Some(rec.source_archive_sha256),
-            "sha256_mismatch".to_string(),
+            "sha256_mismatch",
             format!(
                 "组件 '{}' 归档 SHA-256 与清单不一致（期望 {}）",
                 comp.id, spec.sha256
@@ -355,21 +385,19 @@ fn verify_bundle_tree(
     let actual_ep_sha = match sha256_file(entrypoint_abs) {
         Ok(s) => s,
         Err(e) => {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 None,
-                "integrity_corrupted".to_string(),
+                "integrity_corrupted",
                 format!("计算入口文件 SHA-256 失败: {e}"),
             );
         }
     };
     if actual_ep_sha != rec.entrypoint_sha256 {
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             Some(actual_ep_sha),
-            "sha256_mismatch".to_string(),
+            "sha256_mismatch",
             format!(
                 "组件 '{}' 入口文件 SHA-256 校验失败（预期 {}）",
                 comp.id, rec.entrypoint_sha256
@@ -378,11 +406,10 @@ fn verify_bundle_tree(
     }
 
     if rec.files.is_empty() {
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             None,
-            "integrity_corrupted".to_string(),
+            "integrity_corrupted",
             format!("组件 '{}' 完整性文件列表为空", comp.id),
         );
     }
@@ -391,42 +418,38 @@ fn verify_bundle_tree(
 
     for (rel, expected) in &rec.files {
         let Ok(sub) = validate_relative_subpath(rel) else {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 None,
-                "integrity_corrupted".to_string(),
+                "integrity_corrupted",
                 format!("组件 '{}' 完整性列表包含非法路径 '{rel}'", comp.id),
             );
         };
         let fp = install_abs.join(sub);
         if !fp.is_file() {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 None,
-                "missing".to_string(),
+                "missing",
                 format!("组件 '{}' 缺失受管文件 '{}'", comp.id, fp.display()),
             );
         }
         let actual = match sha256_file(&fp) {
             Ok(s) => s,
             Err(e) => {
-                return (
+                return VerifyOutcome::fail(
                     true,
-                    false,
                     None,
-                    "integrity_corrupted".to_string(),
+                    "integrity_corrupted",
                     format!("读取 '{}' 失败: {e}", fp.display()),
                 );
             }
         };
         if &actual != expected {
-            return (
+            return VerifyOutcome::fail(
                 true,
-                false,
                 Some(actual),
-                "sha256_mismatch".to_string(),
+                "sha256_mismatch",
                 format!("组件 '{}' 文件 '{rel}' SHA-256 不匹配", comp.id),
             );
         }
@@ -434,11 +457,10 @@ fn verify_bundle_tree(
 
     let recomputed_tree = compute_tree_sha256(&rec.files);
     if recomputed_tree != rec.tree_sha256 {
-        return (
+        return VerifyOutcome::fail(
             true,
-            false,
             Some(recomputed_tree),
-            "sha256_mismatch".to_string(),
+            "sha256_mismatch",
             format!("组件 '{}' 目录树 SHA-256 不匹配", comp.id),
         );
     }
@@ -454,11 +476,10 @@ fn verify_bundle_tree(
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
             Err(e) => {
-                return (
+                return VerifyOutcome::fail(
                     true,
-                    false,
                     None,
-                    "integrity_corrupted".to_string(),
+                    "integrity_corrupted",
                     format!("遍历组件 '{}' 目录 '{}' 失败: {e}", comp.id, dir.display()),
                 );
             }
@@ -467,11 +488,10 @@ fn verify_bundle_tree(
             let entry = match entry_res {
                 Ok(en) => en,
                 Err(e) => {
-                    return (
+                    return VerifyOutcome::fail(
                         true,
-                        false,
                         None,
-                        "integrity_corrupted".to_string(),
+                        "integrity_corrupted",
                         format!("读取组件 '{}' 目录项失败: {e}", comp.id),
                     );
                 }
@@ -480,11 +500,10 @@ fn verify_bundle_tree(
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
-                    return (
+                    return VerifyOutcome::fail(
                         true,
-                        false,
                         None,
-                        "integrity_corrupted".to_string(),
+                        "integrity_corrupted",
                         format!("读取 '{}' 元数据失败: {e}", path.display()),
                     );
                 }
@@ -513,11 +532,10 @@ fn verify_bundle_tree(
                     .collect::<Vec<_>>()
                     .join("/");
                 if !rec.files.contains_key(&rel_norm) {
-                    return (
+                    return VerifyOutcome::fail(
                         true,
-                        false,
                         None,
-                        "unexpected_extra_file".to_string(),
+                        "unexpected_extra_file",
                         format!(
                             "组件 '{}' 发现完整性清单之外的未受管文件 '{}'",
                             comp.id, rel_norm
@@ -528,18 +546,20 @@ fn verify_bundle_tree(
         }
     }
 
-    (
-        true,
-        true,
-        Some(rec.source_archive_sha256),
-        "ok".to_string(),
-        format!(
+    VerifyOutcome {
+        exists: true,
+        sha_ok: true,
+        actual_sha: Some(rec.source_archive_sha256),
+        status: "ok".to_string(),
+        detail: format!(
             "已就绪（{} v{}，{} 个文件 SHA-256 校验通过）",
             comp.display_name,
             spec.version,
             rec.files.len()
         ),
-    )
+        verified_entrypoint_sha256: Some(actual_ep_sha),
+        verified_integrity_record_sha256: Some(integrity_record_sha256),
+    }
 }
 
 /// Evaluates integrity of a single component in `RuntimeManifest` for `target`.
@@ -563,6 +583,8 @@ fn verify_single_component(
             sha256_verified: false,
             status: "unsupported_platform".to_string(),
             detail: format!("清单未声明目标平台 '{target}'"),
+            verified_entrypoint_sha256: None,
+            verified_integrity_record_sha256: None,
         };
     };
 
@@ -583,6 +605,8 @@ fn verify_single_component(
                 Some(r) => format!("随包运行时根目录不存在：{}", r.display()),
                 None => "未配置或未发现随包运行时根目录（禁止回退到系统 PATH）".to_string(),
             },
+            verified_entrypoint_sha256: None,
+            verified_integrity_record_sha256: None,
         };
     }
 
@@ -606,6 +630,8 @@ fn verify_single_component(
                 sha256_verified: false,
                 status: "integrity_corrupted".to_string(),
                 detail: err.to_string(),
+                verified_entrypoint_sha256: None,
+                verified_integrity_record_sha256: None,
             };
         }
     };
@@ -613,14 +639,13 @@ fn verify_single_component(
     let install_abs = root.join(install_sub);
     let entrypoint_abs = root.join(ep_sub);
 
-    let (exists, sha_ok, actual_sha, status, detail) = match spec.verify_mode {
+    let outcome = match spec.verify_mode {
         VerifyMode::FileSha256 => {
             if !entrypoint_abs.is_file() {
-                (
-                    false,
+                VerifyOutcome::fail(
                     false,
                     None,
-                    "missing".to_string(),
+                    "missing",
                     format!(
                         "未找到随包组件 '{}' 文件：{}",
                         comp.id,
@@ -629,31 +654,31 @@ fn verify_single_component(
                 )
             } else {
                 match sha256_file(&entrypoint_abs) {
-                    Ok(actual) if actual == spec.sha256 => (
-                        true,
-                        true,
-                        Some(actual),
-                        "ok".to_string(),
-                        format!(
+                    Ok(actual) if actual == spec.sha256 => VerifyOutcome {
+                        exists: true,
+                        sha_ok: true,
+                        actual_sha: Some(actual.clone()),
+                        status: "ok".to_string(),
+                        detail: format!(
                             "已就绪（{} v{}，SHA-256 校验通过）",
                             comp.display_name, spec.version
                         ),
-                    ),
-                    Ok(actual) => (
+                        verified_entrypoint_sha256: Some(actual),
+                        verified_integrity_record_sha256: None,
+                    },
+                    Ok(actual) => VerifyOutcome::fail(
                         true,
-                        false,
                         Some(actual.clone()),
-                        "sha256_mismatch".to_string(),
+                        "sha256_mismatch",
                         format!(
                             "组件 '{}' SHA-256 校验失败（期望 {}，实际 {actual}）",
                             comp.id, spec.sha256
                         ),
                     ),
-                    Err(e) => (
+                    Err(e) => VerifyOutcome::fail(
                         true,
-                        false,
                         None,
-                        "integrity_corrupted".to_string(),
+                        "integrity_corrupted",
                         format!("读取 '{}' 失败: {e}", entrypoint_abs.display()),
                     ),
                 }
@@ -672,11 +697,13 @@ fn verify_single_component(
         install_path: spec.install_path.clone(),
         entrypoint: spec.entrypoint.clone(),
         expected_sha256: spec.sha256.clone(),
-        actual_sha256: actual_sha,
-        exists,
-        sha256_verified: sha_ok,
-        status,
-        detail,
+        actual_sha256: outcome.actual_sha,
+        exists: outcome.exists,
+        sha256_verified: outcome.sha_ok,
+        status: outcome.status,
+        detail: outcome.detail,
+        verified_entrypoint_sha256: outcome.verified_entrypoint_sha256,
+        verified_integrity_record_sha256: outcome.verified_integrity_record_sha256,
     }
 }
 
@@ -728,13 +755,15 @@ pub fn verify_bundled_runtime(
 }
 
 /// Fast-path verification of ONLY a component's entrypoint file + `.rj-bundle-integrity.json`
-/// metadata (without re-hashing the full component directory tree). Intended for post-self-check
-/// runtime resolution so CLI/Chromium/Git launches stay fast while still catching entrypoint swaps.
+/// digest against the in-memory `VerifiedComponentSnapshot` captured during full startup
+/// self-check (without re-hashing the full component directory tree and without trusting newly
+/// modified values in `.rj-bundle-integrity.json` on disk; P2-110).
 pub fn verify_component_entrypoint_only(
     manifest: &RuntimeManifest,
     runtime_root: Option<&Path>,
     target: &str,
     component_id: &str,
+    expected: &VerifiedComponentSnapshot,
 ) -> Result<PathBuf, String> {
     let Some(comp) = manifest.components.iter().find(|c| c.id == component_id) else {
         return Err(format!("随包组件 '{component_id}' 未在运行时清单中声明"));
@@ -742,6 +771,12 @@ pub fn verify_component_entrypoint_only(
     let Some(spec) = comp.targets.get(target) else {
         return Err(format!("清单未声明目标平台 '{target}'"));
     };
+    if expected.component_id != comp.id {
+        return Err(format!(
+            "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 内存缓存组件标识不匹配",
+            comp.display_name, component_id
+        ));
+    }
     let Some(root) = runtime_root.filter(|r| r.is_dir()) else {
         return Err(format!(
             "随包组件 '{}' ({}) 未就绪 [missing]: 未配置或未发现随包运行时根目录（禁止回退到系统 PATH）",
@@ -761,11 +796,17 @@ pub fn verify_component_entrypoint_only(
         ));
     }
 
+    let actual_ep = sha256_file(&ep_abs).map_err(|e| format!("计算入口文件 SHA-256 失败: {e}"))?;
+    if actual_ep != expected.entrypoint_sha256 {
+        return Err(format!(
+            "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 入口文件 SHA-256 与启动自检内存缓存不匹配",
+            comp.display_name, component_id
+        ));
+    }
+
     match spec.verify_mode {
         VerifyMode::FileSha256 => {
-            let actual = sha256_file(&ep_abs)
-                .map_err(|e| format!("读取 '{}' 失败: {e}", ep_abs.display()))?;
-            if actual != spec.sha256 {
+            if actual_ep != spec.sha256 {
                 return Err(format!(
                     "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: SHA-256 校验失败",
                     comp.display_name, component_id
@@ -774,36 +815,24 @@ pub fn verify_component_entrypoint_only(
             Ok(ep_abs)
         }
         VerifyMode::BundleTree => {
+            let Some(ref expected_rec_sha) = expected.integrity_record_sha256 else {
+                return Err(format!(
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 缺少启动自检缓存的完整性清单摘要",
+                    comp.display_name, component_id
+                ));
+            };
             let integrity_path = install_abs.join(BUNDLE_INTEGRITY_FILENAME);
-            let raw = fs::read_to_string(&integrity_path).map_err(|e| {
+            let actual_rec_sha = sha256_file(&integrity_path).map_err(|e| {
                 format!(
-                    "随包组件 '{}' ({}) 未就绪 [integrity_manifest_missing]: 无法读取 {}: {e}",
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 无法计算完整性清单摘要 {}: {e}",
                     comp.display_name,
                     component_id,
                     integrity_path.display()
                 )
             })?;
-            let rec: BundleIntegrityRecord = serde_json::from_str(&raw).map_err(|e| {
-                format!(
-                    "随包组件 '{}' ({}) 未就绪 [integrity_corrupted]: 完整性清单解析失败: {e}",
-                    comp.display_name, component_id
-                )
-            })?;
-            if rec.component_id != comp.id
-                || rec.target != target
-                || rec.version != spec.version
-                || rec.source_archive_sha256 != spec.sha256
-            {
+            if actual_rec_sha != *expected_rec_sha {
                 return Err(format!(
-                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 完整性清单元数据不匹配",
-                    comp.display_name, component_id
-                ));
-            }
-            let actual_ep =
-                sha256_file(&ep_abs).map_err(|e| format!("计算入口文件 SHA-256 失败: {e}"))?;
-            if actual_ep != rec.entrypoint_sha256 {
-                return Err(format!(
-                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 入口文件 SHA-256 校验失败",
+                    "随包组件 '{}' ({}) 未就绪 [sha256_mismatch]: 完整性清单摘要与启动自检内存缓存不匹配",
                     comp.display_name, component_id
                 ));
             }
