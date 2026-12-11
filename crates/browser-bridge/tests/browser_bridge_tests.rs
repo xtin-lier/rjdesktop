@@ -711,7 +711,30 @@ async fn cdp_session_and_filtered_proxy_intercept_ws_file_chooser_post_and_set_f
     .await
     .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let expected_fail_req_ids = ["req-file", "req-ws", "req-post-denied"];
+    let has_all_expected_cmds = |cmds: &[Value]| {
+        cmds.iter().any(|c| {
+            c.get("method").and_then(|v| v.as_str()) == Some("Page.setInterceptFileChooserDialog")
+        }) && cmds.iter().any(|c| {
+            c.get("method").and_then(|v| v.as_str()) == Some("Page.handleFileChooser")
+                && c.pointer("/params/action").and_then(|v| v.as_str()) == Some("cancel")
+        }) && expected_fail_req_ids.iter().all(|req_id| {
+            cmds.iter().any(|c| {
+                c.get("method").and_then(|v| v.as_str()) == Some("Fetch.failRequest")
+                    && c.pointer("/params/requestId").and_then(|v| v.as_str()) == Some(*req_id)
+            })
+        })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if has_all_expected_cmds(&recorded_commands.lock().unwrap())
+            || tokio::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Verify DOM.setFileInputFiles is blocked before sending to upstream CDP.
     let err = session
@@ -732,7 +755,7 @@ async fn cdp_session_and_filtered_proxy_intercept_ws_file_chooser_post_and_set_f
         c.get("method").and_then(|v| v.as_str()) == Some("Page.handleFileChooser")
             && c.pointer("/params/action").and_then(|v| v.as_str()) == Some("cancel")
     }));
-    for req_id in ["req-file", "req-ws", "req-post-denied"] {
+    for req_id in expected_fail_req_ids {
         assert!(
             cmds.iter().any(|c| {
                 c.get("method").and_then(|v| v.as_str()) == Some("Fetch.failRequest")
