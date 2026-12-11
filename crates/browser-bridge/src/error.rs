@@ -2,6 +2,8 @@ use rj_egress_proxy::EgressError;
 use rj_run_supervisor::SupervisorError;
 use thiserror::Error;
 
+pub const BROWSER_DISCONNECTED_USER_MESSAGE: &str = "浏览器连接已断开，请重新打开浏览器面板";
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BrowserBridgeError {
     #[error("browser outbound blocked by egress policy: {0}")]
@@ -50,6 +52,9 @@ pub enum BrowserBridgeError {
 
     #[error("role is prohibited from filling user personal information: {0}")]
     PersonalInfoBlocked(String),
+
+    #[error("{BROWSER_DISCONNECTED_USER_MESSAGE}")]
+    ConnectionClosed,
 
     #[error("browser runtime error: {0}")]
     Runtime(String),

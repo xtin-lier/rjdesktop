@@ -1697,12 +1697,6 @@ impl ToolBrokerService {
         if let Some(ep) = &self.egress_proxy {
             ep.stop_run_proxy(run_id);
         }
-        if let Some(bb) = &self.browser_bridge {
-            bb.cleanup_run(run_id);
-        }
-        if let Some(cu) = &self.computer_use {
-            cu.cleanup_run(run_id);
-        }
         if already_stopped {
             let outcome = rt_arc
                 .lock()
@@ -1747,6 +1741,12 @@ impl ToolBrokerService {
         } else {
             None
         };
+        if let Some(bb) = &self.browser_bridge {
+            bb.cleanup_run(run_id);
+        }
+        if let Some(cu) = &self.computer_use {
+            cu.cleanup_run(run_id);
+        }
         self.emit_event(ToolBrokerEvent::LeaseRevoked {
             run_id: run_id.to_string(),
             reason: reason.to_string(),
@@ -1856,26 +1856,25 @@ impl ToolBrokerService {
         if let Some(ap) = &self.artifact_proxy {
             ap.stop_run_proxy(run_id);
         }
+        if let Ok(rt_arc) = self.get_run_arc(run_id) {
+            if let Ok(mut rt) = rt_arc.lock() {
+                rt.intentional_stop = true;
+                rt.lease.revoked = true;
+                if rt.lease.revoked_reason.is_none() {
+                    rt.lease.revoked_reason = Some("run stopped".into());
+                }
+                rt.cancel_token.cancel();
+                for slot in rt.slots.values_mut() {
+                    cleanup_slot_resources(slot);
+                }
+            }
+        }
         if let Some(bb) = &self.browser_bridge {
             bb.cleanup_run(run_id);
         }
         if let Some(cu) = &self.computer_use {
             cu.cleanup_run(run_id);
         }
-        let Ok(rt_arc) = self.get_run_arc(run_id) else {
-            return;
-        };
-        if let Ok(mut rt) = rt_arc.lock() {
-            rt.intentional_stop = true;
-            rt.lease.revoked = true;
-            if rt.lease.revoked_reason.is_none() {
-                rt.lease.revoked_reason = Some("run stopped".into());
-            }
-            rt.cancel_token.cancel();
-            for slot in rt.slots.values_mut() {
-                cleanup_slot_resources(slot);
-            }
-        };
     }
 
     /// Enforces lease expiration: revokes lease & ModelBroker, marks pending remote side effects
@@ -1920,12 +1919,6 @@ impl ToolBrokerService {
         if let Some(mb) = mb_opt {
             let _ = mb.cancel_run(run_id);
         }
-        if let Some(bb) = &self.browser_bridge {
-            bb.cleanup_run(run_id);
-        }
-        if let Some(cu) = &self.computer_use {
-            cu.cleanup_run(run_id);
-        }
 
         let stop_outcome = if let Some(sup) = sup_opt {
             if has_pending_remote {
@@ -1961,6 +1954,12 @@ impl ToolBrokerService {
         } else {
             None
         };
+        if let Some(bb) = &self.browser_bridge {
+            bb.cleanup_run(run_id);
+        }
+        if let Some(cu) = &self.computer_use {
+            cu.cleanup_run(run_id);
+        }
 
         self.emit_event(ToolBrokerEvent::LeaseExpired {
             run_id: run_id.to_string(),

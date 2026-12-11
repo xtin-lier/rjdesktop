@@ -17,6 +17,8 @@ pub enum BrowserAuditAction {
     EgressBlocked,
     ProfileCreated,
     ProfileCleaned,
+    ProfileCleanupDeferred,
+    ProfileCleanupFailed,
     UserTakeover,
     UserHandback,
     UserStopped,

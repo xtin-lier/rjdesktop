@@ -37,7 +37,7 @@ pub type CdpInteractiveSubmitHook = Arc<
 
 #[derive(Default)]
 struct PendingCdpState {
-    closed_reason: Option<String>,
+    closed_detail: Option<String>,
     waiters: BTreeMap<u64, oneshot::Sender<Result<Value, BrowserBridgeError>>>,
 }
 
@@ -324,21 +324,21 @@ impl CdpClientSession {
         }
     }
 
-    fn disconnect_pending(&self, reason: &str, is_abnormal: bool) {
+    fn disconnect_pending(&self, detail: &str, is_abnormal: bool) {
         let (should_log, waiters) = match self.pending.lock() {
             Ok(mut state) => {
-                if state.closed_reason.is_some() {
+                if state.closed_detail.is_some() {
                     return;
                 }
-                state.closed_reason = Some(reason.to_string());
+                state.closed_detail = Some(detail.to_string());
                 (true, std::mem::take(&mut state.waiters))
             }
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
-                if state.closed_reason.is_some() {
+                if state.closed_detail.is_some() {
                     return;
                 }
-                state.closed_reason = Some(reason.to_string());
+                state.closed_detail = Some(detail.to_string());
                 (true, std::mem::take(&mut state.waiters))
             }
         };
@@ -346,7 +346,7 @@ impl CdpClientSession {
             if is_abnormal {
                 eprintln!(
                     "[browser-bridge] CDP reader terminated (run_id={}): {}",
-                    self.run_id, reason
+                    self.run_id, detail
                 );
             }
             (self.audit_sink)(BrowserAuditEvent::new(
@@ -357,11 +357,11 @@ impl CdpClientSession {
                 Some("CDP".to_string()),
                 None,
                 !is_abnormal,
-                reason.to_string(),
+                detail.to_string(),
             ));
         }
         for (_id, tx) in waiters {
-            let _ = tx.send(Err(BrowserBridgeError::Runtime(reason.to_string())));
+            let _ = tx.send(Err(BrowserBridgeError::ConnectionClosed));
         }
     }
 
@@ -420,19 +420,13 @@ impl CdpClientSession {
             Ok(reason) => reason,
             Err(payload) => PipeReaderExitReason::Panicked(panic_payload_to_string(payload)),
         };
-        let (disconnect_msg, is_abnormal) = match &exit_reason {
-            PipeReaderExitReason::Cancelled => {
-                ("浏览器连接已断开（会话已取消）".to_string(), false)
-            }
-            PipeReaderExitReason::Eof => ("浏览器连接已断开（管道已关闭 / EOF）".to_string(), true),
-            PipeReaderExitReason::ReadError(err) => {
-                (format!("浏览器连接已断开（读取失败: {err}）"), true)
-            }
-            PipeReaderExitReason::Panicked(msg) => {
-                (format!("浏览器连接已断开（读线程发生 panic: {msg}）"), true)
-            }
+        let (disconnect_detail, is_abnormal) = match &exit_reason {
+            PipeReaderExitReason::Cancelled => ("会话已取消".to_string(), false),
+            PipeReaderExitReason::Eof => ("管道已关闭 / EOF".to_string(), true),
+            PipeReaderExitReason::ReadError(err) => (format!("读取失败: {err}"), true),
+            PipeReaderExitReason::Panicked(msg) => (format!("读线程发生 panic: {msg}"), true),
         };
-        self.disconnect_pending(&disconnect_msg, is_abnormal);
+        self.disconnect_pending(&disconnect_detail, is_abnormal);
         exit_reason
     }
 
@@ -603,21 +597,21 @@ impl CdpClientSession {
             let (reason, is_abnormal) = loop {
                 tokio::select! {
                     _ = cancel_r.cancelled() => {
-                        break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                        break ("会话已取消".to_string(), false);
                     }
                     read_res = pipe_read.read(&mut tmp) => {
                         match read_res {
                             Err(err) => {
                                 if cancel_r.is_cancelled() {
-                                    break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                                    break ("会话已取消".to_string(), false);
                                 }
-                                break (format!("浏览器连接已断开（读取失败: {err}）"), true);
+                                break (format!("读取失败: {err}"), true);
                             }
                             Ok(0) => {
                                 if cancel_r.is_cancelled() {
-                                    break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                                    break ("会话已取消".to_string(), false);
                                 }
-                                break ("浏览器连接已断开（管道已关闭 / EOF）".to_string(), true);
+                                break ("管道已关闭 / EOF".to_string(), true);
                             }
                             Ok(n) => {
                                 process_nul_framed_chunk(
@@ -795,21 +789,21 @@ impl CdpClientSession {
             let (reason, is_abnormal) = loop {
                 tokio::select! {
                     _ = cancel_r.cancelled() => {
-                        break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                        break ("会话已取消".to_string(), false);
                     }
                     frame = ws_read.next() => {
                         let msg = match frame {
                             None => {
                                 if cancel_r.is_cancelled() {
-                                    break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                                    break ("会话已取消".to_string(), false);
                                 }
-                                break ("浏览器连接已断开（WebSocket 已关闭 / EOF）".to_string(), true);
+                                break ("WebSocket 已关闭 / EOF".to_string(), true);
                             }
                             Some(Err(err)) => {
                                 if cancel_r.is_cancelled() {
-                                    break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                                    break ("会话已取消".to_string(), false);
                                 }
-                                break (format!("浏览器连接已断开（WebSocket 读取失败: {err}）"), true);
+                                break (format!("WebSocket 读取失败: {err}"), true);
                             }
                             Some(Ok(msg)) => msg,
                         };
@@ -818,9 +812,9 @@ impl CdpClientSession {
                             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
                             Message::Close(_) => {
                                 if cancel_r.is_cancelled() {
-                                    break ("浏览器连接已断开（会话已取消）".to_string(), false);
+                                    break ("会话已取消".to_string(), false);
                                 }
-                                break ("浏览器连接已断开（收到 WebSocket Close 帧）".to_string(), true);
+                                break ("收到 WebSocket Close 帧".to_string(), true);
                             }
                             _ => continue,
                         };
@@ -860,8 +854,8 @@ impl CdpClientSession {
                 .pending
                 .lock()
                 .map_err(|_| BrowserBridgeError::Runtime("CDP pending map lock poisoned".into()))?;
-            if let Some(reason) = &g.closed_reason {
-                return Err(BrowserBridgeError::Runtime(reason.clone()));
+            if g.closed_detail.is_some() {
+                return Err(BrowserBridgeError::ConnectionClosed);
             }
             g.waiters.insert(id, wait_tx);
         }
@@ -876,27 +870,29 @@ impl CdpClientSession {
             }
         }
         if self.tx.send(payload.to_string()).is_err() {
-            let closed_reason = if let Ok(mut g) = self.pending.lock() {
+            let already_closed = if let Ok(mut g) = self.pending.lock() {
                 g.waiters.remove(&id);
-                g.closed_reason.clone()
+                g.closed_detail.is_some()
             } else {
-                None
+                false
             };
-            return Err(BrowserBridgeError::Runtime(closed_reason.unwrap_or_else(
-                || "浏览器连接已断开（发送通道已关闭）".to_string(),
-            )));
+            if !already_closed {
+                self.disconnect_pending("发送通道已关闭", true);
+            }
+            return Err(BrowserBridgeError::ConnectionClosed);
         }
         match tokio::time::timeout(timeout, wait_rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => {
-                let closed_reason = self
+                let already_closed = self
                     .pending
                     .lock()
                     .ok()
-                    .and_then(|g| g.closed_reason.clone());
-                Err(BrowserBridgeError::Runtime(
-                    closed_reason.unwrap_or_else(|| "CDP response dropped".into()),
-                ))
+                    .is_some_and(|g| g.closed_detail.is_some());
+                if !already_closed {
+                    self.disconnect_pending("CDP 响应通道已关闭", true);
+                }
+                Err(BrowserBridgeError::ConnectionClosed)
             }
             Err(_) => {
                 if let Ok(mut g) = self.pending.lock() {
@@ -1427,7 +1423,7 @@ impl CdpClientSession {
 
     pub fn close(&self) {
         self.cancel.cancel();
-        self.disconnect_pending("浏览器连接已断开（会话已关闭）", false);
+        self.disconnect_pending("会话已关闭", false);
     }
 }
 
@@ -1817,21 +1813,26 @@ mod tests {
                 .expect("pending command must fail immediately on EOF instead of waiting 30s")
                 .unwrap()
                 .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
             let msg = err.to_string();
-            assert!(msg.contains("浏览器连接已断开"), "unexpected error: {msg}");
-            assert!(msg.contains("EOF"), "unexpected error: {msg}");
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
+            assert!(!msg.contains("EOF"), "user error leaked EOF: {msg}");
 
-            // Commands sent after reader exit also fail immediately.
+            // Commands sent after reader exit also fail immediately with the sanitized user message.
             let post_err = session
                 .send_raw_internal_with_timeout("Page.enable", json!({}), Duration::from_secs(30))
                 .await
                 .unwrap_err();
-            assert!(post_err.to_string().contains("浏览器连接已断开"));
-            assert!(audits
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|ev| ev.action == BrowserAuditAction::ConnectionClosed && !ev.allowed));
+            assert_eq!(post_err, BrowserBridgeError::ConnectionClosed);
+            assert_eq!(
+                post_err.to_string(),
+                "浏览器连接已断开，请重新打开浏览器面板"
+            );
+            assert!(audits.lock().unwrap().iter().any(|ev| {
+                ev.action == BrowserAuditAction::ConnectionClosed
+                    && !ev.allowed
+                    && ev.detail.contains("EOF")
+            }));
         }
 
         // Case 2: ReadError
@@ -1887,11 +1888,12 @@ mod tests {
                 .expect("pending command must fail immediately on read error")
                 .unwrap()
                 .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
             let msg = err.to_string();
-            assert!(msg.contains("浏览器连接已断开"), "unexpected error: {msg}");
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
             assert!(
-                msg.contains("simulated broken pipe"),
-                "unexpected error: {msg}"
+                !msg.contains("simulated broken pipe"),
+                "user error leaked internal detail: {msg}"
             );
             assert!(audits.lock().unwrap().iter().any(|ev| {
                 ev.action == BrowserAuditAction::ConnectionClosed
@@ -1955,11 +1957,12 @@ mod tests {
                 .expect("pending command must fail immediately on caught panic")
                 .unwrap()
                 .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
             let msg = err.to_string();
-            assert!(msg.contains("浏览器连接已断开"), "unexpected error: {msg}");
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
             assert!(
-                msg.contains("simulated reader panic"),
-                "unexpected error: {msg}"
+                !msg.contains("panic") && !msg.contains("simulated reader panic"),
+                "user error leaked panic text: {msg}"
             );
             assert!(audits.lock().unwrap().iter().any(|ev| {
                 ev.action == BrowserAuditAction::ConnectionClosed

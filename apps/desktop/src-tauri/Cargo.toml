@@ -44,6 +44,7 @@ rj-approval = { path = "../../../crates/approval" }
 [dev-dependencies]
 rj-agent-adapter = { path = "../../../crates/agent-adapter", features = ["test-utils"] }
 rj-auth = { path = "../../../crates/auth", features = ["test-utils"] }
+rj-browser-bridge = { path = "../../../crates/browser-bridge", features = ["test-utils"] }
 rj-journal = { path = "../../../crates/journal", features = ["test-utils"] }
 rj-managed-git = { path = "../../../crates/managed-git", features = ["test-utils"] }
 rj-tool-broker = { path = "../../../crates/tool-broker", features = ["test-utils"] }

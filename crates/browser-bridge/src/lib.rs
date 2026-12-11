@@ -14,7 +14,7 @@ pub use cdp::{
     start_filtered_cdp_proxy, start_filtered_cdp_session_proxy, CdpAuditSink, CdpClientSession,
     CdpInteractiveSubmitHook, CdpSubmitAuthorizer, FilteredCdpProxyHandle,
 };
-pub use error::BrowserBridgeError;
+pub use error::{BrowserBridgeError, BROWSER_DISCONNECTED_USER_MESSAGE};
 pub use policy::{
     build_redacted_payload_preview, check_role_personal_info, parse_submit_fields_for_display,
     sha256_hex, BrowserApprovalMode, BrowserBridgePolicy, BrowserControlMode, HumanSubmitApproval,
