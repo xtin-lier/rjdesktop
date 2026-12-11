@@ -48,7 +48,7 @@ use rj_tool_broker::{
 use rj_update_manager::{
     default_embedded_runtime_manifest, discover_bundled_runtime_root, host_target_id,
     resolve_bundled_component, verify_bundled_runtime, verify_component_entrypoint_only,
-    RuntimeManifest, RuntimeSelfCheckReport,
+    RuntimeManifest, RuntimeSelfCheckReport, VerifiedComponentSnapshot,
 };
 use rj_workspace::{LocalProjectDir, WorkspaceBinding};
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,8 @@ pub struct CliBinaryRegistry {
     pub runtime_manifest: Option<RuntimeManifest>,
     pub platform_capabilities_path: Option<PathBuf>,
     pub cached_self_check: Arc<std::sync::RwLock<RuntimeSelfCheckReport>>,
+    pub cached_verified_entrypoints:
+        Arc<std::sync::RwLock<BTreeMap<String, VerifiedComponentSnapshot>>>,
     #[cfg(test)]
     pub test_bundled_bin_dir: Option<PathBuf>,
     #[cfg(test)]
@@ -164,6 +166,7 @@ impl CliBinaryRegistry {
             runtime_manifest,
             platform_capabilities_path,
             cached_self_check: Arc::new(std::sync::RwLock::new(initial_report)),
+            cached_verified_entrypoints: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             #[cfg(test)]
             test_bundled_bin_dir: None,
             #[cfg(test)]
@@ -304,12 +307,37 @@ impl CliBinaryRegistry {
     }
 
     pub fn set_cached_self_check(&self, report: RuntimeSelfCheckReport) {
+        let mut verified_map = BTreeMap::new();
+        if report.check_state == "completed" {
+            for comp in &report.components {
+                if comp.exists && comp.sha256_verified {
+                    if let Some(ref ep_sha) = comp.verified_entrypoint_sha256 {
+                        verified_map.insert(
+                            comp.component_id.clone(),
+                            VerifiedComponentSnapshot {
+                                component_id: comp.component_id.clone(),
+                                entrypoint_sha256: ep_sha.clone(),
+                                integrity_record_sha256: comp
+                                    .verified_integrity_record_sha256
+                                    .clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(mut ep_guard) = self.cached_verified_entrypoints.write() {
+            *ep_guard = verified_map;
+        }
         if let Ok(mut guard) = self.cached_self_check.write() {
             *guard = report;
         }
     }
 
     pub fn mark_component_failed_in_cache(&self, component_id: &str, status: &str, detail: &str) {
+        if let Ok(mut ep_guard) = self.cached_verified_entrypoints.write() {
+            ep_guard.remove(component_id);
+        }
         if let Ok(mut guard) = self.cached_self_check.write() {
             if guard.check_state != "completed" {
                 return;
@@ -453,27 +481,42 @@ impl CliBinaryRegistry {
                     }
                 }
             }
-            let mut main_bin: Option<PathBuf> = None;
-            for &cid in required_ids {
-                match verify_component_entrypoint_only(
-                    manifest,
-                    self.runtime_root.as_deref(),
-                    &target,
-                    cid,
-                ) {
-                    Ok(p) => {
-                        if cid == main_id {
-                            main_bin = Some(p);
+            let cached_snapshots = self
+                .cached_verified_entrypoints
+                .read()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if required_ids
+                .iter()
+                .all(|cid| cached_snapshots.contains_key(*cid))
+            {
+                let mut main_bin: Option<PathBuf> = None;
+                for &cid in required_ids {
+                    let expected = cached_snapshots
+                        .get(cid)
+                        .expect("checked contains_key for all required_ids");
+                    match verify_component_entrypoint_only(
+                        manifest,
+                        self.runtime_root.as_deref(),
+                        &target,
+                        cid,
+                        expected,
+                    ) {
+                        Ok(p) => {
+                            if cid == main_id {
+                                main_bin = Some(p);
+                            }
+                        }
+                        Err(err) => {
+                            self.mark_component_failed_in_cache(cid, "sha256_mismatch", &err);
+                            return Err(err);
                         }
                     }
-                    Err(err) => {
-                        self.mark_component_failed_in_cache(cid, "sha256_mismatch", &err);
-                        return Err(err);
-                    }
                 }
-            }
-            if let Some(bin) = main_bin {
-                return Ok(bin);
+                if let Some(bin) = main_bin {
+                    return Ok(bin);
+                }
             }
         }
 
