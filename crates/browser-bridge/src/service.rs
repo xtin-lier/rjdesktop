@@ -168,6 +168,7 @@ struct BrowserRunState {
     current_page_index: usize,
     pending_submits: Vec<PendingSubmitEntry>,
     chromium_pid: Option<u32>,
+    chromium_start_time: Option<String>,
     cdp_session: Option<Arc<CdpClientSession>>,
     filtered_cdp_proxy: Option<FilteredCdpProxyHandle>,
     approvals: BTreeMap<String, StoredApproval>,
@@ -479,6 +480,7 @@ impl BrowserBridgeService {
         if let Some(sup) = supervisor {
             // Best-effort if the run is registered in supervisor; errors propagate if run missing.
             let _ = sup.register_browser_profile_lock(run_id, lock_path.clone());
+            let _ = sup.register_browser_profile_lock(run_id, profile_dir.clone());
         }
 
         let proxy_url = self
@@ -506,6 +508,7 @@ impl BrowserBridgeService {
             current_page_index: 0,
             pending_submits: Vec::new(),
             chromium_pid: None,
+            chromium_start_time: None,
             cdp_session: None,
             filtered_cdp_proxy: None,
             approvals: BTreeMap::new(),
@@ -556,6 +559,7 @@ impl BrowserBridgeService {
             )
         };
         supervisor.register_browser_profile_lock(run_id, profile_lock_path)?;
+        supervisor.register_browser_profile_lock(run_id, profile_dir.clone())?;
 
         let launch_args = build_chromium_launch_args(&profile_dir, &proxy_url, headless);
         let mut cmd = Command::new(chromium_binary);
@@ -731,8 +735,10 @@ impl BrowserBridgeService {
         let filtered_proxy = start_filtered_cdp_session_proxy(Arc::clone(&session)).await?;
         let filtered_ws_url = filtered_proxy.ws_url.clone();
 
+        let chromium_start_time = rj_run_supervisor::read_process_start_time(pid);
         if let Ok(mut st) = arc.lock() {
             st.chromium_pid = Some(pid);
+            st.chromium_start_time = chromium_start_time;
             st.cdp_session = Some(session);
             st.filtered_cdp_proxy = Some(filtered_proxy);
         }
@@ -758,16 +764,60 @@ impl BrowserBridgeService {
         self.cleanup_run_with_mode(run_id, BrowserControlMode::Ended, None);
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn attach_cdp_session_for_test(
+        &self,
+        run_id: &str,
+        session: Arc<CdpClientSession>,
+    ) -> Result<(), BrowserBridgeError> {
+        let arc = self.get_run_arc(run_id)?;
+        let mut st = arc
+            .lock()
+            .map_err(|_| BrowserBridgeError::Runtime("run state poisoned".into()))?;
+        st.cdp_session = Some(session);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn make_audit_sink_for_test(&self) -> CdpAuditSink {
+        self.make_audit_sink()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn make_submit_authorizer_for_test(&self) -> CdpSubmitAuthorizer {
+        self.make_submit_authorizer()
+    }
+
     fn cleanup_run_with_mode(
         &self,
         run_id: &str,
         end_mode: BrowserControlMode,
         supervisor: Option<&LocalRunSupervisor>,
     ) {
+        self.cleanup_run_with_mode_impl(
+            run_id,
+            end_mode,
+            supervisor,
+            PROFILE_REMOVE_BACKOFFS_MS,
+            |path| fs::remove_dir_all(path),
+        );
+    }
+
+    fn cleanup_run_with_mode_impl<F>(
+        &self,
+        run_id: &str,
+        end_mode: BrowserControlMode,
+        supervisor: Option<&LocalRunSupervisor>,
+        backoffs_ms: &[u64],
+        remove_fn: F,
+    ) where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
         self.egress_proxy.stop_run_proxy(run_id);
         let removed = self.runs.write().ok().and_then(|mut g| g.remove(run_id));
         if let Some(arc) = removed {
             let mut snapshot_opt = None;
+            let mut cleanup_ctx = None;
             if let Ok(mut st) = arc.lock() {
                 if st.ended_at.is_none() {
                     st.ended_at = Some(Utc::now());
@@ -787,30 +837,105 @@ impl BrowserBridgeService {
                         p.record.status = SubmitApprovalStatus::Denied;
                     }
                 }
-                if let Some(sess) = st.cdp_session.take() {
+                let cdp_sess = st.cdp_session.take();
+                let proxy = st.filtered_cdp_proxy.take();
+                let profile_dir = st.profile_dir.clone();
+                let chromium_pid = st.chromium_pid;
+                let chromium_start_time = st.chromium_start_time.clone();
+                let project_id = st.policy.egress_policy.project_id.clone();
+                snapshot_opt = Some(self.build_session_view_from_state(run_id, &st));
+                cleanup_ctx = Some((
+                    cdp_sess,
+                    proxy,
+                    profile_dir,
+                    chromium_pid,
+                    chromium_start_time,
+                    project_id,
+                ));
+            }
+            if let Some((
+                cdp_sess,
+                proxy,
+                profile_dir,
+                chromium_pid,
+                chromium_start_time,
+                project_id,
+            )) = cleanup_ctx
+            {
+                if let Some(sess) = cdp_sess {
                     sess.close();
                 }
-                if let Some(proxy) = st.filtered_cdp_proxy.take() {
+                if let Some(proxy) = proxy {
                     proxy.shutdown();
                 }
-                if let Some(sup) = supervisor {
-                    let _ = sup.stop_run(run_id);
+                let stop_confirmed = match supervisor {
+                    Some(sup) => match sup.stop_run(run_id) {
+                        Ok(outcome) => outcome.is_confirmed(),
+                        Err(rj_run_supervisor::SupervisorError::RunNotFound(_)) => true,
+                        Err(_) => false,
+                    },
+                    None => true,
+                };
+                let chromium_alive = chromium_pid.is_some_and(|pid| {
+                    is_managed_process_still_alive(pid, chromium_start_time.as_deref())
+                });
+                let profile_disp = profile_dir.display().to_string();
+                if !stop_confirmed || chromium_alive {
+                    if let Some(sup) = supervisor {
+                        let _ = sup.register_browser_profile_lock(run_id, profile_dir.clone());
+                    }
+                    eprintln!(
+                        "[browser-bridge] profile cleanup deferred (run_id={run_id}): directory {profile_disp} still present (stop_confirmed={stop_confirmed}, chromium_alive={chromium_alive})"
+                    );
+                    self.record_audit(BrowserAuditEvent::new(
+                        run_id,
+                        project_id,
+                        BrowserAuditAction::ProfileCleanupDeferred,
+                        profile_disp,
+                        None,
+                        None,
+                        false,
+                        format!(
+                            "isolated browser profile directory still present; deferred until Chromium exits (stop_confirmed={stop_confirmed}, chromium_alive={chromium_alive})"
+                        ),
+                    ));
+                } else {
+                    match remove_dir_with_backoff_using(&profile_dir, backoffs_ms, remove_fn) {
+                        Ok(()) => {
+                            self.record_audit(BrowserAuditEvent::new(
+                                run_id,
+                                project_id,
+                                BrowserAuditAction::ProfileCleaned,
+                                profile_disp,
+                                None,
+                                None,
+                                true,
+                                "isolated browser profile cleaned",
+                            ));
+                        }
+                        Err(err) => {
+                            if let Some(sup) = supervisor {
+                                let _ =
+                                    sup.register_browser_profile_lock(run_id, profile_dir.clone());
+                            }
+                            eprintln!(
+                                "[browser-bridge] profile cleanup failed after backoff retries (run_id={run_id}): directory {profile_disp} still present: {err}"
+                            );
+                            self.record_audit(BrowserAuditEvent::new(
+                                run_id,
+                                project_id,
+                                BrowserAuditAction::ProfileCleanupFailed,
+                                profile_disp,
+                                None,
+                                None,
+                                false,
+                                format!(
+                                    "isolated browser profile directory still present after backoff retries (delegated to post-run cleanup): {err}"
+                                ),
+                            ));
+                        }
+                    }
                 }
-                let _ = fs::remove_dir_all(&st.profile_dir);
-                let project_id = st.policy.egress_policy.project_id.clone();
-                let profile_disp = st.profile_dir.display().to_string();
-                snapshot_opt = Some(self.build_session_view_from_state(run_id, &st));
-                drop(st);
-                self.record_audit(BrowserAuditEvent::new(
-                    run_id,
-                    project_id,
-                    BrowserAuditAction::ProfileCleaned,
-                    profile_disp,
-                    None,
-                    None,
-                    true,
-                    "isolated browser profile cleaned",
-                ));
             }
             if let Some(snap) = snapshot_opt {
                 if let Ok(mut arch) = self.archived_sessions.write() {
@@ -2542,4 +2667,272 @@ fn set_nonblocking_fd(fd: std::os::fd::RawFd) -> Result<(), BrowserBridgeError> 
         )));
     }
     Ok(())
+}
+
+const PROFILE_REMOVE_BACKOFFS_MS: &[u64] = &[0, 50, 100, 200];
+
+fn is_managed_process_still_alive(pid: u32, start_time: Option<&str>) -> bool {
+    if !rj_run_supervisor::is_pid_alive(pid) {
+        return false;
+    }
+    match start_time {
+        Some(expected) => {
+            rj_run_supervisor::read_process_start_time(pid).as_deref() == Some(expected)
+        }
+        None => true,
+    }
+}
+
+fn remove_dir_with_backoff_using<F>(
+    path: &Path,
+    backoffs_ms: &[u64],
+    mut remove_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut last_err = None;
+    for &delay_ms in backoffs_ms {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if !path.exists() {
+            return Ok(());
+        }
+        match remove_fn(path) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all failed")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn p1_60_profile_cleanup_retries_on_first_failure_and_audits_when_retries_exhausted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let egress = Arc::new(EgressProxyService::new());
+
+        // Case 1: First deletion attempt fails, retry succeeds -> directory removed, ProfileCleaned emitted.
+        {
+            let bridge = BrowserBridgeService::new(Arc::clone(&egress));
+            let run_id = "run-p160-retry-ok";
+            let profile_dir = bridge
+                .prepare_run(
+                    run_id,
+                    tmp.path(),
+                    BrowserBridgePolicy::default(),
+                    BrowserApprovalMode::Manual,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(profile_dir.exists());
+
+            let attempts = AtomicUsize::new(0);
+            bridge.cleanup_run_with_mode_impl(
+                run_id,
+                BrowserControlMode::Ended,
+                None,
+                &[0, 1, 1],
+                |path| {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "simulated transient open handle",
+                        ))
+                    } else {
+                        fs::remove_dir_all(path)
+                    }
+                },
+            );
+
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert!(!profile_dir.exists());
+            let audits = bridge.audit_events_for_run(run_id);
+            assert!(audits
+                .iter()
+                .any(|ev| ev.action == BrowserAuditAction::ProfileCleaned && ev.allowed));
+            assert!(!audits
+                .iter()
+                .any(|ev| ev.action == BrowserAuditAction::ProfileCleanupFailed));
+        }
+
+        // Case 2: All retries fail -> directory stays, ProfileCleanupFailed audit recorded, NEVER reports ProfileCleaned.
+        {
+            let bridge = BrowserBridgeService::new(Arc::clone(&egress));
+            let run_id = "run-p160-retry-fail";
+            let profile_dir = bridge
+                .prepare_run(
+                    run_id,
+                    tmp.path(),
+                    BrowserBridgePolicy::default(),
+                    BrowserApprovalMode::Manual,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(profile_dir.exists());
+
+            let attempts = AtomicUsize::new(0);
+            bridge.cleanup_run_with_mode_impl(
+                run_id,
+                BrowserControlMode::Ended,
+                None,
+                &[0, 1, 1, 1],
+                |_path| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated persistent locked file",
+                    ))
+                },
+            );
+
+            assert_eq!(attempts.load(Ordering::SeqCst), 4);
+            assert!(
+                profile_dir.exists(),
+                "profile_dir must remain when all removal attempts fail"
+            );
+            let audits = bridge.audit_events_for_run(run_id);
+            assert!(
+                !audits
+                    .iter()
+                    .any(|ev| ev.action == BrowserAuditAction::ProfileCleaned),
+                "must NOT report ProfileCleaned when directory removal failed: {audits:?}"
+            );
+            assert!(audits.iter().any(|ev| {
+                ev.action == BrowserAuditAction::ProfileCleanupFailed
+                    && !ev.allowed
+                    && ev.detail.contains("still present")
+                    && ev.detail.contains("simulated persistent locked file")
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_60_profile_cleanup_defers_while_managed_process_is_still_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let egress = Arc::new(EgressProxyService::new());
+        let bridge = BrowserBridgeService::new(egress);
+        let run_id = "run-p160-alive";
+
+        let profile_dir = bridge
+            .prepare_run(
+                run_id,
+                tmp.path(),
+                BrowserBridgePolicy::default(),
+                BrowserApprovalMode::Manual,
+                None,
+            )
+            .await
+            .unwrap();
+
+        #[cfg(unix)]
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+
+        let pid = child.id();
+        let start_tok = rj_run_supervisor::read_process_start_time(pid);
+        {
+            let arc = bridge.get_run_arc(run_id).unwrap();
+            let mut st = arc.lock().unwrap();
+            st.chromium_pid = Some(pid);
+            st.chromium_start_time = start_tok;
+        }
+
+        let attempts = AtomicUsize::new(0);
+        bridge.cleanup_run_with_mode_impl(
+            run_id,
+            BrowserControlMode::Ended,
+            None,
+            &[0, 1],
+            |path| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                fs::remove_dir_all(path)
+            },
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "must not attempt directory deletion while Chromium process is still alive"
+        );
+        assert!(profile_dir.exists());
+        let audits = bridge.audit_events_for_run(run_id);
+        assert!(!audits
+            .iter()
+            .any(|ev| ev.action == BrowserAuditAction::ProfileCleaned));
+        assert!(audits.iter().any(|ev| {
+            ev.action == BrowserAuditAction::ProfileCleanupDeferred
+                && !ev.allowed
+                && ev.detail.contains("still present")
+        }));
+    }
+
+    #[tokio::test]
+    async fn p2_163_browser_session_view_excludes_connection_closed_and_cleanup_audits_from_panel()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let egress = Arc::new(EgressProxyService::new());
+        let bridge = BrowserBridgeService::new(egress);
+        let run_id = "run-p2163-view";
+
+        bridge
+            .prepare_run(
+                run_id,
+                tmp.path(),
+                BrowserBridgePolicy::default(),
+                BrowserApprovalMode::Manual,
+                None,
+            )
+            .await
+            .unwrap();
+
+        bridge.record_audit(BrowserAuditEvent::new(
+            run_id,
+            "proj",
+            BrowserAuditAction::ConnectionClosed,
+            "cdp_transport",
+            Some("CDP".into()),
+            None,
+            false,
+            "读线程发生 panic: there is no reactor running",
+        ));
+        bridge.record_audit(BrowserAuditEvent::new(
+            run_id,
+            "proj",
+            BrowserAuditAction::ProfileCleanupFailed,
+            "/tmp/profile",
+            None,
+            None,
+            false,
+            "isolated browser profile directory still present: PermissionDenied",
+        ));
+
+        let view = bridge.session_view_for_run(run_id).unwrap();
+        assert!(
+            view.blocked_events.is_empty(),
+            "ConnectionClosed / ProfileCleanupFailed must not surface in panel blocked_events: {:?}",
+            view.blocked_events
+        );
+        assert_eq!(
+            BrowserBridgeError::ConnectionClosed.to_string(),
+            "浏览器连接已断开，请重新打开浏览器面板"
+        );
+
+        bridge.cleanup_run(run_id);
+    }
 }

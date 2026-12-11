@@ -35,7 +35,52 @@ pub type CdpInteractiveSubmitHook = Arc<
         + Sync,
 >;
 
-type PendingCdpMap = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, BrowserBridgeError>>>>>;
+#[derive(Default)]
+struct PendingCdpState {
+    closed_detail: Option<String>,
+    waiters: BTreeMap<u64, oneshot::Sender<Result<Value, BrowserBridgeError>>>,
+}
+
+type PendingCdpMap = Arc<Mutex<PendingCdpState>>;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PipeReaderExitReason {
+    Cancelled,
+    Eof,
+    ReadError(String),
+    Panicked(String),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn process_nul_framed_chunk(
+    session: &Arc<CdpClientSession>,
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    submit_authorizer: &CdpSubmitAuthorizer,
+    rt_handle: &tokio::runtime::Handle,
+) {
+    buf.extend_from_slice(chunk);
+    while let Some(pos) = buf.iter().position(|&b| b == 0) {
+        let frame: Vec<u8> = buf.drain(..=pos).collect();
+        let slice = &frame[..frame.len().saturating_sub(1)];
+        if let Ok(text) = std::str::from_utf8(slice) {
+            if !text.trim().is_empty() {
+                session.handle_incoming_json(text, submit_authorizer, rt_handle);
+            }
+        }
+    }
+}
 
 /// Filters an outbound CDP JSON-RPC command against `BrowserBridgePolicy` before it can reach Chromium.
 pub fn filter_outbound_cdp_command(
@@ -241,12 +286,21 @@ pub struct CdpClientSession {
 }
 
 impl CdpClientSession {
-    fn handle_incoming_json(self: &Arc<Self>, text: &str, submit_authorizer: &CdpSubmitAuthorizer) {
+    fn handle_incoming_json(
+        self: &Arc<Self>,
+        text: &str,
+        submit_authorizer: &CdpSubmitAuthorizer,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
         let Ok(val) = serde_json::from_str::<Value>(text) else {
             return;
         };
         if let Some(id_val) = val.get("id").and_then(|v| v.as_u64()) {
-            let waiter = self.pending.lock().ok().and_then(|mut g| g.remove(&id_val));
+            let waiter = self
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut g| g.waiters.remove(&id_val));
             if let Some(w) = waiter {
                 if let Some(err) = val.get("error") {
                     let msg = err
@@ -264,10 +318,116 @@ impl CdpClientSession {
             let s_handle = Arc::clone(self);
             let auth_c = Arc::clone(submit_authorizer);
             let method_s = method.to_string();
-            tokio::spawn(async move {
+            rt_handle.spawn(async move {
                 s_handle.handle_cdp_event(&method_s, params, auth_c).await;
             });
         }
+    }
+
+    fn disconnect_pending(&self, detail: &str, is_abnormal: bool) {
+        let (should_log, waiters) = match self.pending.lock() {
+            Ok(mut state) => {
+                if state.closed_detail.is_some() {
+                    return;
+                }
+                state.closed_detail = Some(detail.to_string());
+                (true, std::mem::take(&mut state.waiters))
+            }
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                if state.closed_detail.is_some() {
+                    return;
+                }
+                state.closed_detail = Some(detail.to_string());
+                (true, std::mem::take(&mut state.waiters))
+            }
+        };
+        if should_log {
+            if is_abnormal {
+                eprintln!(
+                    "[browser-bridge] CDP reader terminated (run_id={}): {}",
+                    self.run_id, detail
+                );
+            }
+            (self.audit_sink)(BrowserAuditEvent::new(
+                &self.run_id,
+                &self.project_id,
+                BrowserAuditAction::ConnectionClosed,
+                "cdp_transport",
+                Some("CDP".to_string()),
+                None,
+                !is_abnormal,
+                detail.to_string(),
+            ));
+        }
+        for (_id, tx) in waiters {
+            let _ = tx.send(Err(BrowserBridgeError::ConnectionClosed));
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn read_nul_framed_loop(
+        self: &Arc<Self>,
+        reader: &mut impl std::io::Read,
+        rt_handle: &tokio::runtime::Handle,
+        cancel: &CancellationToken,
+        submit_authorizer: &CdpSubmitAuthorizer,
+    ) -> PipeReaderExitReason {
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        loop {
+            if cancel.is_cancelled() {
+                return PipeReaderExitReason::Cancelled;
+            }
+            match reader.read(&mut tmp) {
+                Ok(0) => {
+                    if cancel.is_cancelled() {
+                        return PipeReaderExitReason::Cancelled;
+                    }
+                    return PipeReaderExitReason::Eof;
+                }
+                Ok(n) => {
+                    process_nul_framed_chunk(
+                        self,
+                        &mut buf,
+                        &tmp[..n],
+                        submit_authorizer,
+                        rt_handle,
+                    );
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return PipeReaderExitReason::Cancelled;
+                    }
+                    return PipeReaderExitReason::ReadError(err.to_string());
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn run_blocking_pipe_reader(
+        self: &Arc<Self>,
+        mut reader: impl std::io::Read,
+        rt_handle: &tokio::runtime::Handle,
+        cancel: &CancellationToken,
+        submit_authorizer: &CdpSubmitAuthorizer,
+    ) -> PipeReaderExitReason {
+        let loop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.read_nul_framed_loop(&mut reader, rt_handle, cancel, submit_authorizer)
+        }));
+        let exit_reason = match loop_res {
+            Ok(reason) => reason,
+            Err(payload) => PipeReaderExitReason::Panicked(panic_payload_to_string(payload)),
+        };
+        let (disconnect_detail, is_abnormal) = match &exit_reason {
+            PipeReaderExitReason::Cancelled => ("会话已取消".to_string(), false),
+            PipeReaderExitReason::Eof => ("管道已关闭 / EOF".to_string(), true),
+            PipeReaderExitReason::ReadError(err) => (format!("读取失败: {err}"), true),
+            PipeReaderExitReason::Panicked(msg) => (format!("读线程发生 panic: {msg}"), true),
+        };
+        self.disconnect_pending(&disconnect_detail, is_abnormal);
+        exit_reason
     }
 
     async fn enable_hardening(&self) -> Result<(), BrowserBridgeError> {
@@ -309,7 +469,7 @@ impl CdpClientSession {
         audit_sink: CdpAuditSink,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
-        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending: PendingCdpMap = Arc::new(Mutex::new(PendingCdpState::default()));
         let cancel = CancellationToken::new();
 
         let session = Arc::new(Self {
@@ -407,6 +567,7 @@ impl CdpClientSession {
         submit_authorizer: CdpSubmitAuthorizer,
         audit_sink: CdpAuditSink,
     ) -> Result<Arc<Self>, BrowserBridgeError> {
+        let rt_handle = tokio::runtime::Handle::current();
         let (session, mut rx) =
             Self::new_pipe_session(run_id, project_id, policy, egress_proxy, audit_sink);
         let cancel = session.cancel.clone();
@@ -433,30 +594,45 @@ impl CdpClientSession {
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(8192);
             let mut tmp = [0u8; 4096];
-            loop {
+            let (reason, is_abnormal) = loop {
                 tokio::select! {
-                    _ = cancel_r.cancelled() => break,
+                    _ = cancel_r.cancelled() => {
+                        break ("会话已取消".to_string(), false);
+                    }
                     read_res = pipe_read.read(&mut tmp) => {
-                        let Ok(n) = read_res else { break; };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        while let Some(pos) = buf.iter().position(|&b| b == 0) {
-                            let frame: Vec<u8> = buf.drain(..=pos).collect();
-                            let slice = &frame[..frame.len().saturating_sub(1)];
-                            if let Ok(text) = std::str::from_utf8(slice) {
-                                if !text.trim().is_empty() {
-                                    session_r.handle_incoming_json(text, &submit_authorizer);
+                        match read_res {
+                            Err(err) => {
+                                if cancel_r.is_cancelled() {
+                                    break ("会话已取消".to_string(), false);
                                 }
+                                break (format!("读取失败: {err}"), true);
+                            }
+                            Ok(0) => {
+                                if cancel_r.is_cancelled() {
+                                    break ("会话已取消".to_string(), false);
+                                }
+                                break ("管道已关闭 / EOF".to_string(), true);
+                            }
+                            Ok(n) => {
+                                process_nul_framed_chunk(
+                                    &session_r,
+                                    &mut buf,
+                                    &tmp[..n],
+                                    &submit_authorizer,
+                                    &rt_handle,
+                                );
                             }
                         }
                     }
                 }
-            }
+            };
+            session_r.disconnect_pending(&reason, is_abnormal);
         });
 
-        session.attach_page_target_and_harden().await?;
+        if let Err(err) = session.attach_page_target_and_harden().await {
+            session.close();
+            return Err(err);
+        }
         Ok(session)
     }
 
@@ -466,7 +642,7 @@ impl CdpClientSession {
     #[cfg(windows)]
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_windows_pipe_and_harden(
-        mut pipe_read: std::fs::File,
+        pipe_read: std::fs::File,
         mut pipe_write: std::fs::File,
         run_id: String,
         project_id: String,
@@ -475,9 +651,10 @@ impl CdpClientSession {
         submit_authorizer: CdpSubmitAuthorizer,
         audit_sink: CdpAuditSink,
     ) -> Result<Arc<Self>, BrowserBridgeError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::windows::io::AsRawHandle;
 
+        let rt_handle = tokio::runtime::Handle::current();
         let (session, mut rx) =
             Self::new_pipe_session(run_id, project_id, policy, egress_proxy, audit_sink);
         let cancel = session.cancel.clone();
@@ -520,29 +697,12 @@ impl CdpClientSession {
         let reader_join = std::thread::Builder::new()
             .name("rj-cdp-win-pipe-reader".to_string())
             .spawn(move || {
-                let mut buf = Vec::with_capacity(8192);
-                let mut tmp = [0u8; 4096];
-                loop {
-                    if cancel_r.is_cancelled() {
-                        break;
-                    }
-                    match pipe_read.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            while let Some(pos) = buf.iter().position(|&b| b == 0) {
-                                let frame: Vec<u8> = buf.drain(..=pos).collect();
-                                let slice = &frame[..frame.len().saturating_sub(1)];
-                                if let Ok(text) = std::str::from_utf8(slice) {
-                                    if !text.trim().is_empty() {
-                                        session_r.handle_incoming_json(text, &submit_authorizer);
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
+                session_r.run_blocking_pipe_reader(
+                    pipe_read,
+                    &rt_handle,
+                    &cancel_r,
+                    &submit_authorizer,
+                );
             })
             .map_err(|e| {
                 BrowserBridgeError::Runtime(format!("spawn Windows CDP pipe reader failed: {e}"))
@@ -580,6 +740,7 @@ impl CdpClientSession {
         submit_authorizer: CdpSubmitAuthorizer,
         audit_sink: CdpAuditSink,
     ) -> Result<Arc<Self>, BrowserBridgeError> {
+        let rt_handle = tokio::runtime::Handle::current();
         let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
             .await
             .map_err(|e| {
@@ -588,7 +749,7 @@ impl CdpClientSession {
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: PendingCdpMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending: PendingCdpMap = Arc::new(Mutex::new(PendingCdpState::default()));
         let cancel = CancellationToken::new();
 
         let session = Arc::new(Self {
@@ -625,24 +786,49 @@ impl CdpClientSession {
         let session_r = Arc::clone(&session);
         let cancel_r = cancel.clone();
         tokio::spawn(async move {
-            loop {
+            let (reason, is_abnormal) = loop {
                 tokio::select! {
-                    _ = cancel_r.cancelled() => break,
+                    _ = cancel_r.cancelled() => {
+                        break ("会话已取消".to_string(), false);
+                    }
                     frame = ws_read.next() => {
-                        let Some(Ok(msg)) = frame else { break; };
+                        let msg = match frame {
+                            None => {
+                                if cancel_r.is_cancelled() {
+                                    break ("会话已取消".to_string(), false);
+                                }
+                                break ("WebSocket 已关闭 / EOF".to_string(), true);
+                            }
+                            Some(Err(err)) => {
+                                if cancel_r.is_cancelled() {
+                                    break ("会话已取消".to_string(), false);
+                                }
+                                break (format!("WebSocket 读取失败: {err}"), true);
+                            }
+                            Some(Ok(msg)) => msg,
+                        };
                         let text = match msg {
                             Message::Text(t) => t,
                             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                            Message::Close(_) => break,
+                            Message::Close(_) => {
+                                if cancel_r.is_cancelled() {
+                                    break ("会话已取消".to_string(), false);
+                                }
+                                break ("收到 WebSocket Close 帧".to_string(), true);
+                            }
                             _ => continue,
                         };
-                        session_r.handle_incoming_json(&text, &submit_authorizer);
+                        session_r.handle_incoming_json(&text, &submit_authorizer, &rt_handle);
                     }
                 }
-            }
+            };
+            session_r.disconnect_pending(&reason, is_abnormal);
         });
 
-        session.enable_hardening().await?;
+        if let Err(err) = session.enable_hardening().await {
+            session.close();
+            return Err(err);
+        }
         Ok(session)
     }
 
@@ -663,8 +849,15 @@ impl CdpClientSession {
     ) -> Result<Value, BrowserBridgeError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (wait_tx, wait_rx) = oneshot::channel();
-        if let Ok(mut g) = self.pending.lock() {
-            g.insert(id, wait_tx);
+        {
+            let mut g = self
+                .pending
+                .lock()
+                .map_err(|_| BrowserBridgeError::Runtime("CDP pending map lock poisoned".into()))?;
+            if g.closed_detail.is_some() {
+                return Err(BrowserBridgeError::ConnectionClosed);
+            }
+            g.waiters.insert(id, wait_tx);
         }
         let mut payload = json!({
             "id": id,
@@ -676,15 +869,34 @@ impl CdpClientSession {
                 payload["sessionId"] = Value::String(sid);
             }
         }
-        self.tx
-            .send(payload.to_string())
-            .map_err(|_| BrowserBridgeError::Runtime("CDP channel closed".into()))?;
+        if self.tx.send(payload.to_string()).is_err() {
+            let already_closed = if let Ok(mut g) = self.pending.lock() {
+                g.waiters.remove(&id);
+                g.closed_detail.is_some()
+            } else {
+                false
+            };
+            if !already_closed {
+                self.disconnect_pending("发送通道已关闭", true);
+            }
+            return Err(BrowserBridgeError::ConnectionClosed);
+        }
         match tokio::time::timeout(timeout, wait_rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(BrowserBridgeError::Runtime("CDP response dropped".into())),
+            Ok(Err(_)) => {
+                let already_closed = self
+                    .pending
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.closed_detail.is_some());
+                if !already_closed {
+                    self.disconnect_pending("CDP 响应通道已关闭", true);
+                }
+                Err(BrowserBridgeError::ConnectionClosed)
+            }
             Err(_) => {
                 if let Ok(mut g) = self.pending.lock() {
-                    g.remove(&id);
+                    g.waiters.remove(&id);
                 }
                 Err(BrowserBridgeError::Runtime(format!(
                     "CDP command '{method}' timed out"
@@ -1211,6 +1423,7 @@ impl CdpClientSession {
 
     pub fn close(&self) {
         self.cancel.cancel();
+        self.disconnect_pending("会话已关闭", false);
     }
 }
 
@@ -1385,4 +1598,376 @@ pub async fn start_filtered_cdp_session_proxy(
     });
 
     Ok(FilteredCdpProxyHandle { ws_url, cancel })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::mpsc as std_mpsc;
+    use tokio::sync::Notify;
+
+    struct TestSessionHarness {
+        session: Arc<CdpClientSession>,
+        rx: mpsc::UnboundedReceiver<String>,
+        audits: Arc<Mutex<Vec<BrowserAuditEvent>>>,
+        notify: Arc<Notify>,
+        submit_authorizer: CdpSubmitAuthorizer,
+    }
+
+    fn make_test_session() -> TestSessionHarness {
+        let egress = Arc::new(EgressProxyService::new());
+        let policy = BrowserBridgePolicy::default();
+        let audits: Arc<Mutex<Vec<BrowserAuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let audits_c = Arc::clone(&audits);
+        let notify = Arc::new(Notify::new());
+        let notify_c = Arc::clone(&notify);
+        let audit_sink: CdpAuditSink = Arc::new(move |ev| {
+            if let Ok(mut g) = audits_c.lock() {
+                g.push(ev);
+            }
+            notify_c.notify_waiters();
+        });
+        let submit_authorizer: CdpSubmitAuthorizer = Arc::new(|_run_id, _method, _url, _body| {
+            Err(BrowserBridgeError::Runtime("unexpected submit".into()))
+        });
+        let (session, rx) = CdpClientSession::new_pipe_session(
+            "run-cdp-test".to_string(),
+            "prj-cdp-test".to_string(),
+            policy,
+            egress,
+            audit_sink,
+        );
+        TestSessionHarness {
+            session,
+            rx,
+            audits,
+            notify,
+            submit_authorizer,
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_50_blocking_pipe_reader_in_std_thread_dispatches_event_and_delivers_response_without_panic(
+    ) {
+        let TestSessionHarness {
+            session,
+            mut rx,
+            audits,
+            notify,
+            submit_authorizer,
+        } = make_test_session();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let sess_cmd = Arc::clone(&session);
+        let cmd_task = tokio::spawn(async move {
+            sess_cmd
+                .send_raw_internal_with_timeout(
+                    "Target.attachToTarget",
+                    json!({ "targetId": "page-1", "flatten": true }),
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+
+        // Wait until the command is registered in `pending` and queued to `tx`.
+        let outbound_raw = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("outbound command timed out")
+            .expect("outbound channel closed");
+        let outbound: Value = serde_json::from_str(&outbound_raw).unwrap();
+        let cmd_id = outbound["id"].as_u64().unwrap();
+
+        let frames = format!(
+            "{}\0{}\0",
+            json!({
+                "method": "Network.webSocketCreated",
+                "params": { "url": "wss://blocked.example/ws" }
+            }),
+            json!({
+                "id": cmd_id,
+                "result": { "sessionId": "sid-42" }
+            })
+        );
+
+        let sess_r = Arc::clone(&session);
+        let cancel_r = session.cancel.clone();
+        let rt_handle_r = rt_handle.clone();
+        let reader_thread = std::thread::Builder::new()
+            .name("test-blocking-pipe-reader".to_string())
+            .spawn(move || {
+                // Verify this OS thread has no implicit Tokio runtime context (like Windows pipe reader).
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "blocking pipe reader test must run outside Tokio runtime context"
+                );
+                let cursor = Cursor::new(frames.into_bytes());
+                sess_r.run_blocking_pipe_reader(cursor, &rt_handle_r, &cancel_r, &submit_authorizer)
+            })
+            .unwrap();
+
+        let exit_reason = reader_thread.join().expect("reader thread must not panic");
+        assert_eq!(exit_reason, PipeReaderExitReason::Eof);
+
+        let cmd_res = tokio::time::timeout(Duration::from_secs(2), cmd_task)
+            .await
+            .expect("command task timed out")
+            .expect("command task panicked")
+            .expect("command must succeed with response frame");
+        assert_eq!(cmd_res, json!({ "sessionId": "sid-42" }));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let dispatched = audits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| ev.action == BrowserAuditAction::WebSocketBlocked);
+            if dispatched {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for dispatched CDP event audit"
+            );
+            let _ = tokio::time::timeout(remaining, notify.notified()).await;
+        }
+    }
+
+    struct BlockingErrorOrPanicReader {
+        start_rx: std_mpsc::Receiver<()>,
+        panic_instead_of_error: bool,
+    }
+
+    impl std::io::Read for BlockingErrorOrPanicReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.start_rx.recv();
+            if self.panic_instead_of_error {
+                panic!("simulated reader panic");
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated broken pipe",
+            ))
+        }
+    }
+
+    struct GateEofReader {
+        start_rx: std_mpsc::Receiver<()>,
+    }
+
+    impl std::io::Read for GateEofReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.start_rx.recv();
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_162_reader_exit_immediately_fails_pending_commands_on_eof_error_and_panic() {
+        // Case 1: EOF
+        {
+            let TestSessionHarness {
+                session,
+                mut rx,
+                audits,
+                notify: _notify,
+                submit_authorizer,
+            } = make_test_session();
+            let rt_handle = tokio::runtime::Handle::current();
+            let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+
+            let sess_r = Arc::clone(&session);
+            let cancel_r = session.cancel.clone();
+            let rt_handle_r = rt_handle.clone();
+            let reader_thread = std::thread::spawn(move || {
+                sess_r.run_blocking_pipe_reader(
+                    GateEofReader { start_rx: gate_rx },
+                    &rt_handle_r,
+                    &cancel_r,
+                    &submit_authorizer,
+                )
+            });
+
+            let sess_cmd = Arc::clone(&session);
+            let cmd_task = tokio::spawn(async move {
+                sess_cmd
+                    .send_raw_internal_with_timeout(
+                        "Target.attachToTarget",
+                        json!({}),
+                        Duration::from_secs(30),
+                    )
+                    .await
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            gate_tx.send(()).unwrap();
+            assert_eq!(reader_thread.join().unwrap(), PipeReaderExitReason::Eof);
+
+            let err = tokio::time::timeout(Duration::from_secs(1), cmd_task)
+                .await
+                .expect("pending command must fail immediately on EOF instead of waiting 30s")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
+            let msg = err.to_string();
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
+            assert!(!msg.contains("EOF"), "user error leaked EOF: {msg}");
+
+            // Commands sent after reader exit also fail immediately with the sanitized user message.
+            let post_err = session
+                .send_raw_internal_with_timeout("Page.enable", json!({}), Duration::from_secs(30))
+                .await
+                .unwrap_err();
+            assert_eq!(post_err, BrowserBridgeError::ConnectionClosed);
+            assert_eq!(
+                post_err.to_string(),
+                "浏览器连接已断开，请重新打开浏览器面板"
+            );
+            assert!(audits.lock().unwrap().iter().any(|ev| {
+                ev.action == BrowserAuditAction::ConnectionClosed
+                    && !ev.allowed
+                    && ev.detail.contains("EOF")
+            }));
+        }
+
+        // Case 2: ReadError
+        {
+            let TestSessionHarness {
+                session,
+                mut rx,
+                audits,
+                notify: _notify,
+                submit_authorizer,
+            } = make_test_session();
+            let rt_handle = tokio::runtime::Handle::current();
+            let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+
+            let sess_r = Arc::clone(&session);
+            let cancel_r = session.cancel.clone();
+            let rt_handle_r = rt_handle.clone();
+            let reader_thread = std::thread::spawn(move || {
+                sess_r.run_blocking_pipe_reader(
+                    BlockingErrorOrPanicReader {
+                        start_rx: gate_rx,
+                        panic_instead_of_error: false,
+                    },
+                    &rt_handle_r,
+                    &cancel_r,
+                    &submit_authorizer,
+                )
+            });
+
+            let sess_cmd = Arc::clone(&session);
+            let cmd_task = tokio::spawn(async move {
+                sess_cmd
+                    .send_raw_internal_with_timeout(
+                        "Page.enable",
+                        json!({}),
+                        Duration::from_secs(30),
+                    )
+                    .await
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            gate_tx.send(()).unwrap();
+            assert!(matches!(
+                reader_thread.join().unwrap(),
+                PipeReaderExitReason::ReadError(_)
+            ));
+
+            let err = tokio::time::timeout(Duration::from_secs(1), cmd_task)
+                .await
+                .expect("pending command must fail immediately on read error")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
+            let msg = err.to_string();
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
+            assert!(
+                !msg.contains("simulated broken pipe"),
+                "user error leaked internal detail: {msg}"
+            );
+            assert!(audits.lock().unwrap().iter().any(|ev| {
+                ev.action == BrowserAuditAction::ConnectionClosed
+                    && ev.detail.contains("simulated broken pipe")
+            }));
+        }
+
+        // Case 3: Panic caught by catch_unwind
+        {
+            let TestSessionHarness {
+                session,
+                mut rx,
+                audits,
+                notify: _notify,
+                submit_authorizer,
+            } = make_test_session();
+            let rt_handle = tokio::runtime::Handle::current();
+            let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+
+            let sess_r = Arc::clone(&session);
+            let cancel_r = session.cancel.clone();
+            let rt_handle_r = rt_handle.clone();
+            let reader_thread = std::thread::spawn(move || {
+                sess_r.run_blocking_pipe_reader(
+                    BlockingErrorOrPanicReader {
+                        start_rx: gate_rx,
+                        panic_instead_of_error: true,
+                    },
+                    &rt_handle_r,
+                    &cancel_r,
+                    &submit_authorizer,
+                )
+            });
+
+            let sess_cmd = Arc::clone(&session);
+            let cmd_task = tokio::spawn(async move {
+                sess_cmd
+                    .send_raw_internal_with_timeout(
+                        "DOM.enable",
+                        json!({}),
+                        Duration::from_secs(30),
+                    )
+                    .await
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            gate_tx.send(()).unwrap();
+            let exit = reader_thread
+                .join()
+                .expect("catch_unwind must prevent thread unwind crash");
+            assert_eq!(
+                exit,
+                PipeReaderExitReason::Panicked("simulated reader panic".to_string())
+            );
+
+            let err = tokio::time::timeout(Duration::from_secs(1), cmd_task)
+                .await
+                .expect("pending command must fail immediately on caught panic")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, BrowserBridgeError::ConnectionClosed);
+            let msg = err.to_string();
+            assert_eq!(msg, "浏览器连接已断开，请重新打开浏览器面板");
+            assert!(
+                !msg.contains("panic") && !msg.contains("simulated reader panic"),
+                "user error leaked panic text: {msg}"
+            );
+            assert!(audits.lock().unwrap().iter().any(|ev| {
+                ev.action == BrowserAuditAction::ConnectionClosed
+                    && ev.detail.contains("simulated reader panic")
+            }));
+        }
+    }
 }

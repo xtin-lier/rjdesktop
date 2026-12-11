@@ -133,6 +133,7 @@ struct SupervisedRunEntry {
     process: Option<SupervisedProcess>,
     descendant_pids: Vec<(u32, String)>,
     browser_profile_locks: Vec<PathBuf>,
+    browser_profile_cleanup_failures: Vec<String>,
     external_side_effect_pending: bool,
     write_lock_held: bool,
     stopping: bool,
@@ -229,6 +230,7 @@ impl LocalRunSupervisor {
                     process: None,
                     descendant_pids: Vec::new(),
                     browser_profile_locks: Vec::new(),
+                    browser_profile_cleanup_failures: Vec::new(),
                     external_side_effect_pending: false,
                     write_lock_held: st.write_lock_held || lock_present,
                     stopping: false,
@@ -540,6 +542,7 @@ impl LocalRunSupervisor {
                 process: None,
                 descendant_pids: Vec::new(),
                 browser_profile_locks: Vec::new(),
+                browser_profile_cleanup_failures: Vec::new(),
                 external_side_effect_pending: false,
                 write_lock_held: true,
                 stopping: false,
@@ -616,6 +619,7 @@ impl LocalRunSupervisor {
                 process: None,
                 descendant_pids: Vec::new(),
                 browser_profile_locks: Vec::new(),
+                browser_profile_cleanup_failures: Vec::new(),
                 external_side_effect_pending: false,
                 write_lock_held: true,
                 stopping: false,
@@ -744,6 +748,27 @@ impl LocalRunSupervisor {
             entry.browser_profile_locks.push(lock_path);
         }
         Ok(())
+    }
+
+    /// Returns registered browser profile lock/directory paths still pending cleanup for `run_id`.
+    pub fn pending_browser_profile_locks(&self, run_id: &str) -> Vec<PathBuf> {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(run_id).map(|e| e.browser_profile_locks.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Returns recorded post-stop browser profile cleanup failure messages for `run_id`.
+    pub fn browser_profile_cleanup_failures(&self, run_id: &str) -> Vec<String> {
+        self.runs
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.get(run_id)
+                    .map(|e| e.browser_profile_cleanup_failures.clone())
+            })
+            .unwrap_or_default()
     }
 
     pub fn take_stdio(&self, run_id: &str) -> Result<ChildStdioHandles, SupervisorError> {
@@ -1356,6 +1381,24 @@ impl LocalRunSupervisor {
         run_id: &str,
         grace: Duration,
     ) -> Result<StopOutcome, SupervisorError> {
+        self.stop_run_with_grace_impl(
+            run_id,
+            grace,
+            BROWSER_PROFILE_REMOVE_BACKOFFS_MS,
+            remove_path_default,
+        )
+    }
+
+    fn stop_run_with_grace_impl<F>(
+        &self,
+        run_id: &str,
+        grace: Duration,
+        profile_remove_backoffs_ms: &[u64],
+        mut remove_profile_path: F,
+    ) -> Result<StopOutcome, SupervisorError>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
         let (
             mut proc,
             descendant_pids,
@@ -1465,7 +1508,7 @@ impl LocalRunSupervisor {
             }
             let _ = store.upsert_supervisor_run_state(&SupervisorRunStateRecord {
                 run_id: run_id.into(),
-                task_id,
+                task_id: task_id.clone(),
                 resource_key: Some(resource_key),
                 stop_outcome: outcome.as_str().to_string(),
                 stop_reason: write_lock_reason.clone(),
@@ -1474,6 +1517,8 @@ impl LocalRunSupervisor {
             });
         }
 
+        let proc_reaped = proc.is_reaped();
+        let mut locks_to_clean = Vec::new();
         if let Ok(mut guard) = self.runs.lock() {
             if let Some(entry) = guard.get_mut(run_id) {
                 entry.process = Some(proc);
@@ -1483,8 +1528,57 @@ impl LocalRunSupervisor {
                 entry.stop_outcome = Some(outcome.clone());
                 entry.last_stop_reason = write_lock_reason;
                 entry.last_alive_processes = alive_processes;
+                if outcome.is_confirmed() && proc_reaped && !entry.browser_profile_locks.is_empty()
+                {
+                    locks_to_clean = std::mem::take(&mut entry.browser_profile_locks);
+                }
             }
         }
+
+        if outcome.is_confirmed() && proc_reaped && !locks_to_clean.is_empty() {
+            let mut failed_locks: Vec<(PathBuf, String)> = Vec::new();
+            for lock_path in locks_to_clean {
+                if let Err(err) = remove_path_with_backoff_using(
+                    &lock_path,
+                    profile_remove_backoffs_ms,
+                    &mut remove_profile_path,
+                ) {
+                    let msg = format!(
+                        "deferred browser profile cleanup failed after backoff retries (run_id={run_id}): path {} still present: {err}",
+                        lock_path.display()
+                    );
+                    eprintln!("[run-supervisor] {msg}");
+                    failed_locks.push((lock_path, msg));
+                }
+            }
+            if !failed_locks.is_empty() {
+                if let Ok(mut guard) = self.runs.lock() {
+                    if let Some(entry) = guard.get_mut(run_id) {
+                        for (path, msg) in &failed_locks {
+                            if !entry.browser_profile_locks.contains(path) {
+                                entry.browser_profile_locks.push(path.clone());
+                            }
+                            entry.browser_profile_cleanup_failures.push(msg.clone());
+                        }
+                    }
+                }
+                if let Some(store) = &self.journal {
+                    for (path, msg) in &failed_locks {
+                        let _ = store.append_entry(NewJournalEntry {
+                            task_id: task_id.clone(),
+                            run_id: Some(run_id.into()),
+                            kind: "browser_profile_cleanup_failed".into(),
+                            payload: json!({
+                                "path": path.display().to_string(),
+                                "still_present": true,
+                                "error": msg,
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(outcome)
     }
 
@@ -1971,19 +2065,25 @@ impl LocalRunSupervisor {
         }
 
         // Clean tracked browser profile locks first.
-        for lock_path in &entry.browser_profile_locks {
-            if lock_path.exists() {
-                if let Err(e) = remove_path_with_backoff(lock_path) {
-                    return Ok(HomeCleanupStatus::Deferred {
-                        reason: format!(
-                            "browser profile lock deletion deferred ({}): {e}",
-                            lock_path.display()
-                        ),
-                    });
+        let mut remaining_locks = Vec::new();
+        let mut first_lock_err: Option<(PathBuf, std::io::Error)> = None;
+        for lock_path in std::mem::take(&mut entry.browser_profile_locks) {
+            if let Err(e) = remove_path_with_backoff(&lock_path) {
+                if first_lock_err.is_none() {
+                    first_lock_err = Some((lock_path.clone(), e));
                 }
+                remaining_locks.push(lock_path);
             }
         }
-        entry.browser_profile_locks.clear();
+        entry.browser_profile_locks = remaining_locks;
+        if let Some((lock_path, e)) = first_lock_err {
+            return Ok(HomeCleanupStatus::Deferred {
+                reason: format!(
+                    "browser profile lock deletion deferred ({}): {e}",
+                    lock_path.display()
+                ),
+            });
+        }
 
         // Deferral condition 2: OS directory deletion error after brief backoff retries.
         if let Some(prewarm_dir) = &entry.prewarm_home {
@@ -2315,27 +2415,54 @@ fn remove_dir_with_backoff(path: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all failed")))
 }
 
-fn remove_path_with_backoff(path: &Path) -> std::io::Result<()> {
-    let backoffs = [0u64, 50, 100];
+const BROWSER_PROFILE_REMOVE_BACKOFFS_MS: &[u64] = &[0, 50, 100, 200];
+
+fn remove_path_default(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_path_with_backoff_using<F>(
+    path: &Path,
+    backoffs_ms: &[u64],
+    mut remove_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     let mut last_err = None;
-    for delay_ms in backoffs {
+    for &delay_ms in backoffs_ms {
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        if !path.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {}
         }
-        let res = if path.is_dir() {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_file(path)
-        };
-        match res {
+        match remove_fn(path) {
             Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_path failed")))
+}
+
+fn remove_path_with_backoff(path: &Path) -> std::io::Result<()> {
+    remove_path_with_backoff_using(
+        path,
+        BROWSER_PROFILE_REMOVE_BACKOFFS_MS,
+        remove_path_default,
+    )
 }
 
 fn cleanup_layout_with_backoff(
@@ -2473,5 +2600,157 @@ mod supervisor_unit_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(observed, Some(Some(7)));
+    }
+
+    fn spawn_sleep_cmd() -> Command {
+        #[cfg(unix)]
+        {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        }
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        }
+    }
+
+    #[test]
+    fn p1_61_stop_run_cleans_registered_browser_profile_with_retry_and_retains_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteFileJournalStore::open(tmp.path().join("journal")).unwrap());
+        let sup = LocalRunSupervisor::with_journal(store.clone()).unwrap();
+
+        // Case 1: Confirmed stop deletes registered profile lock & dir after transient retry.
+        let run_ok = "run-p1-61-ok";
+        let task_ok = "task-p1-61-ok";
+        sup.spawn_supervised(run_ok, task_ok, spawn_sleep_cmd(), None)
+            .unwrap();
+        let profile_ok = tmp.path().join("browser-profile-ok");
+        std::fs::create_dir_all(&profile_ok).unwrap();
+        let lock_ok = profile_ok.join("SingletonLock");
+        std::fs::write(&lock_ok, "run:ok\n").unwrap();
+        sup.register_browser_profile_lock(run_ok, lock_ok.clone())
+            .unwrap();
+        sup.register_browser_profile_lock(run_ok, profile_ok.clone())
+            .unwrap();
+
+        let mut dir_attempts = 0usize;
+        let outcome = sup
+            .stop_run_with_grace_impl(run_ok, Duration::from_secs(2), &[0, 5, 10], |p| {
+                if p == profile_ok.as_path() {
+                    dir_attempts += 1;
+                    if dir_attempts == 1 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated transient Windows sharing violation",
+                        ));
+                    }
+                }
+                remove_path_default(p)
+            })
+            .unwrap();
+        assert!(
+            outcome.is_confirmed(),
+            "expected confirmed stop: {outcome:?}"
+        );
+        assert_eq!(dir_attempts, 2, "must retry after first transient failure");
+        assert!(!lock_ok.exists(), "lock file must be removed");
+        assert!(!profile_ok.exists(), "profile directory must be removed");
+        assert!(sup.pending_browser_profile_locks(run_ok).is_empty());
+        assert!(sup.browser_profile_cleanup_failures(run_ok).is_empty());
+
+        // Case 2: Deletion failure after all retries retains dir, keeps lock pending,
+        // records failure log & journal audit, and does NOT report cleaned.
+        let run_fail = "run-p1-61-fail";
+        let task_fail = "task-p1-61-fail";
+        sup.spawn_supervised(run_fail, task_fail, spawn_sleep_cmd(), None)
+            .unwrap();
+        let profile_fail = tmp.path().join("browser-profile-fail");
+        std::fs::create_dir_all(&profile_fail).unwrap();
+        std::fs::write(profile_fail.join("Cookies"), "secret").unwrap();
+        sup.register_browser_profile_lock(run_fail, profile_fail.clone())
+            .unwrap();
+
+        let mut fail_attempts = 0usize;
+        let outcome_fail = sup
+            .stop_run_with_grace_impl(run_fail, Duration::from_secs(2), &[0, 5, 10], |_p| {
+                fail_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated persistent file lock",
+                ))
+            })
+            .unwrap();
+        assert!(outcome_fail.is_confirmed());
+        assert_eq!(fail_attempts, 3, "must exhaust all backoff attempts");
+        assert!(
+            profile_fail.exists(),
+            "directory must remain on disk when deletion fails"
+        );
+        assert_eq!(
+            sup.pending_browser_profile_locks(run_fail),
+            vec![profile_fail.clone()],
+            "failed path must remain registered for cleanup_run_home_checked"
+        );
+        let failures = sup.browser_profile_cleanup_failures(run_fail);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("still present"));
+        assert!(failures[0].contains("simulated persistent file lock"));
+
+        let journal_entries = store.read_task_journal(task_fail).unwrap();
+        assert!(
+            journal_entries.iter().any(|e| {
+                e.kind == "browser_profile_cleanup_failed"
+                    && e.payload.get("still_present").and_then(|v| v.as_bool()) == Some(true)
+            }),
+            "journal must record browser_profile_cleanup_failed with still_present=true"
+        );
+        assert!(
+            !journal_entries
+                .iter()
+                .any(|e| e.kind == "browser_profile_cleaned"),
+            "must never report cleaned on failure"
+        );
+
+        // Once the transient lock clears, cleanup_run_home_checked cleans the retained directory.
+        let acc =
+            rj_env_runtime::AccountRuntimePaths::new(tmp.path().join("ws"), "acc_p1_61").unwrap();
+        let env_rt = LocalEnvRuntime::new(acc, tmp.path().join("env-rt")).unwrap();
+        let status = sup.cleanup_run_home_checked(&env_rt, run_fail).unwrap();
+        assert_eq!(status, HomeCleanupStatus::Cleaned);
+        assert!(!profile_fail.exists());
+        assert!(sup.pending_browser_profile_locks(run_fail).is_empty());
+
+        // Case 3: Unconfirmed stop (OutcomeUnknown) must NOT delete registered profile dir.
+        let run_unk = "run-p1-61-unk";
+        let task_unk = "task-p1-61-unk";
+        sup.spawn_supervised(run_unk, task_unk, spawn_sleep_cmd(), None)
+            .unwrap();
+        sup.set_external_side_effect_pending(run_unk, true).unwrap();
+        let profile_unk = tmp.path().join("browser-profile-unk");
+        std::fs::create_dir_all(&profile_unk).unwrap();
+        sup.register_browser_profile_lock(run_unk, profile_unk.clone())
+            .unwrap();
+
+        let mut unk_attempts = 0usize;
+        let outcome_unk = sup
+            .stop_run_with_grace_impl(run_unk, Duration::from_secs(2), &[0, 5, 10], |p| {
+                unk_attempts += 1;
+                remove_path_default(p)
+            })
+            .unwrap();
+        assert_eq!(outcome_unk, StopOutcome::OutcomeUnknown);
+        assert_eq!(
+            unk_attempts, 0,
+            "must not attempt deletion when stop is not confirmed"
+        );
+        assert!(profile_unk.exists());
+        assert_eq!(
+            sup.pending_browser_profile_locks(run_unk),
+            vec![profile_unk]
+        );
     }
 }

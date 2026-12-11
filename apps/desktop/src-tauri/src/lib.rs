@@ -24919,6 +24919,178 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn p2_163_browser_panel_disconnect_error_is_sanitized_and_detail_stays_in_audit() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = listener.local_addr().unwrap().port();
+        let ws_url = format!("ws://127.0.0.1:{ws_port}/devtools/page/1");
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+            let mut close_rx = close_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut close_rx => {
+                        let _ = write.send(Message::Close(None)).await;
+                        break;
+                    }
+                    msg = read.next() => {
+                        let Some(Ok(Message::Text(txt))) = msg else {
+                            break;
+                        };
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if let Some(id) = v.get("id") {
+                                let resp = json!({ "id": id, "result": {} });
+                                let _ = write.send(Message::Text(resp.to_string())).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("rj-p2163-app-{}", Uuid::new_v4()));
+        let ws_root = root.join("workspace");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        let state =
+            AppState::with_credential_store(Arc::new(rj_managed_git::MemoryCredentialStore::new()))
+                .unwrap();
+        let mut ident = sample_identity("acc-p2163");
+        ident.capabilities = vec!["browser".into()];
+        state.auth.set_test_session(ident, sample_tokens()).unwrap();
+        {
+            let mut guard = state.authorized_projects.write().unwrap();
+            *guard = vec![AuthorizedProject {
+                project_id: "prj-p2163".into(),
+                name: "浏览器断开提示测试".into(),
+                capabilities: vec!["browser".into()],
+                approval_mode_ceiling: "full_access".into(),
+                external_network_enabled: true,
+                gitlab_instance_id: None,
+                canonical_repo_https_url: None,
+            }];
+        }
+        state
+            .select_workspace_inner(ws_root.to_string_lossy().as_ref(), true)
+            .unwrap();
+        state.open_authorized_project_inner("prj-p2163").unwrap();
+        let created = state
+            .create_task_session_inner(rj_roles::TaskMode::Research, None)
+            .unwrap();
+
+        let run_id = "run-p2163-app";
+        let mut policy = rj_browser_bridge::BrowserBridgePolicy::default();
+        policy.egress_policy.project_id = "prj-p2163".into();
+        policy.egress_policy.external_network_enabled = true;
+        state
+            .browser_bridge
+            .prepare_run(
+                run_id,
+                &root.join("profiles"),
+                policy.clone(),
+                rj_browser_bridge::BrowserApprovalMode::FullPermission,
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .browser_bridge
+            .bind_run_context(run_id, &created.task_id, "r-researcher", "研究员", "hermes")
+            .unwrap();
+
+        let cdp = rj_browser_bridge::CdpClientSession::connect_and_harden(
+            &ws_url,
+            run_id.to_string(),
+            "prj-p2163".to_string(),
+            policy,
+            Arc::clone(&state.egress_proxy),
+            state.browser_bridge.make_submit_authorizer_for_test(),
+            state.browser_bridge.make_audit_sink_for_test(),
+        )
+        .await
+        .unwrap();
+        state
+            .browser_bridge
+            .attach_cdp_session_for_test(run_id, cdp)
+            .unwrap();
+        state
+            .browser_takeover_run_inner(&created.task_id, run_id)
+            .unwrap();
+
+        // Trigger abnormal CDP disconnect (WebSocket Close frame).
+        let _ = close_tx.send(());
+        let mut closed_logged = false;
+        for _ in 0..40 {
+            if state
+                .browser_bridge
+                .audit_events_for_run(run_id)
+                .iter()
+                .any(|ev| ev.action == rj_browser_bridge::BrowserAuditAction::ConnectionClosed)
+            {
+                closed_logged = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            closed_logged,
+            "ConnectionClosed audit event should be recorded"
+        );
+
+        // User-facing errors returned from Tauri commands (displayed in error banner via setErrorMsg)
+        // must ONLY show the sanitized Chinese message.
+        let interact_err = state
+            .browser_interact_user_inner(
+                &created.task_id,
+                run_id,
+                "click",
+                Some(10.0),
+                Some(10.0),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(interact_err, "浏览器连接已断开，请重新打开浏览器面板");
+
+        let reload_err = state
+            .browser_navigate_user_inner(&created.task_id, run_id, "reload", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(reload_err, "浏览器连接已断开，请重新打开浏览器面板");
+
+        // BrowserPanel's BrowserSessionView fields (blocked_events / pages / submit_requests)
+        // must NOT leak ConnectionClosed technical details.
+        let sessions = state
+            .get_task_browser_sessions_inner(&created.task_id)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(
+            sessions[0].blocked_events.is_empty(),
+            "ConnectionClosed must not appear in BrowserPanel blocked_events: {:?}",
+            sessions[0].blocked_events
+        );
+
+        // Specific technical disconnect reason remains in ConnectionClosed audit detail.
+        let audits = state.browser_bridge.audit_events_for_run(run_id);
+        assert!(audits.iter().any(|ev| {
+            ev.action == rj_browser_bridge::BrowserAuditAction::ConnectionClosed
+                && !ev.allowed
+                && (ev.detail.contains("WebSocket") || ev.detail.contains("Close"))
+        }));
+
+        state.browser_bridge.cleanup_run(run_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn p1_47_cloud_auth_and_checkout_grants_honor_private_ca_and_fail_closed() {
         use base64::engine::general_purpose::STANDARD as BASE64_STD;
         use base64::Engine as _;

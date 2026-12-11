@@ -817,8 +817,8 @@ async fn real_chrome_cdp_enforces_isolated_profile_blocks_bypasses_and_cleans_up
     }
     impl Drop for ChromeTestCleanup {
         fn drop(&mut self) {
-            self.bridge.cleanup_run(self.run_id);
             let _ = self.supervisor.stop_run(self.run_id);
+            self.bridge.cleanup_run(self.run_id);
         }
     }
 
@@ -934,14 +934,127 @@ async fn real_chrome_cdp_enforces_isolated_profile_blocks_bypasses_and_cleans_up
     let ext_json: Value = serde_json::from_str(ext_resp.to_text().unwrap()).unwrap();
     assert!(ext_json.get("error").is_some());
 
-    // 6. Stop Run via supervisor + cleanup_run -> stops Chrome process & cleans profile lock.
-    bridge.cleanup_run(run_id);
+    // 6. Stop Run via supervisor first, then cleanup_run -> stops Chrome process & removes profile dir.
     let outcome = supervisor.stop_run(run_id).unwrap();
     assert!(
         outcome.is_confirmed(),
         "unexpected stop outcome: {outcome:?}"
     );
-    assert!(!profile_dir.join("SingletonLock").exists());
+    bridge.cleanup_run(run_id);
+    assert!(
+        !profile_dir.exists(),
+        "isolated browser profile directory must be completely removed: {}",
+        profile_dir.display()
+    );
+}
+
+#[tokio::test]
+async fn p1_61_real_chrome_cdp_hermes_order_cleanup_then_stop_removes_profile_dir() {
+    let Some((chrome_bin, _chrome_src)) = resolve_test_chromium("p1_61_real_chrome_hermes_order")
+    else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let local_port = start_local_http_server(Arc::clone(&hits), Arc::clone(&posts)).await;
+
+    let supervisor = Arc::new(LocalRunSupervisor::new());
+    let dummy_cmd = dummy_sleep_command();
+    let run_id = "run-real-chrome-hermes-order";
+    supervisor
+        .spawn_supervised(run_id, "task-real-chrome-hermes-order", dummy_cmd, None)
+        .unwrap();
+
+    struct HermesOrderCleanup {
+        bridge: BrowserBridgeService,
+        supervisor: Arc<LocalRunSupervisor>,
+        run_id: &'static str,
+    }
+    impl Drop for HermesOrderCleanup {
+        fn drop(&mut self) {
+            let _ = self.supervisor.stop_run(self.run_id);
+            self.bridge.cleanup_run(self.run_id);
+        }
+    }
+
+    let egress = Arc::new(EgressProxyService::new());
+    let bridge = BrowserBridgeService::new(egress);
+    let _cleanup = HermesOrderCleanup {
+        bridge: bridge.clone(),
+        supervisor: supervisor.clone(),
+        run_id,
+    };
+    let policy = testing_policy_allowing_local_port(local_port);
+
+    let profile_dir = bridge
+        .prepare_run(
+            run_id,
+            tmp.path(),
+            policy,
+            BrowserApprovalMode::FullPermission,
+            Some(&supervisor),
+        )
+        .await
+        .unwrap();
+
+    let _filtered_ws_url = bridge
+        .launch_managed_chromium(run_id, &chrome_bin, &supervisor, true)
+        .await
+        .unwrap();
+
+    let target_url = format!("http://127.0.0.1:{local_port}/hello");
+    let nav = bridge
+        .navigate_readonly(run_id, &target_url, "real_chrome_hermes_order_get")
+        .await
+        .unwrap();
+    assert!(
+        nav.body_preview.contains("method=GET"),
+        "nav body: {}",
+        nav.body_preview
+    );
+
+    // Hermes/OpenCode stop_all_for_run order:
+    // 1. bridge.cleanup_run runs first (while Chromium is still alive) -> defers deletion (P1-60).
+    bridge.cleanup_run(run_id);
+    assert!(
+        profile_dir.exists(),
+        "P1-60: profile_dir must NOT be deleted before Chromium exit is confirmed"
+    );
+    let audits: Vec<_> = bridge
+        .audit_events()
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .collect();
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == BrowserAuditAction::ProfileCleanupDeferred),
+        "expected ProfileCleanupDeferred audit when cleanup_run runs before supervisor.stop_run"
+    );
+    assert!(
+        !audits
+            .iter()
+            .any(|e| e.action == BrowserAuditAction::ProfileCleaned),
+        "must not report ProfileCleaned while Chromium is still alive"
+    );
+
+    // 2. supervisor.stop_run stops & reaps Chromium -> confirmed -> removes deferred profile_dir (P1-61).
+    let outcome = supervisor.stop_run(run_id).unwrap();
+    assert!(
+        outcome.is_confirmed(),
+        "unexpected stop outcome: {outcome:?}"
+    );
+    assert!(
+        !profile_dir.exists(),
+        "P1-61: isolated browser profile directory must be completely removed after supervisor.stop_run: {}",
+        profile_dir.display()
+    );
+    assert!(supervisor.pending_browser_profile_locks(run_id).is_empty());
+    assert!(supervisor
+        .browser_profile_cleanup_failures(run_id)
+        .is_empty());
 }
 
 #[tokio::test]
@@ -1404,8 +1517,8 @@ async fn step37g_real_chrome_cdp_captures_screenshot_and_enforces_takeover_restr
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            self.bridge.cleanup_run(self.run_id);
             let _ = self.supervisor.stop_run(self.run_id);
+            self.bridge.cleanup_run(self.run_id);
         }
     }
 

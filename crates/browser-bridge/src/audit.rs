@@ -17,10 +17,13 @@ pub enum BrowserAuditAction {
     EgressBlocked,
     ProfileCreated,
     ProfileCleaned,
+    ProfileCleanupDeferred,
+    ProfileCleanupFailed,
     UserTakeover,
     UserHandback,
     UserStopped,
     PersonalInfoBlocked,
+    ConnectionClosed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

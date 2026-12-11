@@ -862,6 +862,8 @@ where
     match open_and_migrate() {
         Ok(val) => {
             if let Err(err) = verify_sqlite_integrity(db_path) {
+                // Release the newly opened DB handle before rollback removes WAL/SHM and renames over db_path (Windows sharing lock).
+                drop(val);
                 let msg = err.to_string();
                 execute_synchronized_rollback(staging_dir, &mut state, &msg, FaultInjection::None)?;
                 return Err(UpdateError::UpgradeRolledBack {

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -337,13 +337,22 @@ pub fn restore_sqlite_snapshot(
         message: e.to_string(),
     })?;
     {
-        let f = File::open(&tmp_restore).map_err(|e| UpdateError::Io {
-            path: tmp_restore.display().to_string(),
-            message: e.to_string(),
-        })?;
-        f.sync_all().map_err(|e| UpdateError::Io {
-            path: tmp_restore.display().to_string(),
-            message: e.to_string(),
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&tmp_restore)
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_restore);
+                UpdateError::Io {
+                    path: tmp_restore.display().to_string(),
+                    message: e.to_string(),
+                }
+            })?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_restore);
+            UpdateError::Io {
+                path: tmp_restore.display().to_string(),
+                message: e.to_string(),
+            }
         })?;
     }
     let tmp_sha = sha256_file(&tmp_restore)?;
@@ -354,10 +363,108 @@ pub fn restore_sqlite_snapshot(
         ));
     }
 
-    fs::rename(&tmp_restore, target_db_path).map_err(|e| UpdateError::Io {
-        path: target_db_path.display().to_string(),
-        message: e.to_string(),
+    fs::rename(&tmp_restore, target_db_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_restore);
+        UpdateError::Io {
+            path: target_db_path.display().to_string(),
+            message: e.to_string(),
+        }
     })?;
     verify_sqlite_integrity(target_db_path)?;
+    // A read-only open on a WAL-mode database may recreate an empty -wal/-shm pair on close;
+    // remove them when -wal is empty so the restored database has no leftover sidecars.
+    let wal_sidecar = PathBuf::from(format!("{}-wal", target_db_path.display()));
+    let shm_sidecar = PathBuf::from(format!("{}-shm", target_db_path.display()));
+    let wal_is_empty_or_missing = match fs::metadata(&wal_sidecar) {
+        Ok(m) => m.len() == 0,
+        Err(_) => true,
+    };
+    if wal_is_empty_or_missing {
+        if wal_sidecar.exists() {
+            let _ = fs::remove_file(&wal_sidecar);
+        }
+        if shm_sidecar.exists() {
+            let _ = fs::remove_file(&shm_sidecar);
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn p1_62_restore_sqlite_snapshot_syncs_replaces_and_clears_wal_shm() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let snap_dir = tmp.path().join("snapshot");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+                 CREATE TABLE items (id TEXT PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO items (id, val) VALUES ('k1', 'original');",
+            )
+            .unwrap();
+        }
+
+        let meta = create_consistent_sqlite_snapshot(
+            &db_path,
+            &snap_dir,
+            "0.1.0",
+            None,
+            SnapshotFault::None,
+        )
+        .unwrap();
+
+        // Mutate the live DB and leave stale WAL/SHM sidecars behind before restoring.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "UPDATE schema_meta SET value = '2' WHERE key = 'schema_version';
+                 DELETE FROM items WHERE id = 'k1';
+                 INSERT INTO items (id, val) VALUES ('k2', 'mutated');",
+            )
+            .unwrap();
+        }
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+        fs::write(&wal_path, b"stale-wal-frames").unwrap();
+        fs::write(&shm_path, b"stale-shm-index").unwrap();
+        assert!(wal_path.is_file());
+        assert!(shm_path.is_file());
+        assert_ne!(sha256_file(&db_path).unwrap(), meta.snapshot_sha256);
+
+        restore_sqlite_snapshot(&meta, &db_path).unwrap();
+
+        assert_eq!(sha256_file(&db_path).unwrap(), meta.snapshot_sha256);
+        assert!(!wal_path.exists(), "stale -wal sidecar must be removed");
+        assert!(!shm_path.exists(), "stale -shm sidecar must be removed");
+        assert_eq!(verify_sqlite_integrity(&db_path).unwrap(), "ok");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let schema_ver: String = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema_ver, "1");
+        let val: String = conn
+            .query_row("SELECT val FROM items WHERE id = 'k1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "original");
+        let mutated_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items WHERE id = 'k2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(mutated_count, 0);
+    }
 }
