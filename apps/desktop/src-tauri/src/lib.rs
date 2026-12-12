@@ -57,7 +57,8 @@ use rj_egress_proxy::EgressProxyService;
 use rj_journal::SqliteFileJournalStore;
 use rj_knowledge::{
     scrub_summary_for_read_only, CachedControlledLink, EvidenceType, GraphQueryRequest,
-    GraphQueryResponse, KnowledgeAuthContext, KnowledgeClient, KnowledgeOverview,
+    GraphQueryResponse, KnowledgeAuthContext, KnowledgeClient, KnowledgeDocumentDeleteResponse,
+    KnowledgeDocumentInfo, KnowledgeDocumentListResponse, KnowledgeOverview,
     KnowledgeSearchRequest, KnowledgeSearchResponse, KnowledgeSnippetRequest,
     KnowledgeSnippetResponse, LocalKnowledgeStore, SnippetAccessChannel,
 };
@@ -3531,6 +3532,9 @@ impl AppState {
         // 6. P2-71: Fetch `@知识` snippets through cloud `/desktop/v1/knowledge/snippets`
         // (`accessed_via=mention_reference`) using the newly authorized `run_id`.
         for hit in &pending_knowledge_snippets {
+            let Some(snap_id) = hit.knowledge_snapshot_id.clone() else {
+                continue;
+            };
             let snip = self
                 .knowledge
                 .fetch_snippet(
@@ -3538,7 +3542,7 @@ impl AppState {
                     Some(&knowledge_store),
                     KnowledgeSnippetRequest {
                         project_id: dir.project_id.clone(),
-                        knowledge_snapshot_id: hit.knowledge_snapshot_id.clone(),
+                        knowledge_snapshot_id: snap_id,
                         evidence_id: hit.evidence_id.clone(),
                         purpose: format!("task_mention:{}", session.task_id),
                         run_id: Some(grant.run_id.clone()),
@@ -5537,6 +5541,66 @@ impl AppState {
             );
         }
         Ok(res)
+    }
+
+    pub async fn upload_knowledge_document_inner(
+        &self,
+        filename: String,
+        content_base64: String,
+        content_type: Option<String>,
+        title: Option<String>,
+    ) -> Result<KnowledgeDocumentInfo, String> {
+        use base64::Engine as _;
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        if project_ctx.project_id != dir.project_id {
+            return Err("项目能力上下文与当前已打开项目不一致".to_string());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(content_base64.trim())
+            .map_err(|e| format!("文档内容解码失败: {e}"))?;
+        if bytes.is_empty() {
+            return Err("文档内容不能为空".to_string());
+        }
+        let (kn_ctx, _store) = self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        let ctype = content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        self.knowledge
+            .upload_document(&kn_ctx, &filename, &bytes, ctype, title.as_deref())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn list_knowledge_documents_inner(
+        &self,
+    ) -> Result<KnowledgeDocumentListResponse, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        if project_ctx.project_id != dir.project_id {
+            return Err("项目能力上下文与当前已打开项目不一致".to_string());
+        }
+        let (kn_ctx, _store) = self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        self.knowledge
+            .list_documents(&kn_ctx)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn delete_knowledge_document_inner(
+        &self,
+        doc_id: String,
+    ) -> Result<KnowledgeDocumentDeleteResponse, String> {
+        let (identity, dir, _coord, _auth_proj) = self.require_active_project_and_coord()?;
+        let project_ctx = self.active_project_capability_context()?;
+        if project_ctx.project_id != dir.project_id {
+            return Err("项目能力上下文与当前已打开项目不一致".to_string());
+        }
+        let (kn_ctx, _store) = self.knowledge_auth_context_for(&identity, &dir, &project_ctx)?;
+        self.knowledge
+            .delete_document(&kn_ctx, &doc_id)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn query_project_graph_inner(
@@ -8606,6 +8670,34 @@ async fn search_project_knowledge(
 }
 
 #[tauri::command]
+async fn upload_knowledge_document(
+    state: State<'_, AppState>,
+    filename: String,
+    content_base64: String,
+    content_type: Option<String>,
+    title: Option<String>,
+) -> Result<KnowledgeDocumentInfo, String> {
+    state
+        .upload_knowledge_document_inner(filename, content_base64, content_type, title)
+        .await
+}
+
+#[tauri::command]
+async fn list_knowledge_documents(
+    state: State<'_, AppState>,
+) -> Result<KnowledgeDocumentListResponse, String> {
+    state.list_knowledge_documents_inner().await
+}
+
+#[tauri::command]
+async fn delete_knowledge_document(
+    state: State<'_, AppState>,
+    doc_id: String,
+) -> Result<KnowledgeDocumentDeleteResponse, String> {
+    state.delete_knowledge_document_inner(doc_id).await
+}
+
+#[tauri::command]
 async fn query_project_graph(
     state: State<'_, AppState>,
     template_id: String,
@@ -8938,6 +9030,9 @@ pub fn run() {
             share_artifact_version,
             get_knowledge_overview,
             search_project_knowledge,
+            upload_knowledge_document,
+            list_knowledge_documents,
+            delete_knowledge_document,
             query_project_graph,
             fetch_knowledge_snippet,
             pin_task_knowledge_snapshot,

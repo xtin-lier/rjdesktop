@@ -17,6 +17,7 @@ __pycache__/
 .ruff_cache/
 deploy/certs/
 deploy/images/
+deploy/weknora-embed/models/
 cloud/data/
 cloud/admin_dist/
 cloud/*.db

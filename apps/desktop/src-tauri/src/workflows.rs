@@ -2064,7 +2064,7 @@ pub async fn execute_research_workflow(
                     location: hit.file_path.clone(),
                     excerpt: Some(hit.governance_summary.clone()),
                     url: None,
-                    knowledge_snapshot_id: Some(hit.knowledge_snapshot_id.clone()),
+                    knowledge_snapshot_id: hit.knowledge_snapshot_id.clone(),
                     retrieved_at: Some(Utc::now().to_rfc3339()),
                 });
             }
@@ -2654,7 +2654,7 @@ pub async fn execute_design_workflow(
                     location: hit.file_path.clone(),
                     excerpt: Some(hit.governance_summary.clone()),
                     url: None,
-                    knowledge_snapshot_id: Some(hit.knowledge_snapshot_id.clone()),
+                    knowledge_snapshot_id: hit.knowledge_snapshot_id.clone(),
                     retrieved_at: Some(Utc::now().to_rfc3339()),
                 };
                 if matches!(hit.evidence_type, rj_knowledge::EvidenceType::Document) {

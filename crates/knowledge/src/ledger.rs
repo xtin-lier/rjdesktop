@@ -546,11 +546,13 @@ impl LocalKnowledgeStore {
             let hit = KnowledgeSearchHit {
                 evidence_id: format!("link-{}", entry.attachment_id),
                 project_id: entry.project_id.clone(),
-                knowledge_snapshot_id: cache
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.knowledge_snapshot_id.clone())
-                    .unwrap_or_else(|| format!("ks-{}-links", entry.project_id)),
+                knowledge_snapshot_id: Some(
+                    cache
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s.knowledge_snapshot_id.clone())
+                        .unwrap_or_else(|| format!("ks-{}-links", entry.project_id)),
+                ),
                 product_index_id: None,
                 module_dir: None,
                 layer: Some("project".into()),
@@ -572,6 +574,7 @@ impl LocalKnowledgeStore {
                 parser_version: "egress-link-cache-1.0".into(),
                 indexed_at: entry.fetched_at.clone(),
                 requires_snippet_capability: false,
+                is_realtime: false,
             };
             cache.hits.retain(|h| h.evidence_id != hit.evidence_id);
             cache.hits.push(hit.clone());
