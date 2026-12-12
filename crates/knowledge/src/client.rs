@@ -8,7 +8,8 @@ use serde_json::Value;
 use crate::error::KnowledgeError;
 use crate::ledger::LocalKnowledgeStore;
 use crate::types::{
-    GraphQueryRequest, GraphQueryResponse, IndexStatus, KnowledgeOverview, KnowledgeSearchHit,
+    GraphQueryRequest, GraphQueryResponse, IndexStatus, KnowledgeDocumentDeleteResponse,
+    KnowledgeDocumentInfo, KnowledgeDocumentListResponse, KnowledgeOverview, KnowledgeSearchHit,
     KnowledgeSearchRequest, KnowledgeSearchResponse, KnowledgeSnapshotInfo,
     KnowledgeSnippetRequest, KnowledgeSnippetResponse, SnippetAccessChannel, SnippetQuotaSnapshot,
     ALLOWED_GRAPH_TEMPLATES,
@@ -334,6 +335,128 @@ impl KnowledgeClient {
         Ok(parsed)
     }
 
+    pub async fn upload_document(
+        &self,
+        ctx: &KnowledgeAuthContext,
+        filename: &str,
+        content_bytes: &[u8],
+        content_type: &str,
+        title: Option<&str>,
+    ) -> Result<KnowledgeDocumentInfo, KnowledgeError> {
+        if !ctx.can_read_knowledge() {
+            return Err(KnowledgeError::CapabilityDenied(
+                "缺少 knowledge.read 权限，无法上传项目知识文档".into(),
+            ));
+        }
+        let boundary = format!("----rjdesktop-weknora-{}", uuid::Uuid::new_v4().simple());
+        let body = build_document_upload_multipart_body(
+            &ctx.project_id,
+            filename,
+            content_bytes,
+            content_type,
+            title,
+            &boundary,
+        );
+
+        let url = format!(
+            "{}/desktop/v1/knowledge/documents",
+            ctx.cloud_base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http_client()
+            .post(&url)
+            .bearer_auth(&ctx.bearer_token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::map_http_error(status, &text));
+        }
+        let parsed: KnowledgeDocumentInfo = serde_json::from_str(&text)?;
+        Ok(parsed)
+    }
+
+    pub async fn list_documents(
+        &self,
+        ctx: &KnowledgeAuthContext,
+    ) -> Result<KnowledgeDocumentListResponse, KnowledgeError> {
+        if !ctx.can_read_knowledge() {
+            return Err(KnowledgeError::CapabilityDenied(
+                "缺少 knowledge.read 权限，无法查看项目知识文档".into(),
+            ));
+        }
+        let url = format!(
+            "{}/desktop/v1/knowledge/documents",
+            ctx.cloud_base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http_client()
+            .get(&url)
+            .bearer_auth(&ctx.bearer_token)
+            .query(&[("project_id", ctx.project_id.as_str())])
+            .send()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::map_http_error(status, &text));
+        }
+        let parsed: KnowledgeDocumentListResponse = serde_json::from_str(&text)?;
+        Ok(parsed)
+    }
+
+    pub async fn delete_document(
+        &self,
+        ctx: &KnowledgeAuthContext,
+        doc_id: &str,
+    ) -> Result<KnowledgeDocumentDeleteResponse, KnowledgeError> {
+        if !ctx.can_read_knowledge() {
+            return Err(KnowledgeError::CapabilityDenied(
+                "缺少 knowledge.read 权限，无法删除项目知识文档".into(),
+            ));
+        }
+        let trimmed = doc_id.trim();
+        if trimmed.is_empty() {
+            return Err(KnowledgeError::InvalidInput("doc_id 不能为空".into()));
+        }
+        let url = format!(
+            "{}/desktop/v1/knowledge/documents/{trimmed}",
+            ctx.cloud_base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .http_client()
+            .delete(&url)
+            .bearer_auth(&ctx.bearer_token)
+            .query(&[("project_id", ctx.project_id.as_str())])
+            .send()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| KnowledgeError::Network(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(Self::map_http_error(status, &text));
+        }
+        let parsed: KnowledgeDocumentDeleteResponse = serde_json::from_str(&text)?;
+        Ok(parsed)
+    }
+
     pub fn build_cached_overview(
         &self,
         ctx: &KnowledgeAuthContext,
@@ -413,4 +536,316 @@ pub fn cached_hits_from_overview(
 
 pub fn empty_quota_snapshot() -> SnippetQuotaSnapshot {
     SnippetQuotaSnapshot::default()
+}
+
+pub(crate) fn build_document_upload_multipart_body(
+    project_id: &str,
+    filename: &str,
+    content_bytes: &[u8],
+    content_type: &str,
+    title: Option<&str>,
+    boundary: &str,
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(content_bytes.len() + 512);
+    let safe_filename = filename.replace(['"', '\r', '\n'], "_");
+    let safe_ctype = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type.trim()
+    };
+
+    // project_id field
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"project_id\"\r\n\r\n{project_id}\r\n"
+        )
+        .as_bytes(),
+    );
+    // optional title field
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n{t}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    // file field
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\nContent-Type: {safe_ctype}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(content_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn multipart_body_includes_fields_and_escapes_filename() {
+        let boundary = "----test-boundary-123";
+        let payload = b"hello\x00world";
+        let body = build_document_upload_multipart_body(
+            "proj-demo-1",
+            "bad\"name\r\n.md",
+            payload,
+            "",
+            Some("  结算规范  "),
+            boundary,
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"project_id\"\r\n\r\nproj-demo-1\r\n"));
+        assert!(text.contains("name=\"title\"\r\n\r\n结算规范\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"bad_name__.md\"\r\n"));
+        assert!(text.contains("Content-Type: application/octet-stream\r\n\r\n"));
+        assert!(body.windows(payload.len()).any(|w| w == payload));
+        assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+    }
+
+    #[test]
+    fn multipart_body_omits_blank_title() {
+        let body = build_document_upload_multipart_body(
+            "proj-1",
+            "doc.md",
+            b"abc",
+            "text/markdown",
+            Some("   "),
+            "b1",
+        );
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("name=\"title\""));
+        assert!(text.contains("Content-Type: text/markdown\r\n\r\n"));
+    }
+
+    #[test]
+    fn map_http_error_maps_upload_status_codes() {
+        let e400 = KnowledgeClient::map_http_error(
+            400,
+            r#"{"detail":"unsupported_document_type: .java"}"#,
+        );
+        match e400 {
+            KnowledgeError::CloudHttp { status, detail } => {
+                assert_eq!(status, 400);
+                assert!(detail.contains("unsupported_document_type"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let e403 = KnowledgeClient::map_http_error(403, r#"{"detail":"knowledge_acl_denied"}"#);
+        assert!(matches!(e403, KnowledgeError::CapabilityDenied(_)));
+
+        let e502 = KnowledgeClient::map_http_error(502, r#"{"detail":"weknora_upload_failed"}"#);
+        assert!(matches!(
+            e502,
+            KnowledgeError::CloudHttp { status: 502, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_document_sends_multipart_and_handles_acl_and_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req_str.starts_with("POST /desktop/v1/knowledge/documents HTTP/1.1"));
+                assert!(req_str.contains("multipart/form-data; boundary="));
+                if idx == 0 {
+                    assert!(req_str.contains("name=\"project_id\""));
+                    assert!(req_str.contains("proj-demo-1"));
+                    let resp_body = r#"{"doc_id":"wkdoc-1","project_id":"proj-demo-1","weknora_kb_id":"kb-1","weknora_knowledge_id":"kn-1","filename":"spec.md","title":"spec.md","content_type":"text/markdown","byte_size":5,"sha256":"abc","parse_status":"pending","error_message":null,"uploaded_by_account_id":"acc-1","created_at":"2026-12-11T00:00:00Z"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp_body = r#"{"detail":"unsupported_document_type: .java"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = KnowledgeClient::new();
+        // 1. Missing knowledge.read capability -> CapabilityDenied without hitting server
+        let denied_ctx = KnowledgeAuthContext {
+            cloud_base_url: format!("http://{addr}"),
+            bearer_token: "tok".into(),
+            account_id: "acc-1".into(),
+            project_id: "proj-demo-1".into(),
+            effective_capabilities: std::collections::BTreeSet::new(),
+        };
+        let denied = client
+            .upload_document(&denied_ctx, "spec.md", b"hello", "text/markdown", None)
+            .await;
+        assert!(matches!(denied, Err(KnowledgeError::CapabilityDenied(_))));
+
+        // 2. Authorized upload succeeds
+        let ok_ctx = KnowledgeAuthContext {
+            effective_capabilities: std::collections::BTreeSet::from(["knowledge.read".into()]),
+            ..denied_ctx
+        };
+        let doc = client
+            .upload_document(
+                &ok_ctx,
+                "spec.md",
+                b"hello",
+                "text/markdown",
+                Some("spec.md"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc.doc_id, "wkdoc-1");
+        assert_eq!(doc.parse_status, "pending");
+
+        // 3. Server 400 maps to CloudHttp { status: 400, .. }
+        let bad = client
+            .upload_document(&ok_ctx, "Leak.java", b"class A{}", "text/plain", None)
+            .await;
+        assert!(matches!(
+            bad,
+            Err(KnowledgeError::CloudHttp { status: 400, .. })
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_document_sends_delete_and_handles_acl_and_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req_str.starts_with(
+                    "DELETE /desktop/v1/knowledge/documents/wkdoc-9?project_id=proj-demo-1 HTTP/1.1"
+                ));
+                assert!(req_str.contains("authorization: Bearer tok"));
+                let (status_line, body) = match idx {
+                    0 => (
+                        "HTTP/1.1 200 OK",
+                        r#"{"deleted":true,"doc_id":"wkdoc-9","project_id":"proj-demo-1"}"#,
+                    ),
+                    1 => (
+                        "HTTP/1.1 403 Forbidden",
+                        r#"{"detail":"document_delete_forbidden: only uploader or admin can delete"}"#,
+                    ),
+                    _ => (
+                        "HTTP/1.1 502 Bad Gateway",
+                        r#"{"detail":"weknora_delete_failed_retryable: upstream 500"}"#,
+                    ),
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = KnowledgeClient::new();
+        let denied_ctx = KnowledgeAuthContext {
+            cloud_base_url: format!("http://{addr}"),
+            bearer_token: "tok".into(),
+            account_id: "acc-1".into(),
+            project_id: "proj-demo-1".into(),
+            effective_capabilities: std::collections::BTreeSet::new(),
+        };
+        assert!(matches!(
+            client.delete_document(&denied_ctx, "wkdoc-9").await,
+            Err(KnowledgeError::CapabilityDenied(_))
+        ));
+
+        let ok_ctx = KnowledgeAuthContext {
+            effective_capabilities: std::collections::BTreeSet::from(["knowledge.read".into()]),
+            ..denied_ctx
+        };
+        assert!(matches!(
+            client.delete_document(&ok_ctx, "   ").await,
+            Err(KnowledgeError::InvalidInput(_))
+        ));
+
+        let ok_res = client.delete_document(&ok_ctx, "wkdoc-9").await.unwrap();
+        assert!(ok_res.deleted);
+        assert_eq!(ok_res.doc_id, "wkdoc-9");
+
+        let forbidden = client.delete_document(&ok_ctx, "wkdoc-9").await;
+        assert!(matches!(
+            forbidden,
+            Err(KnowledgeError::CapabilityDenied(_))
+        ));
+
+        let retryable = client.delete_document(&ok_ctx, "wkdoc-9").await;
+        assert!(matches!(
+            retryable,
+            Err(KnowledgeError::CloudHttp { status: 502, .. })
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn deserializes_realtime_document_hit_warning_and_can_delete() {
+        let search_json = r#"{
+            "snapshot": {
+                "project_id": "proj-1",
+                "knowledge_snapshot_id": "ks-1",
+                "index_status": "ready"
+            },
+            "hits": [{
+                "evidence_id": "wk-chunk-1",
+                "project_id": "proj-1",
+                "knowledge_snapshot_id": null,
+                "evidence_type": "document",
+                "title": "月结制度",
+                "source": "项目文档库（实时）",
+                "governance_summary": "容差说明",
+                "is_realtime": true
+            }],
+            "document_search_warning": "项目文档实时检索暂时不可用，当前仅展示已索引的代码与表结构结果，请稍后重试。"
+        }"#;
+        let parsed: KnowledgeSearchResponse = serde_json::from_str(search_json).unwrap();
+        assert_eq!(parsed.hits.len(), 1);
+        assert!(parsed.hits[0].is_realtime);
+        assert!(parsed.hits[0].knowledge_snapshot_id.is_none());
+        assert!(parsed
+            .document_search_warning
+            .as_deref()
+            .unwrap()
+            .contains("暂时不可用"));
+
+        let doc_json = r#"{
+            "doc_id": "wkdoc-1",
+            "project_id": "proj-1",
+            "filename": "a.md",
+            "title": "a.md",
+            "parse_status": "completed",
+            "can_delete": true,
+            "created_at": "2026-12-11T00:00:00Z"
+        }"#;
+        let doc: KnowledgeDocumentInfo = serde_json::from_str(doc_json).unwrap();
+        assert!(doc.can_delete);
+    }
 }

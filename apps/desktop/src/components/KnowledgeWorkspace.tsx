@@ -43,7 +43,7 @@ export interface KnowledgeSnapshotInfo {
 export interface KnowledgeSearchHit {
   evidence_id: string;
   project_id: string;
-  knowledge_snapshot_id: string;
+  knowledge_snapshot_id: string | null;
   product_index_id?: string | null;
   module_dir?: string | null;
   layer?: string | null;
@@ -62,6 +62,7 @@ export interface KnowledgeSearchHit {
   parser_version: string;
   indexed_at: string;
   requires_snippet_capability: boolean;
+  is_realtime?: boolean;
 }
 
 export interface FileCoverageSummary {
@@ -128,6 +129,7 @@ interface KnowledgeSearchResponse {
   type_counts?: Record<string, number>;
   overview_grouped?: boolean;
   quota_summary: SnippetQuotaSnapshot;
+  document_search_warning?: string | null;
 }
 
 const SEARCH_PAGE_SIZE = 30;
@@ -175,6 +177,135 @@ interface KnowledgeSnippetResponse {
   accessed_via: string;
   remaining_quota: number;
   quota: SnippetQuotaSnapshot;
+}
+
+export interface KnowledgeDocumentInfo {
+  doc_id: string;
+  project_id: string;
+  filename: string;
+  title: string;
+  content_type: string;
+  byte_size: number;
+  sha256: string;
+  parse_status: string;
+  error_message: string | null;
+  uploaded_by_account_id: string | null;
+  can_delete?: boolean;
+  created_at: string;
+}
+
+interface KnowledgeDocumentListResponse {
+  project_id: string;
+  documents: KnowledgeDocumentInfo[];
+}
+
+const DOC_PARSE_STATUS_META: Record<
+  string,
+  { text: string; tone: "ok" | "info" | "warn" | "bad" | "neutral" }
+> = {
+  pending: { text: "等待解析", tone: "neutral" },
+  processing: { text: "解析中", tone: "info" },
+  finalizing: { text: "整理中", tone: "info" },
+  completed: { text: "已完成", tone: "ok" },
+  failed: { text: "失败", tone: "bad" },
+  cancelled: { text: "已取消", tone: "neutral" },
+  deleting: { text: "删除中", tone: "neutral" },
+};
+
+function getDocParseStatusMeta(status: string): {
+  text: string;
+  tone: "ok" | "info" | "warn" | "bad" | "neutral";
+} {
+  return DOC_PARSE_STATUS_META[status.trim().toLowerCase()] ?? { text: "处理中", tone: "neutral" };
+}
+
+export function formatDocumentUploadError(err: unknown): string {
+  const raw = String(err ?? "").toLowerCase();
+  if (raw.includes("unsupported_document_type")) {
+    return "不支持该文件类型：源码与 SQL/DDL 文件由代码索引同步，项目文档库仅支持业务与设计文档。";
+  }
+  if (raw.includes("empty_document")) {
+    return "所选文档为空文件，请重新选择有效文档。";
+  }
+  if (raw.includes("document_too_large") || raw.includes("413")) {
+    return "文档体积超出 50 MB 上限，请拆分后再上传。";
+  }
+  if (
+    raw.includes("403") ||
+    raw.includes("knowledge_acl_denied") ||
+    raw.includes("capability") ||
+    raw.includes("缺少 knowledge.read")
+  ) {
+    return "当前账号无权向该项目知识库上传文档。";
+  }
+  if (raw.includes("not_configured") || raw.includes("503")) {
+    return "项目文档知识库服务尚未配置，请联系管理员。";
+  }
+  if (
+    raw.includes("502") ||
+    raw.includes("504") ||
+    raw.includes("timeout") ||
+    raw.includes("network") ||
+    raw.includes("upload_failed") ||
+    raw.includes("kb_create_failed")
+  ) {
+    return "文档上传服务暂时不可用，请稍后重试。";
+  }
+  return "文档上传失败，请检查文件格式或网络连接后重试。";
+}
+
+export function formatDocumentListError(err: unknown): string {
+  const raw = String(err ?? "").toLowerCase();
+  if (
+    raw.includes("403") ||
+    raw.includes("knowledge_acl_denied") ||
+    raw.includes("capability") ||
+    raw.includes("缺少 knowledge.read")
+  ) {
+    return "当前账号无权查看该项目文档列表。";
+  }
+  if (raw.includes("not_configured") || raw.includes("503")) {
+    return "项目文档服务尚未配置，无法获取文档列表。";
+  }
+  if (
+    raw.includes("502") ||
+    raw.includes("504") ||
+    raw.includes("timeout") ||
+    raw.includes("network")
+  ) {
+    return "文档列表加载超时或服务暂时不可用，请点击重试。";
+  }
+  return "文档列表加载失败，请检查网络连接后点击重试。";
+}
+
+export function formatDocumentDeleteError(err: unknown): string {
+  const raw = String(err ?? "").toLowerCase();
+  if (
+    raw.includes("403") ||
+    raw.includes("document_delete_forbidden") ||
+    raw.includes("knowledge_acl_denied") ||
+    raw.includes("capability")
+  ) {
+    return "当前账号无权删除该文档，仅上传者本人或管理员可删除。";
+  }
+  if (raw.includes("404") || raw.includes("document_not_found")) {
+    return "该文档不存在或已被删除，请刷新列表。";
+  }
+  if (
+    raw.includes("502") ||
+    raw.includes("503") ||
+    raw.includes("504") ||
+    raw.includes("retryable") ||
+    raw.includes("timeout") ||
+    raw.includes("network")
+  ) {
+    return "文档删除暂时失败，原文档仍保留，请稍后重试。";
+  }
+  return "文档删除失败，请稍后重试。";
+}
+
+export function formatDocumentParseFailure(): string {
+  return "文档解析未完成，请检查文件内容是否损坏或受密码保护后重新上传。";
 }
 
 interface KnowledgeWorkspaceProps {
@@ -263,7 +394,7 @@ export function KnowledgeWorkspace({
   setBusy,
   setErrorMsg,
 }: KnowledgeWorkspaceProps) {
-  const [tab, setTab] = useState<"search" | "graph" | "links">("search");
+  const [tab, setTab] = useState<"search" | "documents" | "graph" | "links">("search");
   const [overview, setOverview] = useState<KnowledgeOverview | null>(null);
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | EvidenceType>("all");
@@ -285,6 +416,87 @@ export function KnowledgeWorkspace({
   const [graphTemplate, setGraphTemplate] =
     useState<(typeof GRAPH_TEMPLATES)[number]["id"]>("table_relations");
   const [graphData, setGraphData] = useState<GraphQueryResponse | null>(null);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<KnowledgeDocumentInfo[]>([]);
+  const [loadingDocs, setLoadingDocs] = useState(false);
+  const [docsError, setDocsError] = useState<string | null>(null);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
+  const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
+  const [docActionNotice, setDocActionNotice] = useState<string | null>(null);
+  const [docActionError, setDocActionError] = useState<string | null>(null);
+  const [documentSearchWarning, setDocumentSearchWarning] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadDocuments = useCallback(async () => {
+    setLoadingDocs(true);
+    setDocsError(null);
+    try {
+      const res = await invoke<KnowledgeDocumentListResponse>("list_knowledge_documents");
+      setDocuments(res.documents ?? []);
+    } catch (err) {
+      setDocsError(formatDocumentListError(err));
+    } finally {
+      setLoadingDocs(false);
+    }
+  }, []);
+
+  const handleDeleteDocument = useCallback(
+    async (doc: KnowledgeDocumentInfo) => {
+      setDeletingDocId(doc.doc_id);
+      setDocActionError(null);
+      setDocActionNotice(null);
+      try {
+        await invoke("delete_knowledge_document", { docId: doc.doc_id });
+        setConfirmDeleteDocId(null);
+        setDocuments((prev) => prev.filter((item) => item.doc_id !== doc.doc_id));
+        setDocActionNotice(`已删除文档「${doc.title || doc.filename}」。`);
+        void loadDocuments();
+      } catch (err) {
+        setDocActionError(formatDocumentDeleteError(err));
+      } finally {
+        setDeletingDocId(null);
+      }
+    },
+    [loadDocuments],
+  );
+
+  const handleUploadDocument = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      setUploadingDoc(true);
+      setUploadNotice(null);
+      setErrorMsg(null);
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        const contentBase64 = btoa(binary);
+        const res = await invoke<KnowledgeDocumentInfo>("upload_knowledge_document", {
+          filename: file.name,
+          contentBase64,
+          contentType: file.type || "application/octet-stream",
+          title: file.name,
+        });
+        const statusLabel = getDocParseStatusMeta(res.parse_status).text;
+        setUploadNotice(
+          `已上传「${res.filename}」至项目知识库（解析状态：${statusLabel}），解析完成后可在统一检索中命中。`,
+        );
+        void loadDocuments();
+      } catch (err) {
+        setErrorMsg(formatDocumentUploadError(err));
+      } finally {
+        setUploadingDoc(false);
+      }
+    },
+    [loadDocuments, setErrorMsg],
+  );
 
   const executeSearch = useCallback(
     async ({
@@ -344,6 +556,9 @@ export function KnowledgeWorkspace({
         setTotalIsApprox(Boolean(res.total_is_approx));
         setTypeCounts(res.type_counts ?? {});
         setOverviewGrouped(Boolean(res.overview_grouped));
+        if (!append) {
+          setDocumentSearchWarning(res.document_search_warning ?? null);
+        }
         if (!append && res.hits.length > 0) {
           setSelectedEvidenceId(res.hits[0].evidence_id);
         }
@@ -397,8 +612,16 @@ export function KnowledgeWorkspace({
     setSnippetResult(null);
     setSnippetError(null);
     setGraphData(null);
+    setDocuments([]);
+    setDocsError(null);
+    setConfirmDeleteDocId(null);
+    setDeletingDocId(null);
+    setDocActionNotice(null);
+    setDocActionError(null);
+    setDocumentSearchWarning(null);
     void loadOverview();
-  }, [loadOverview, localProject.project_id]);
+    void loadDocuments();
+  }, [loadDocuments, loadOverview, localProject.project_id]);
 
   function handleSearch() {
     void executeSearch({ q: query, filter: typeFilter, cursor: null, append: false });
@@ -422,7 +645,7 @@ export function KnowledgeWorkspace({
     try {
       const res = await invoke<KnowledgeSnippetResponse>("fetch_knowledge_snippet", {
         evidenceId: hit.evidence_id,
-        knowledgeSnapshotId: hit.knowledge_snapshot_id,
+        knowledgeSnapshotId: hit.knowledge_snapshot_id ?? overview?.snapshot.knowledge_snapshot_id ?? "",
         purpose: snippetPurpose.trim(),
         accessedVia: "evidence_viewer",
         taskId: null,
@@ -497,7 +720,26 @@ export function KnowledgeWorkspace({
         {overview?.snapshot.knowledge_snapshot_id && (
           <Tag>{overview.snapshot.knowledge_snapshot_id}</Tag>
         )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".md,.txt,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.html,.csv,.json"
+          style={{ display: "none" }}
+          onChange={handleUploadDocument}
+        />
+        <Button
+          disabled={busy || uploadingDoc || !overview?.can_read_knowledge}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {uploadingDoc ? "上传中..." : "上传文档"}
+        </Button>
       </div>
+
+      {uploadNotice && (
+        <div style={{ marginBottom: 12 }}>
+          <Notice tone="ok">{uploadNotice}</Notice>
+        </div>
+      )}
 
       {overview?.snapshot.stale_reason && (
         <div style={{ marginBottom: 12 }}>
@@ -522,9 +764,13 @@ export function KnowledgeWorkspace({
             if (v === "graph" && !graphData) {
               void handleQueryGraph(graphTemplate);
             }
+            if (v === "documents") {
+              void loadDocuments();
+            }
           }}
           options={[
             { value: "search", label: "统一检索" },
+            { value: "documents", label: `项目文档 (${documents.length})` },
             { value: "graph", label: "数据模型" },
             {
               value: "links",
@@ -623,6 +869,12 @@ export function KnowledgeWorkspace({
               />
             </div>
 
+            {documentSearchWarning && (
+              <div style={{ marginBottom: 10 }}>
+                <Notice tone="warn">{documentSearchWarning}</Notice>
+              </div>
+            )}
+
             {totalHits !== null && (
               <div className="row faint small" style={{ marginBottom: 8 }}>
                 <span className="grow">
@@ -660,6 +912,7 @@ export function KnowledgeWorkspace({
                           <Pill tone={EVIDENCE_TONES[hit.evidence_type]}>
                             {EVIDENCE_LABELS[hit.evidence_type]}
                           </Pill>
+                          {hit.is_realtime && <Pill tone="warn">实时</Pill>}
                           <b className="ellipsis">{hit.title}</b>
                         </div>
                         <div className="faint small ellipsis" style={{ marginTop: 4 }}>
@@ -696,6 +949,7 @@ export function KnowledgeWorkspace({
                     <Pill tone={EVIDENCE_TONES[selectedHit.evidence_type]}>
                       {EVIDENCE_LABELS[selectedHit.evidence_type]}
                     </Pill>
+                    {selectedHit.is_realtime && <Pill tone="warn">实时</Pill>}
                     <span className="grow" style={{ overflowWrap: "anywhere" }}>
                       {selectedHit.title}
                     </span>
@@ -703,6 +957,7 @@ export function KnowledgeWorkspace({
                 }
                 description={
                   [
+                    selectedHit.is_realtime ? "实时文档 · 不随固定知识快照" : null,
                     selectedHit.layer === "product"
                       ? "产品层"
                       : selectedHit.layer === "project"
@@ -971,6 +1226,126 @@ export function KnowledgeWorkspace({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+        </Section>
+      )}
+
+      {tab === "documents" && (
+        <Section
+          title="已上传项目文档"
+          description="上传至本项目的业务与设计文档会自动进入解析，完成后可在统一检索中实时命中。"
+          actions={
+            <Button
+              size="sm"
+              disabled={busy || loadingDocs || !overview?.can_read_knowledge}
+              onClick={() => void loadDocuments()}
+            >
+              {loadingDocs ? "刷新中..." : "刷新状态"}
+            </Button>
+          }
+        >
+          {docActionNotice && (
+            <div style={{ marginBottom: 10 }}>
+              <Notice tone="ok">{docActionNotice}</Notice>
+            </div>
+          )}
+          {docActionError && (
+            <div style={{ marginBottom: 10 }}>
+              <Notice tone="bad">{docActionError}</Notice>
+            </div>
+          )}
+          {docsError ? (
+            <Notice tone="bad">
+              <div className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                <span className="grow">{docsError}</span>
+                <Button
+                  size="sm"
+                  disabled={busy || loadingDocs}
+                  onClick={() => void loadDocuments()}
+                >
+                  重试
+                </Button>
+              </div>
+            </Notice>
+          ) : documents.length === 0 ? (
+            <Notice>
+              {loadingDocs
+                ? "正在加载本项目已上传文档..."
+                : "当前项目暂无已上传文档，点击右上角「上传文档」添加业务规范、需求说明或设计资料。"}
+            </Notice>
+          ) : (
+            <div className="col" style={{ gap: 8 }}>
+              {documents.map((doc) => {
+                const stMeta = getDocParseStatusMeta(doc.parse_status);
+                const confirming = confirmDeleteDocId === doc.doc_id;
+                const deleting = deletingDocId === doc.doc_id;
+                return (
+                  <div
+                    key={doc.doc_id}
+                    className="col"
+                    style={{
+                      gap: 6,
+                      padding: "10px 12px",
+                      border: "1px solid var(--line)",
+                      borderRadius: "var(--r)",
+                    }}
+                  >
+                    <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                      <Pill tone={stMeta.tone}>{stMeta.text}</Pill>
+                      <b className="ellipsis grow" title={doc.title || doc.filename}>
+                        {doc.title || doc.filename}
+                      </b>
+                      <span className="faint small" style={{ flex: "none" }}>
+                        {formatFileSize(doc.byte_size)} · {formatRelativeTime(doc.created_at)}
+                      </span>
+                      {doc.can_delete && !confirming && (
+                        <Button
+                          size="sm"
+                          disabled={busy || deleting}
+                          onClick={() => {
+                            setDocActionError(null);
+                            setDocActionNotice(null);
+                            setConfirmDeleteDocId(doc.doc_id);
+                          }}
+                        >
+                          删除
+                        </Button>
+                      )}
+                    </div>
+                    {doc.filename && doc.filename !== doc.title && (
+                      <div className="faint small ellipsis">{doc.filename}</div>
+                    )}
+                    {confirming && (
+                      <Notice tone="warn">
+                        <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <span className="grow">
+                            确认删除文档「{doc.title || doc.filename}」？删除后将无法在统一检索中命中。
+                          </span>
+                          <Button
+                            size="sm"
+                            disabled={busy || deleting}
+                            onClick={() => setConfirmDeleteDocId(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={busy || deleting}
+                            onClick={() => void handleDeleteDocument(doc)}
+                          >
+                            {deleting ? "删除中..." : "确认删除"}
+                          </Button>
+                        </div>
+                      </Notice>
+                    )}
+                    {doc.parse_status === "failed" && (
+                      <Notice tone="bad">解析失败：{formatDocumentParseFailure()}</Notice>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </Section>

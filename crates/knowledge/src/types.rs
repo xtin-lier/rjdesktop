@@ -90,7 +90,8 @@ pub struct KnowledgeSnapshotInfo {
 pub struct KnowledgeSearchHit {
     pub evidence_id: String,
     pub project_id: String,
-    pub knowledge_snapshot_id: String,
+    #[serde(default)]
+    pub knowledge_snapshot_id: Option<String>,
     #[serde(default)]
     pub product_index_id: Option<String>,
     #[serde(default)]
@@ -123,6 +124,8 @@ pub struct KnowledgeSearchHit {
     pub indexed_at: String,
     #[serde(default)]
     pub requires_snippet_capability: bool,
+    #[serde(default)]
+    pub is_realtime: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +221,8 @@ pub struct KnowledgeSearchResponse {
     pub overview_grouped: bool,
     #[serde(default)]
     pub quota_summary: SnippetQuotaSnapshot,
+    #[serde(default)]
+    pub document_search_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,4 +343,47 @@ pub struct KnowledgeOverview {
     pub hits: Vec<KnowledgeSearchHit>,
     pub quota: SnippetQuotaSnapshot,
     pub cached_links: Vec<CachedControlledLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeDocumentInfo {
+    pub doc_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub weknora_kb_id: Option<String>,
+    #[serde(default)]
+    pub weknora_knowledge_id: Option<String>,
+    pub filename: String,
+    pub title: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default)]
+    pub sha256: String,
+    pub parse_status: String,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub uploaded_by_account_id: Option<String>,
+    #[serde(default)]
+    pub can_delete: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeDocumentListResponse {
+    pub project_id: String,
+    pub weknora_configured: bool,
+    #[serde(default)]
+    pub weknora_kb_id: Option<String>,
+    #[serde(default)]
+    pub documents: Vec<KnowledgeDocumentInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnowledgeDocumentDeleteResponse {
+    pub deleted: bool,
+    pub doc_id: String,
+    pub project_id: String,
 }

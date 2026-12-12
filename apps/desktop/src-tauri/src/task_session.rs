@@ -1482,21 +1482,25 @@ pub fn build_mention_options(
                 EvidenceType::InferredJoin => "推测关联",
                 EvidenceType::ControlledLink => "受控链接",
             };
+            let snap_desc = if hit.is_realtime {
+                "实时文档".to_string()
+            } else if let Some(ref sid) = hit.knowledge_snapshot_id {
+                format!("快照 {sid}")
+            } else {
+                "未绑定快照".to_string()
+            };
             out.push(MentionOptionView {
                 group: "知识".into(),
                 id: hit.evidence_id.clone(),
                 label: hit.title.clone(),
-                subtitle: format!(
-                    "{kind_label} · {} · 快照 {}",
-                    hit.source, hit.knowledge_snapshot_id
-                ),
+                subtitle: format!("{kind_label} · {} · {snap_desc}", hit.source),
                 insert_text: format!("@知识:{}", hit.title),
                 cli: None,
                 role_id: None,
                 artifact_id: None,
                 artifact_version: None,
                 evidence_id: Some(hit.evidence_id.clone()),
-                knowledge_snapshot_id: Some(hit.knowledge_snapshot_id.clone()),
+                knowledge_snapshot_id: hit.knowledge_snapshot_id.clone(),
                 referenced_task_id: None,
             });
         }
@@ -1973,12 +1977,15 @@ pub fn validate_references_for_project(
                         )
                     })?;
 
-                if hit.evidence_type != EvidenceType::ControlledLink {
-                    if let Some(pinned) = current_task.pinned_knowledge_snapshot_id.as_deref() {
-                        if hit.knowledge_snapshot_id != pinned {
+                if hit.evidence_type != EvidenceType::ControlledLink && !hit.is_realtime {
+                    if let (Some(pinned), Some(hit_snap)) = (
+                        current_task.pinned_knowledge_snapshot_id.as_deref(),
+                        hit.knowledge_snapshot_id.as_deref(),
+                    ) {
+                        if hit_snap != pinned {
                             return Err(format!(
                                 "知识引用 '{}' 所属快照 {} 与当前任务固定快照 {} 不一致（禁止混合 commit）",
-                                hit.title, hit.knowledge_snapshot_id, pinned
+                                hit.title, hit_snap, pinned
                             ));
                         }
                     }

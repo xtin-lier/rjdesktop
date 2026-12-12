@@ -11,11 +11,12 @@ pub use error::KnowledgeError;
 pub use ledger::LocalKnowledgeStore;
 pub use types::{
     CachedControlledLink, EvidenceType, FileCoverageSummary, GraphEdge, GraphNode,
-    GraphQueryRequest, GraphQueryResponse, GraphRelationKind, IndexStatus, KnowledgeOverview,
-    KnowledgeSearchHit, KnowledgeSearchRequest, KnowledgeSearchResponse, KnowledgeSnapshotInfo,
-    KnowledgeSnippetRequest, KnowledgeSnippetResponse, SnippetAccessChannel, SnippetQuotaSnapshot,
-    ALLOWED_GRAPH_TEMPLATES, DAILY_MAX_BYTES, DAILY_MAX_LINES, ROLLING_30D_MAX_PERCENT,
-    RUN_MAX_BYTES, RUN_MAX_LINES, SINGLE_MAX_BYTES, SINGLE_MAX_LINES,
+    GraphQueryRequest, GraphQueryResponse, GraphRelationKind, IndexStatus,
+    KnowledgeDocumentDeleteResponse, KnowledgeDocumentInfo, KnowledgeDocumentListResponse,
+    KnowledgeOverview, KnowledgeSearchHit, KnowledgeSearchRequest, KnowledgeSearchResponse,
+    KnowledgeSnapshotInfo, KnowledgeSnippetRequest, KnowledgeSnippetResponse, SnippetAccessChannel,
+    SnippetQuotaSnapshot, ALLOWED_GRAPH_TEMPLATES, DAILY_MAX_BYTES, DAILY_MAX_LINES,
+    ROLLING_30D_MAX_PERCENT, RUN_MAX_BYTES, RUN_MAX_LINES, SINGLE_MAX_BYTES, SINGLE_MAX_LINES,
 };
 
 #[cfg(test)]

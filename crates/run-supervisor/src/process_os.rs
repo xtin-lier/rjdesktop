@@ -9,6 +9,75 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(unix, test))]
+pub(crate) mod test_hooks {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        UnreadableWindow {
+            window: Duration,
+            started: Option<Instant>,
+        },
+        AlwaysOmitFromSnapshot,
+    }
+
+    static HOOK_STATE: Mutex<BTreeMap<u32, Mode>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) struct TestHookGuard(u32);
+
+    impl Drop for TestHookGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = HOOK_STATE.lock() {
+                g.remove(&self.0);
+            }
+        }
+    }
+
+    pub(crate) fn inject_pid_unreadable_window(pid: u32, window: Duration) -> TestHookGuard {
+        let mut g = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(
+            pid,
+            Mode::UnreadableWindow {
+                window,
+                started: None,
+            },
+        );
+        TestHookGuard(pid)
+    }
+
+    pub(crate) fn inject_pid_always_omitted_from_snapshot(pid: u32) -> TestHookGuard {
+        let mut g = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(pid, Mode::AlwaysOmitFromSnapshot);
+        TestHookGuard(pid)
+    }
+
+    pub(crate) fn should_omit_from_snapshot(pid: u32) -> bool {
+        let mut g = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.get_mut(&pid) {
+            Some(Mode::UnreadableWindow { window, started }) => {
+                let t0 = *started.get_or_insert_with(Instant::now);
+                t0.elapsed() < *window
+            }
+            Some(Mode::AlwaysOmitFromSnapshot) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn should_fail_start_time_read(pid: u32) -> bool {
+        let mut g = HOOK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.get_mut(&pid) {
+            Some(Mode::UnreadableWindow { window, started }) => {
+                let t0 = *started.get_or_insert_with(Instant::now);
+                t0.elapsed() < *window
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(windows)]
 use crate::error::SupervisorError;
 
@@ -253,6 +322,10 @@ pub(crate) fn read_process_start_micros(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn read_process_start_time_and_micros(pid: u32) -> Option<(String, u64)> {
+    #[cfg(test)]
+    if test_hooks::should_fail_start_time_read(pid) {
+        return None;
+    }
     read_macos_bsdinfo(pid).map(|info| {
         (
             format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
@@ -316,6 +389,10 @@ pub(crate) fn enumerate_os_snapshots(
             continue;
         }
         let pid = raw_pid as u32;
+        #[cfg(test)]
+        if test_hooks::should_omit_from_snapshot(pid) {
+            continue;
+        }
         if let Some(info) = read_macos_bsdinfo(pid) {
             if pid == self_pid {
                 saw_self = true;
@@ -536,6 +613,10 @@ pub(crate) fn read_process_start_micros(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_process_start_time_and_micros(pid: u32) -> Option<(String, u64)> {
+    #[cfg(test)]
+    if test_hooks::should_fail_start_time_read(pid) {
+        return None;
+    }
     let btime = linux_boot_time_secs();
     let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let tck = if clk_tck > 0 { clk_tck as u64 } else { 100 };
@@ -561,6 +642,10 @@ pub(crate) fn enumerate_os_snapshots(
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
+        #[cfg(test)]
+        if test_hooks::should_omit_from_snapshot(pid) {
+            continue;
+        }
         if let Some((ppid, pgid, sid, start_time, start_time_us)) =
             parse_linux_stat(pid, btime_secs, tck)
         {
