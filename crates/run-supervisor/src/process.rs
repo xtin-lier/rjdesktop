@@ -1613,6 +1613,7 @@ struct LedgerScanOutput {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SignalStatus {
     Sent,
     AlreadyExited,
@@ -1621,21 +1622,116 @@ enum SignalStatus {
     Failed(i32),
 }
 
+/// Bounded poll parameters for re-checking a live PID whose start time is momentarily unreadable
+/// during kernel teardown (e.g. macOS `exit1()` window; see P1-67).
+#[cfg(unix)]
+const START_TIME_RECHECK_INTERVAL: Duration = Duration::from_millis(2);
+#[cfg(unix)]
+const START_TIME_RECHECK_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PidStartTimeProbe {
+    Readable(String, u64),
+    Exited,
+    Unreadable,
+}
+
+#[cfg(unix)]
+fn probe_pid_start_time_with_retry<FRead, FAlive>(
+    pid: u32,
+    poll_interval: Duration,
+    max_wait: Duration,
+    mut read_start_time: FRead,
+    mut check_alive: FAlive,
+) -> PidStartTimeProbe
+where
+    FRead: FnMut(u32) -> Option<(String, u64)>,
+    FAlive: FnMut(u32) -> bool,
+{
+    if let Some((tok, us)) = read_start_time(pid) {
+        return PidStartTimeProbe::Readable(tok, us);
+    }
+    if !check_alive(pid) {
+        return PidStartTimeProbe::Exited;
+    }
+
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
+        if let Some((tok, us)) = read_start_time(pid) {
+            return PidStartTimeProbe::Readable(tok, us);
+        }
+        if !check_alive(pid) {
+            return PidStartTimeProbe::Exited;
+        }
+    }
+
+    PidStartTimeProbe::Unreadable
+}
+
 #[cfg(unix)]
 fn safe_signal_verified_pid(
     target: &VerifiedSignalTarget,
     sig: libc::c_int,
     simulate_eperm: bool,
 ) -> SignalStatus {
+    safe_signal_verified_pid_with_probes(
+        target,
+        sig,
+        simulate_eperm,
+        START_TIME_RECHECK_INTERVAL,
+        START_TIME_RECHECK_TIMEOUT,
+        read_process_start_time_and_micros,
+        is_pid_alive,
+        |pid, s| {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, s) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            }
+        },
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn safe_signal_verified_pid_with_probes<FRead, FAlive, FKill>(
+    target: &VerifiedSignalTarget,
+    sig: libc::c_int,
+    simulate_eperm: bool,
+    poll_interval: Duration,
+    max_wait: Duration,
+    read_start_time: FRead,
+    mut check_alive: FAlive,
+    mut send_signal: FKill,
+) -> SignalStatus
+where
+    FRead: FnMut(u32) -> Option<(String, u64)>,
+    FAlive: FnMut(u32) -> bool,
+    FKill: FnMut(u32, libc::c_int) -> Result<(), i32>,
+{
     if target.pid <= 1 || target.pid == std::process::id() {
         return SignalStatus::ReusedOrUnrelated;
     }
-    let Some((actual_tok, actual_us)) = read_process_start_time_and_micros(target.pid) else {
-        return if is_pid_alive(target.pid) {
-            SignalStatus::StatusUnreadable
-        } else {
-            SignalStatus::AlreadyExited
-        };
+    let (actual_tok, actual_us) = match probe_pid_start_time_with_retry(
+        target.pid,
+        poll_interval,
+        max_wait,
+        read_start_time,
+        &mut check_alive,
+    ) {
+        PidStartTimeProbe::Readable(tok, us) => (tok, us),
+        PidStartTimeProbe::Exited => return SignalStatus::AlreadyExited,
+        PidStartTimeProbe::Unreadable => return SignalStatus::StatusUnreadable,
     };
     if let Some(exp) = target.expected_start_time.as_deref() {
         if actual_tok != exp {
@@ -1646,23 +1742,17 @@ fn safe_signal_verified_pid(
     }
 
     if simulate_eperm {
-        return if is_pid_alive(target.pid) {
+        return if check_alive(target.pid) {
             SignalStatus::Failed(libc::EPERM)
         } else {
             SignalStatus::AlreadyExited
         };
     }
 
-    let rc = unsafe { libc::kill(target.pid as libc::pid_t, sig) };
-    if rc == 0 {
-        SignalStatus::Sent
-    } else {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if errno == libc::ESRCH {
-            SignalStatus::AlreadyExited
-        } else {
-            SignalStatus::Failed(errno)
-        }
+    match send_signal(target.pid, sig) {
+        Ok(()) => SignalStatus::Sent,
+        Err(errno) if errno == libc::ESRCH => SignalStatus::AlreadyExited,
+        Err(errno) => SignalStatus::Failed(errno),
     }
 }
 
@@ -1708,53 +1798,101 @@ fn scan_and_update_ledger(
     simulate_member_unreadable: bool,
     pgid_sid_overrides: &BTreeMap<u32, (i32, i32)>,
 ) -> Result<LedgerScanOutput, String> {
-    let snaps = enumerate_os_snapshots(pgid_sid_overrides)?;
     let self_pid = std::process::id();
-    let mut by_pid: BTreeMap<u32, OsProcSnapshot> = BTreeMap::new();
-    for s in snaps {
-        if s.pid > 1 && s.pid != self_pid {
-            by_pid.insert(s.pid, s);
-        }
-    }
+    let mut rescan_deadline: Option<Instant> = None;
 
-    // Completeness check (M-20): if main_pid is alive and not reaped, it must be present.
-    if !reaped
-        && main_pid > 1
-        && !by_pid.contains_key(&main_pid)
-        && is_pid_alive(main_pid)
-        && !is_pid_reused_strict(main_pid, main_start_token)
-    {
-        return Err(format!(
-            "process enumeration incomplete: live main process {main_pid} missing"
-        ));
-    }
-
-    let mut guard = ledger
-        .lock()
-        .map_err(|_| "process ledger mutex poisoned".to_string())?;
-
-    // If member status read failure is injected and any known recorded PID is alive, fail closed.
-    if simulate_member_unreadable {
-        for pid in guard.all_recorded_pids() {
-            if !(pid == main_pid && reaped) && is_pid_alive(pid) {
-                return Err(format!("member process {pid} status unreadable (injected)"));
+    let (by_pid, mut guard) = loop {
+        let snaps = enumerate_os_snapshots(pgid_sid_overrides)?;
+        let mut by_pid: BTreeMap<u32, OsProcSnapshot> = BTreeMap::new();
+        for s in snaps {
+            if s.pid > 1 && s.pid != self_pid {
+                by_pid.insert(s.pid, s);
             }
         }
-    }
 
-    // Check if any already-recorded live non-zombie PID is missing from snapshot (unreadable status).
-    for pid in guard.all_recorded_pids() {
-        if pid == main_pid && reaped {
+        // Completeness check (M-20): if main_pid is alive and not reaped, it must be present.
+        if !reaped
+            && main_pid > 1
+            && !by_pid.contains_key(&main_pid)
+            && is_pid_alive(main_pid)
+            && !is_pid_reused_strict(main_pid, main_start_token)
+        {
+            return Err(format!(
+                "process enumeration incomplete: live main process {main_pid} missing"
+            ));
+        }
+
+        let guard = ledger
+            .lock()
+            .map_err(|_| "process ledger mutex poisoned".to_string())?;
+
+        // If member status read failure is injected and any known recorded PID is alive, fail closed.
+        if simulate_member_unreadable {
+            for pid in guard.all_recorded_pids() {
+                if !(pid == main_pid && reaped) && is_pid_alive(pid) {
+                    return Err(format!("member process {pid} status unreadable (injected)"));
+                }
+            }
+        }
+
+        // Check if any already-recorded live non-zombie PID is missing from snapshot (unreadable status).
+        // Collect candidates under the ledger lock, then release the lock before bounded polling and
+        // any re-enumeration so the tracker thread is never blocked or deadlocked (P1-67, P1-68).
+        let missing_live_pids: Vec<u32> = guard
+            .all_recorded_pids()
+            .into_iter()
+            .filter(|&pid| {
+                !(pid == main_pid && reaped) && !by_pid.contains_key(&pid) && is_pid_alive(pid)
+            })
+            .collect();
+        if missing_live_pids.is_empty() {
+            break (by_pid, guard);
+        }
+
+        drop(guard);
+        let deadline =
+            *rescan_deadline.get_or_insert_with(|| Instant::now() + START_TIME_RECHECK_TIMEOUT);
+        let mut recovered_pid: Option<u32> = None;
+        for pid in missing_live_pids {
+            match probe_pid_start_time_with_retry(
+                pid,
+                START_TIME_RECHECK_INTERVAL,
+                START_TIME_RECHECK_TIMEOUT,
+                read_process_start_time_and_micros,
+                is_pid_alive,
+            ) {
+                PidStartTimeProbe::Unreadable => {
+                    return Err(format!("tracked process {pid} status unreadable"));
+                }
+                PidStartTimeProbe::Readable(_, _) => {
+                    if recovered_pid.is_none() {
+                        recovered_pid = Some(pid);
+                    }
+                }
+                PidStartTimeProbe::Exited => {}
+            }
+        }
+
+        if let Some(pid) = recovered_pid {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "tracked process {pid} readable but missing from process snapshot after re-enumeration timeout"
+                ));
+            }
+            let sleep_dur =
+                START_TIME_RECHECK_INTERVAL.min(deadline.saturating_duration_since(now));
+            if !sleep_dur.is_zero() {
+                std::thread::sleep(sleep_dur);
+            }
             continue;
         }
-        if !by_pid.contains_key(&pid) && is_pid_alive(pid) {
-            // Brief 5ms re-check avoids false unreadable errors during kernel exit1() teardown.
-            std::thread::sleep(Duration::from_millis(5));
-            if is_pid_alive(pid) && read_process_start_time_and_micros(pid).is_none() {
-                return Err(format!("tracked process {pid} status unreadable"));
-            }
-        }
-    }
+
+        let guard = ledger
+            .lock()
+            .map_err(|_| "process ledger mutex poisoned".to_string())?;
+        break (by_pid, guard);
+    };
 
     // 1. Refresh pgid/sid of all already-recorded live processes (since `setsid` happens after `fork`),
     //    and ignore/quarantine any recorded PID whose start_time no longer matches (PID reuse).
@@ -2213,6 +2351,303 @@ int main(int argc, char **argv) {
                 ProcessStopResult::Terminated { .. } | ProcessStopResult::ExitedCleanly { .. }
             ),
             "P2-51: transient signal error must clear once processes exit, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn p1_67_start_time_recheck_unreadable_then_exited() {
+        let mut read_calls = 0usize;
+        let mut alive_calls = 0usize;
+        let probe = probe_pid_start_time_with_retry(
+            42424,
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+            |_| {
+                read_calls += 1;
+                None
+            },
+            |_| {
+                alive_calls += 1;
+                alive_calls <= 3
+            },
+        );
+        assert_eq!(probe, PidStartTimeProbe::Exited);
+        assert_eq!(read_calls, 4);
+        assert_eq!(alive_calls, 4);
+
+        let target = VerifiedSignalTarget {
+            pid: 42424,
+            expected_start_time: Some("tok-orig".to_string()),
+            anchor_start_time_us: 1000,
+        };
+        let mut signal_calls = 0usize;
+        let mut alive_steps = 0usize;
+        let status = safe_signal_verified_pid_with_probes(
+            &target,
+            libc::SIGKILL,
+            false,
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+            |_| None,
+            |_| {
+                alive_steps += 1;
+                alive_steps <= 2
+            },
+            |_, _| {
+                signal_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(status, SignalStatus::AlreadyExited);
+        assert_eq!(
+            signal_calls, 0,
+            "P1-67: must never signal when process exits before identity is verified"
+        );
+    }
+
+    #[test]
+    fn p1_67_start_time_recheck_unreadable_then_readable() {
+        let mut attempts = 0usize;
+        let probe = probe_pid_start_time_with_retry(
+            42425,
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+            |_| {
+                attempts += 1;
+                if attempts >= 4 {
+                    Some(("tok-recovered".to_string(), 2000))
+                } else {
+                    None
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(
+            probe,
+            PidStartTimeProbe::Readable("tok-recovered".to_string(), 2000)
+        );
+        assert_eq!(attempts, 4);
+
+        // Matching identity after recovery proceeds to send signal.
+        let matching_target = VerifiedSignalTarget {
+            pid: 42425,
+            expected_start_time: Some("tok-recovered".to_string()),
+            anchor_start_time_us: 1000,
+        };
+        let mut read_steps = 0usize;
+        let mut signaled = Vec::new();
+        let status_ok = safe_signal_verified_pid_with_probes(
+            &matching_target,
+            libc::SIGKILL,
+            false,
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+            |_| {
+                read_steps += 1;
+                if read_steps >= 3 {
+                    Some(("tok-recovered".to_string(), 2000))
+                } else {
+                    None
+                }
+            },
+            |_| true,
+            |pid, sig| {
+                signaled.push((pid, sig));
+                Ok(())
+            },
+        );
+        assert_eq!(status_ok, SignalStatus::Sent);
+        assert_eq!(signaled, vec![(42425, libc::SIGKILL)]);
+
+        // Mismatched identity (PID reuse) after recovery refuses to signal.
+        let reused_target = VerifiedSignalTarget {
+            pid: 42425,
+            expected_start_time: Some("tok-old".to_string()),
+            anchor_start_time_us: 1000,
+        };
+        let mut reuse_steps = 0usize;
+        let mut reuse_signal_calls = 0usize;
+        let status_reused = safe_signal_verified_pid_with_probes(
+            &reused_target,
+            libc::SIGKILL,
+            false,
+            Duration::from_millis(1),
+            Duration::from_millis(50),
+            |_| {
+                reuse_steps += 1;
+                if reuse_steps >= 3 {
+                    Some(("tok-new".to_string(), 3000))
+                } else {
+                    None
+                }
+            },
+            |_| true,
+            |_, _| {
+                reuse_signal_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(status_reused, SignalStatus::ReusedOrUnrelated);
+        assert_eq!(reuse_signal_calls, 0);
+    }
+
+    #[test]
+    fn p1_67_start_time_recheck_persistent_unreadable() {
+        let mut read_calls = 0usize;
+        let probe = probe_pid_start_time_with_retry(
+            42426,
+            Duration::from_millis(1),
+            Duration::from_millis(15),
+            |_| {
+                read_calls += 1;
+                None
+            },
+            |_| true,
+        );
+        assert_eq!(probe, PidStartTimeProbe::Unreadable);
+        assert!(
+            read_calls >= 2,
+            "P1-67: bounded polling must retry before declaring Unreadable (calls={read_calls})"
+        );
+
+        let target = VerifiedSignalTarget {
+            pid: 42426,
+            expected_start_time: Some("tok-orig".to_string()),
+            anchor_start_time_us: 1000,
+        };
+        let mut signal_calls = 0usize;
+        let status = safe_signal_verified_pid_with_probes(
+            &target,
+            libc::SIGKILL,
+            false,
+            Duration::from_millis(1),
+            Duration::from_millis(15),
+            |_| None,
+            |_| true,
+            |_, _| {
+                signal_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(status, SignalStatus::StatusUnreadable);
+        assert_eq!(
+            signal_calls, 0,
+            "P1-67: must never signal when process start time stays unreadable"
+        );
+    }
+
+    #[test]
+    fn p1_68_recovered_member_stopped_and_reported_alive() {
+        // Part 1: is_alive_or_descendants() must return true when main exited and a live member
+        // is unreadable for 30ms then recovers.
+        {
+            let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+            let cpid = child.id();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg("exit 0");
+            let mut proc = SupervisedProcess::spawn(cmd).unwrap();
+            proc.register_tracked_pid(cpid, false);
+            proc.stop_descendant_tracker();
+            while proc.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _guard = crate::process_os::test_hooks::inject_pid_unreadable_window(
+                cpid,
+                Duration::from_millis(30),
+            );
+            let alive = proc.is_alive_or_descendants(&[]);
+            drop(_guard);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                alive,
+                "P1-68: is_alive_or_descendants() must return true when live member recovers after 30ms unreadable window"
+            );
+        }
+
+        // Part 2: stop_and_reap() must actually stop the recovered live member (not return ExitedCleanly).
+        {
+            let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+            let cpid = child.id();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg("exit 0");
+            let mut proc = SupervisedProcess::spawn(cmd).unwrap();
+            proc.register_tracked_pid(cpid, false);
+            proc.stop_descendant_tracker();
+            while proc.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _guard = crate::process_os::test_hooks::inject_pid_unreadable_window(
+                cpid,
+                Duration::from_millis(30),
+            );
+            let res = proc.stop_and_reap(&[], Duration::from_millis(50));
+            drop(_guard);
+            let member_still_alive = is_pid_alive(cpid);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                !member_still_alive,
+                "P1-68: recovered live member (pid={cpid}) must be stopped after stop_and_reap(), got res={res:?}"
+            );
+            assert!(
+                matches!(res, ProcessStopResult::Terminated { .. }),
+                "P1-68: stop_and_reap() with recovered live member must return Terminated, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_68_member_unreadable_over_100ms_returns_outcome_unknown() {
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let cpid = child.id();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("exit 0");
+        let mut proc = SupervisedProcess::spawn(cmd).unwrap();
+        proc.register_tracked_pid(cpid, false);
+        proc.stop_descendant_tracker();
+        while proc.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _guard = crate::process_os::test_hooks::inject_pid_unreadable_window(
+            cpid,
+            Duration::from_millis(300),
+        );
+        let res = proc.stop_and_reap(&[], Duration::from_millis(50));
+        drop(_guard);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(res, ProcessStopResult::OutcomeUnknown { .. }),
+            "P1-68: member unreadable > 100ms must return OutcomeUnknown, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn p1_68_readable_member_always_missing_from_snapshot_returns_outcome_unknown() {
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let cpid = child.id();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("exit 0");
+        let mut proc = SupervisedProcess::spawn(cmd).unwrap();
+        proc.register_tracked_pid(cpid, false);
+        proc.stop_descendant_tracker();
+        while proc.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _guard = crate::process_os::test_hooks::inject_pid_always_omitted_from_snapshot(cpid);
+        let alive = proc.is_alive_or_descendants(&[]);
+        let res = proc.stop_and_reap(&[], Duration::from_millis(50));
+        drop(_guard);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            alive,
+            "P1-68: is_alive_or_descendants() must fail closed (true) when readable member is always missing from snapshot"
+        );
+        assert!(
+            matches!(res, ProcessStopResult::OutcomeUnknown { .. }),
+            "P1-68: readable member always missing from snapshot must return OutcomeUnknown, got {res:?}"
         );
     }
 }
